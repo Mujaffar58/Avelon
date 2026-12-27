@@ -12,15 +12,36 @@ import { initializeCataloguePersistence } from './server/repositories/catalogueR
 import { initializePersistence } from './server/repositories/store.js';
 import { apiRouter } from './server/routes/index.js';
 import type { AuthedRequest } from './server/types/index.js';
+import { assertVaultKeyReadyForProduction } from './server/utils/crypto.js';
 import { logger } from './server/utils/logger.js';
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Basic security headers (omit X-Frame-Options so AI Studio preview iframe works cleanly)
-app.use((_req, res, next) => {
+// Security headers (preserve preview iframe compatibility while enforcing strict defaults)
+const CSP_HEADER = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://accounts.google.com https://apis.google.com https://checkout.razorpay.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data: blob: https://lh3.googleusercontent.com https://firebasestorage.googleapis.com",
+  "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.razorpay.com https://lumberjack.razorpay.com wss://*.firebaseio.com",
+  "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://api.razorpay.com https://checkout.razorpay.com",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+].join('; ');
+
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=(), payment=(self "https://api.razorpay.com" "https://checkout.razorpay.com")');
+  res.setHeader('Content-Security-Policy', CSP_HEADER);
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  if (IS_PRODUCTION && (req.secure || proto === 'https')) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
@@ -75,6 +96,7 @@ app.use('/api', apiRouter);
 app.use('/api', errorHandler);
 
 async function startServer() {
+  assertVaultKeyReadyForProduction();
   await initializePersistence();
   await initializeCataloguePersistence();
 

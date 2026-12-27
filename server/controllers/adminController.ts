@@ -117,20 +117,75 @@ export async function handleUpdateCommissionRate(req: AuthedRequest, res: Respon
   return res.json({ commissionRatePercent: runtimeState.commissionRatePercent });
 }
 
+const PAYOUT_COMPLETED_APP_STATUSES = new Set([
+  'Completed',
+  'PAN Allotted',
+  'Approved / Issued / Updated',
+]);
+
+const ALLOWED_PAYOUT_TRANSITIONS: Record<string, ReadonlySet<string>> = {
+  not_applicable: new Set(),
+  pending: new Set(['on_hold', 'settled']),
+  on_hold: new Set(['pending', 'settled']),
+  settled: new Set(),
+};
+
 export async function handleSettlePayout(req: AuthedRequest, res: Response) {
   const app = applicationsStore.get(String(req.params.id || ''));
   if (!app) return res.status(404).json({ error: 'Application not found.' });
   if (!app.assignedPartnerUserId) {
     return res.status(400).json({ error: 'No partner is assigned to this request.' });
   }
-  app.payoutStatus = 'settled';
-  app.settledAt = displayDate();
+  const requestedRaw =
+    typeof req.body?.payoutStatus === 'string'
+      ? req.body.payoutStatus.trim()
+      : 'settled';
+  if (requestedRaw !== 'pending' && requestedRaw !== 'on_hold' && requestedRaw !== 'settled') {
+    return res.status(400).json({
+      error: 'Invalid payout status. Allowed values: "pending", "on_hold", or "settled".',
+    });
+  }
+  const currentStatus = app.payoutStatus || 'on_hold';
+  if (currentStatus === requestedRaw) {
+    if (requestedRaw === 'settled') {
+      return res.status(409).json({ error: 'This partner payout has already been settled.' });
+    }
+    return res.json({ row: buildPayoutRow(app, runtimeState.commissionRatePercent), duplicate: true });
+  }
+  const allowedNext = ALLOWED_PAYOUT_TRANSITIONS[currentStatus] || new Set();
+  if (!allowedNext.has(requestedRaw)) {
+    return res.status(409).json({
+      error: `Invalid payout status transition from "${currentStatus}" to "${requestedRaw}".`,
+    });
+  }
+  if (requestedRaw === 'settled') {
+    if (!PAYOUT_COMPLETED_APP_STATUSES.has(app.status)) {
+      return res.status(409).json({
+        error: 'Payout can only be settled after the application is completed.',
+      });
+    }
+    if (app.paymentStatus !== 'verified' && app.paymentStatus !== 'successful') {
+      return res.status(409).json({
+        error: 'Payout can only be settled after customer payment is verified.',
+      });
+    }
+  }
+  app.payoutStatus = requestedRaw;
+  if (requestedRaw === 'settled') {
+    app.settledAt = displayDate();
+  }
   markApplicationDirty(app);
   pushNotification({
     recipientScope: `user:${app.assignedPartnerUserId}`,
     kind: 'payout',
-    title: `Payout settled · ${app.id}`,
-    message: `Partner commission marked settled on ${app.settledAt}.`,
+    title:
+      requestedRaw === 'settled'
+        ? `Payout settled · ${app.id}`
+        : `Payout updated (${requestedRaw}) · ${app.id}`,
+    message:
+      requestedRaw === 'settled'
+        ? `Partner commission marked settled on ${app.settledAt}.`
+        : `Partner commission status updated to ${requestedRaw.replace('_', ' ')}.`,
     targetScreen: 'partner',
   });
   logAudit({
@@ -138,7 +193,7 @@ export async function handleSettlePayout(req: AuthedRequest, res: Response) {
     actorLabel: req.user!.fullName,
     actorRole: 'admin',
     action: 'payout_settled',
-    targetSummary: `${app.id} payout settled`,
+    targetSummary: `${app.id} payout ${currentStatus} -> ${requestedRaw}`,
     outcome: 'success',
   });
   await flushOperationalStateAsync();
@@ -153,16 +208,20 @@ export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
         : a.assignedPartnerUserId === req.user!.id
     )
     .map((a) => buildPayoutRow(a, runtimeState.commissionRatePercent));
-  const settledTotal = rows
+  const settledAmount = rows
     .filter((r) => r.payoutStatus === 'settled')
     .reduce((sum, r) => sum + r.partnerShare, 0);
-  const pendingTotal = rows
-    .filter((r) => r.payoutStatus !== 'settled')
+  const pendingAmount = rows
+    .filter((r) => r.payoutStatus === 'pending' || r.payoutStatus === 'on_hold')
     .reduce((sum, r) => sum + r.partnerShare, 0);
+  const totalEarned = settledAmount + pendingAmount;
   return res.json({
     commissionRatePercent: runtimeState.commissionRatePercent,
-    settledTotal,
-    pendingTotal,
+    totalEarned,
+    settledAmount,
+    pendingAmount,
+    settledTotal: settledAmount,
+    pendingTotal: pendingAmount,
     rows,
   });
 }
@@ -264,7 +323,14 @@ export async function handleCreateTicket(req: AuthedRequest, res: Response) {
 }
 
 export function handleAdminListTickets(_req: AuthedRequest, res: Response) {
-  return res.json({ tickets: Array.from(ticketsStore.values()) });
+  const tickets = Array.from(ticketsStore.values());
+  const counts = {
+    open: tickets.filter((t) => t.status === 'Open').length,
+    inProgress: tickets.filter((t) => t.status === 'In Progress').length,
+    resolved: tickets.filter((t) => t.status === 'Resolved').length,
+    total: tickets.length,
+  };
+  return res.json({ tickets, counts });
 }
 
 export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response) {
@@ -302,18 +368,43 @@ export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Res
 export async function handleAdminBroadcast(req: AuthedRequest, res: Response) {
   const title = String(req.body?.title || '').trim().slice(0, 140);
   const message = String(req.body?.message || '').trim().slice(0, 400);
-  const audience = String(req.body?.audience || 'all');
+  const audienceRaw = String(req.body?.audience || 'all').trim().toLowerCase();
+  const audience: 'all' | 'customer' | 'partner' | 'admin' =
+    audienceRaw === 'customer'
+      ? 'customer'
+      : audienceRaw === 'partner'
+        ? 'partner'
+        : audienceRaw === 'admin'
+          ? 'admin'
+          : 'all';
   if (title.length < 3 || message.length < 5) {
     return res.status(400).json({ error: 'Broadcast title and message are required.' });
   }
+  const allowedScreens = new Set(['home', 'services', 'applications', 'profile', 'admin', 'partner', 'help']);
+  const requestedScreen = String(req.body?.targetScreen || '').trim();
+  const targetScreen = (
+    allowedScreens.has(requestedScreen)
+      ? requestedScreen
+      : audience === 'partner'
+        ? 'partner'
+        : audience === 'admin'
+          ? 'admin'
+          : 'home'
+  ) as 'home' | 'services' | 'applications' | 'profile' | 'admin' | 'partner' | 'help';
   const recipientScope =
-    audience === 'partner' ? 'role:partner' : audience === 'admin' ? 'role:admin' : 'all';
+    audience === 'customer'
+      ? 'role:customer'
+      : audience === 'partner'
+        ? 'role:partner'
+        : audience === 'admin'
+          ? 'role:admin'
+          : 'all';
   const item = pushNotification({
     recipientScope,
     kind: 'status',
     title,
     message,
-    targetScreen: audience === 'partner' ? 'partner' : 'home',
+    targetScreen,
   });
   logAudit({
     actorId: req.user!.id,
@@ -324,5 +415,16 @@ export async function handleAdminBroadcast(req: AuthedRequest, res: Response) {
     outcome: 'success',
   });
   await flushOperationalStateAsync();
-  return res.status(201).json({ notificationId: item.id });
+  return res.status(201).json({
+    notificationId: item.id,
+    notification: {
+      id: item.id,
+      title: item.title,
+      message: item.message,
+      audience,
+      recipientScope: item.recipientScope,
+      targetScreen: item.targetScreen,
+      timestamp: item.timestamp,
+    },
+  });
 }

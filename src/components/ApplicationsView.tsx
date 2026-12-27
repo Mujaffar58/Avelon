@@ -537,13 +537,15 @@ export function ApplicationsView({
                                       ))}
                                     </select>
                                   )}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUseSampleReupload(docNeedingUpload)}
-                                    className="min-h-[36px] px-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 text-xs font-medium text-amber-900 dark:text-amber-200 cursor-pointer"
-                                  >
-                                    Use Sample Scan
-                                  </button>
+                                  {import.meta.env.DEV && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUseSampleReupload(docNeedingUpload)}
+                                      className="min-h-[36px] px-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 text-xs font-medium text-amber-900 dark:text-amber-200 cursor-pointer"
+                                    >
+                                      Use Sample Scan
+                                    </button>
+                                  )}
                                   {reuploadFileMeta && (
                                     <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
                                       {reuploadFileMeta.fileName} · {formatFileSize(reuploadFileMeta.fileSizeBytes)}

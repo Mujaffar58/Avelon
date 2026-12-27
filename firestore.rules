@@ -153,6 +153,8 @@ service cloud.firestore {
           'panDetailsJson',
           'serviceModule', 'serviceOption', 'serviceRoute',
           'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
+          'docVersion', 'updatedAtMs', 'catalogueVersion', 'serviceConfigSnapshot',
+          'razorpayOrderId', 'razorpayPaymentId',
           'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == appId && isShortId(data.id)
@@ -218,7 +220,13 @@ service cloud.firestore {
         && (!('serviceRoute' in data) || data.serviceRoute in ['self_service', 'assisted', 'centre_visit', 'partner'])
         && isOptString(data, 'officialRefNumber', 80)
         && isOptString(data, 'appointmentDetails', 300)
-        && isOptString(data, 'serviceDetailsJson', 10000);
+        && isOptString(data, 'serviceDetailsJson', 10000)
+        && (!('docVersion' in data) || (data.docVersion is number && data.docVersion >= 0))
+        && (!('updatedAtMs' in data) || (data.updatedAtMs is number && data.updatedAtMs >= 0))
+        && (!('catalogueVersion' in data) || (data.catalogueVersion is number && data.catalogueVersion >= 0))
+        && (!('serviceConfigSnapshot' in data) || (data.serviceConfigSnapshot is map))
+        && isOptString(data, 'razorpayOrderId', 80)
+        && isOptString(data, 'razorpayPaymentId', 80);
     }
 
     function isValidApplication(data, appId) {
@@ -253,7 +261,7 @@ service cloud.firestore {
         && !('adminRemarks' in data)
         && (!('payoutStatus' in data) || data.payoutStatus == 'not_applicable')
         && (
-          data.paymentStatus in ['sandbox_confirmed', 'upi_pending_verify', 'initiated', 'pending']
+          data.paymentStatus in ['upi_pending_verify', 'initiated', 'pending']
           || isAdmin()
         )
         && data.serviceId is string && isValidId(data.serviceId) && data.serviceId.size() <= 80
@@ -398,6 +406,35 @@ service cloud.firestore {
       allow delete: if isAdmin() && docId == 'current';
     }
 
+    // ---- Stage 3.1 Backend-Only Collections (Admin SDK bypasses rules; deny all client access) ----
+    match /catalogueDrafts/{docId} {
+      allow read, write: if false;
+    }
+
+    match /catalogueVersions/{versionId} {
+      allow read, write: if false;
+    }
+
+    match /vaultMeta/{fileId} {
+      allow read, write: if false;
+    }
+
+    match /deletionTombstones/{tombstoneId} {
+      allow read, write: if false;
+    }
+
+    match /webhookEvents/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /systemConfig/{configId} {
+      allow read, write: if false;
+    }
+
+    match /sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
     // ---- Verified Payment Ledger (Customers can never mark payment verified) ----
     match /payments/{paymentId} {
       allow get: if isShortId(paymentId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
@@ -478,14 +515,22 @@ service cloud.firestore {
           && isValidId(userId) && lockId == 'lock'
           && isOwner(userId)
           && isValidSecurityLock(incoming(), userId)
+          && incoming().failedAttempts == 0
+          && incoming().lockedUntilMs == 0
           && incoming().updatedAt == request.time;
 
+        // Prevent clients from unilaterally resetting active lockout counters or lockedUntilMs
         allow update: if isSignedIn()
           && isValidId(userId) && lockId == 'lock'
           && isOwner(userId)
           && isValidSecurityLock(incoming(), userId)
           && incoming().uid == existing().uid
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && existing().lockedUntilMs <= request.time.toMillis()
+          && (
+            (incoming().failedAttempts >= existing().failedAttempts && incoming().lockedUntilMs >= existing().lockedUntilMs)
+            || (incoming().mpinHash == existing().mpinHash && incoming().failedAttempts == 0 && existing().failedAttempts < 5 && existing().lockedUntilMs <= request.time.toMillis())
+          );
       }
 
       // ---- Strictly Owner-Only PAN Application Drafts ----

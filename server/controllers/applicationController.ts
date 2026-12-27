@@ -16,7 +16,9 @@ import {
   messagesStore,
   pushNotification,
   usersStore,
+  vaultMetaStore,
 } from '../repositories/store.js';
+import { updateEncryptedVaultFileLinkAsync } from '../repositories/vaultRepo.js';
 import {
   postApplicationMessage,
   sanitizeForCustomer,
@@ -108,17 +110,53 @@ export async function handleResubmitDocument(req: AuthedRequest, res: Response) 
     return res.status(status).json({ error: decision.reason || 'Not authorized to update this application.' });
   }
 
-  const label = String(req.body?.label || 'Updated Document').slice(0, 120);
-  const fileName = String(req.body?.fileName || 'reupload.pdf').slice(0, 160);
+  const label = String(req.body?.docLabel || req.body?.label || 'Updated Document').trim().slice(0, 120);
+  const fileName = String(req.body?.fileName || 'reupload.pdf').trim().slice(0, 160);
+  const note =
+    typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 400) : '';
+  const requestedVaultFileId =
+    typeof req.body?.vaultFileId === 'string' ? req.body.vaultFileId.trim().slice(0, 80) : '';
+
+  let verifiedVaultMeta: { fileId: string; sha256Short: string; fileName: string; mimeType: string; originalSizeBytes: number } | null = null;
+  if (requestedVaultFileId) {
+    const entry = vaultMetaStore.get(requestedVaultFileId);
+    if (!entry) {
+      return res.status(404).json({ error: 'Referenced vault file was not found.' });
+    }
+    if (req.user!.role !== 'admin' && entry.ownerId !== req.user!.id) {
+      return res.status(403).json({ error: 'Not authorized to reference this vault file.' });
+    }
+    await updateEncryptedVaultFileLinkAsync(entry.fileId, app.id);
+    verifiedVaultMeta = {
+      fileId: entry.fileId,
+      sha256Short: entry.sha256Short,
+      fileName: entry.fileName,
+      mimeType: entry.mimeType,
+      originalSizeBytes: entry.originalSizeBytes,
+    };
+  }
+
   app.documents.push({
     id: `DOC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
     label,
-    fileName,
-    fileSizeBytes: Math.min(10_000_000, Math.max(0, Number(req.body?.fileSizeBytes || 0))),
-    mimeType: String(req.body?.mimeType || 'application/pdf').slice(0, 80),
+    fileName: verifiedVaultMeta?.fileName || fileName,
+    fileSizeBytes:
+      verifiedVaultMeta?.originalSizeBytes ??
+      Math.min(10_000_000, Math.max(0, Number(req.body?.fileSizeBytes || 0))),
+    mimeType:
+      verifiedVaultMeta?.mimeType ||
+      String(req.body?.mimeType || 'application/pdf').slice(0, 80),
     verifiedLocal: true,
     uploadedAt: displayDate(),
     status: 'Replaced',
+    ...(note ? { reuploadNote: note } : {}),
+    ...(verifiedVaultMeta
+      ? {
+          vaultFileId: verifiedVaultMeta.fileId,
+          encrypted: true,
+          sha256Short: verifiedVaultMeta.sha256Short,
+        }
+      : {}),
   });
   app.status = 'Under Review';
   app.updatedAt = displayDate();
@@ -127,7 +165,9 @@ export async function handleResubmitDocument(req: AuthedRequest, res: Response) 
     authorRole: req.user!.role === 'admin' ? 'admin' : 'customer',
     authorLabel: req.user!.fullName,
     statusTag: 'Under Review',
-    message: `Customer re-uploaded ${label} (${fileName}).`,
+    message: note
+      ? `Customer re-uploaded ${label} (${verifiedVaultMeta?.fileName || fileName}): ${note}`
+      : `Customer re-uploaded ${label} (${verifiedVaultMeta?.fileName || fileName}).`,
     timestamp: shortTimestamp(),
   });
   markApplicationDirty(app);
@@ -172,21 +212,33 @@ export async function handleAdminAssignApplication(req: AuthedRequest, res: Resp
     return res.status(409).json({ error: 'Closed applications cannot be reassigned.' });
   }
 
-  const partnerUserId =
-    typeof req.body?.partnerUserId === 'string' ? req.body.partnerUserId.trim() : '';
+  const rawPartnerId =
+    typeof req.body?.partnerUserId === 'string'
+      ? req.body.partnerUserId.trim()
+      : typeof req.body?.assignedPartnerUserId === 'string'
+        ? req.body.assignedPartnerUserId.trim()
+        : '';
   const assignedTo = String(req.body?.assignedTo || '').trim().slice(0, 120);
+  const assignedTeamType =
+    typeof req.body?.assignedTeamType === 'string' && req.body.assignedTeamType.trim()
+      ? req.body.assignedTeamType.trim().slice(0, 80)
+      : '';
 
-  if (partnerUserId) {
-    const partner = usersStore.get(partnerUserId);
+  if (rawPartnerId) {
+    const partner = usersStore.get(rawPartnerId);
     if (!partner || partner.role !== 'partner') {
       return res.status(400).json({ error: 'Selected user is not an approved partner.' });
     }
     app.assignedPartnerUserId = partner.id;
     app.assignedTo = assignedTo || partner.partnerDetails?.businessName || partner.fullName;
-    app.payoutStatus = 'on_hold';
+    app.assignedTeamType = assignedTeamType || partner.partnerDetails?.specialty || 'partner';
+    if (app.payoutStatus !== 'settled') {
+      app.payoutStatus = 'on_hold';
+    }
   } else {
     app.assignedPartnerUserId = undefined;
     app.assignedTo = assignedTo || 'Internal Ops';
+    if (assignedTeamType) app.assignedTeamType = assignedTeamType;
     app.payoutStatus = 'not_applicable';
   }
 
@@ -216,9 +268,20 @@ export async function handleAdminAssignApplication(req: AuthedRequest, res: Resp
 export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Response) {
   const app = applicationsStore.get(String(req.params.id || ''));
   if (!app) return res.status(404).json({ error: 'Application not found.' });
-  const decision = typeof req.body?.decision === 'string' ? req.body.decision : '';
-  const approved = decision === 'verify' || req.body?.verified === true;
-  if (decision === 'reject') {
+  const decisionRaw = typeof req.body?.decision === 'string' ? req.body.decision.trim().toLowerCase() : '';
+  const isVerify = decisionRaw === 'verify' || req.body?.verified === true;
+  const isReject = decisionRaw === 'reject';
+  if (!isVerify && !isReject) {
+    return res.status(400).json({
+      error: 'Invalid payment verification decision. Allowed values: "verify" or "reject".',
+    });
+  }
+  if (isReject) {
+    if (app.paymentStatus === 'verified' || app.paymentStatus === 'successful') {
+      return res.status(409).json({
+        error: 'Verified payments cannot be marked failed via manual rejection.',
+      });
+    }
     app.paymentStatus = 'failed';
     app.updatedAt = displayDate();
     app.publicTimeline.push({
@@ -241,8 +304,8 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
     await flushOperationalStateAsync();
     return res.json({ application: sanitizeForTeam(app) });
   }
-  if (!approved) {
-    return res.status(400).json({ error: 'Explicit admin confirmation required.' });
+  if (app.paymentStatus === 'verified') {
+    return res.json({ application: sanitizeForTeam(app), duplicate: true });
   }
   app.paymentStatus = 'verified';
   app.updatedAt = displayDate();
@@ -312,11 +375,40 @@ export function createTeamStatusHandler(roleScope: 'admin' | 'partner') {
           .json({ error: check.reason || 'Not authorized to update status.' });
       }
     }
-    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
+    const note =
+      typeof req.body?.note === 'string' && req.body.note.trim()
+        ? req.body.note.trim().slice(0, 500)
+        : typeof req.body?.remark === 'string'
+          ? req.body.remark.trim().slice(0, 500)
+          : '';
     app.status = nextStatus;
     app.updatedAt = displayDate();
     if (typeof req.body?.actionRequiredDocLabel === 'string') {
       app.actionRequiredDocLabel = req.body.actionRequiredDocLabel.trim().slice(0, 140);
+    }
+    if (typeof req.body?.correctionRequestNote === 'string') {
+      app.correctionRequestNote = req.body.correctionRequestNote.trim().slice(0, 500);
+    }
+    if (typeof req.body?.officialRefNumber === 'string') {
+      app.officialRefNumber = req.body.officialRefNumber.trim().slice(0, 80);
+    }
+    if (typeof req.body?.appointmentDetails === 'string') {
+      app.appointmentDetails = req.body.appointmentDetails.trim().slice(0, 300);
+    }
+    // Admin-only operational fields (never writable by partners)
+    if (roleScope === 'admin') {
+      if (typeof req.body?.panAckNumber === 'string') {
+        app.panAckNumber = req.body.panAckNumber.trim().slice(0, 64);
+      }
+      if (typeof req.body?.adminRemarks === 'string') {
+        app.adminRemarks = req.body.adminRemarks.trim().slice(0, 1000);
+      }
+      if (typeof req.body?.ackDocName === 'string') {
+        app.ackDocName = req.body.ackDocName.trim().slice(0, 200);
+      }
+      if (typeof req.body?.finalPanDocName === 'string') {
+        app.finalPanDocName = req.body.finalPanDocName.trim().slice(0, 200);
+      }
     }
     if (
       app.assignedPartnerUserId &&

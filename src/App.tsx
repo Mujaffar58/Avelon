@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import {
   BarChart3,
@@ -52,11 +52,20 @@ import {
   syncApplicationsToServer,
 } from './utils/workflowApi';
 import { AdminPortalGate } from './components/AdminPortalGate';
-import { AdminQueueView, AdminTab } from './components/AdminQueueView';
+import type { AdminTab } from './components/AdminQueueView';
+const AdminQueueView = lazy(() =>
+  import('./components/AdminQueueView').then((m) => ({ default: m.AdminQueueView }))
+);
 import { ApplicationsView } from './components/ApplicationsView';
 import { AuthRequiredGate } from './components/AuthRequiredGate';
-import { ColorStudioView } from './components/ColorStudioView';
-import { DevPhaseDrawer } from './components/DevPhaseDrawer';
+const ColorStudioView = lazy(() =>
+  import('./components/ColorStudioView').then((m) => ({ default: m.ColorStudioView }))
+);
+const DevPhaseDrawer = import.meta.env.DEV
+  ? lazy(() =>
+      import('./components/DevPhaseDrawer').then((m) => ({ default: m.DevPhaseDrawer }))
+    )
+  : null;
 import { DockNavItem, FloatingDock } from './components/FloatingDock';
 import { HelpCenterView } from './components/HelpCenterView';
 import { FirstTimeSecuritySetupModal } from './components/FirstTimeSecuritySetupModal';
@@ -73,7 +82,9 @@ import {
   RoutePulseBar,
 } from './components/motion/AvelonMotion';
 import { OnboardingScreen } from './components/OnboardingScreen';
-import { PartnerDeskView } from './components/PartnerDeskView';
+const PartnerDeskView = lazy(() =>
+  import('./components/PartnerDeskView').then((m) => ({ default: m.PartnerDeskView }))
+);
 import { PrintableReceiptModal } from './components/PrintableReceiptModal';
 import { ProfileView } from './components/ProfileView';
 import { ServiceRequestPage } from './components/ServiceRequestPage';
@@ -1008,19 +1019,21 @@ export default function App() {
     switch (screen) {
       case 'colors':
         return (
-          <ColorStudioView
-            activeColor={devConfig.expressColor}
-            onSelectColor={handleSelectColor}
-            onPreviewHome={() => navigateTo('home')}
-            onToggleMobileFrame={() =>
-              updateDevConfig({
-                viewportMode:
-                  devConfig.viewportMode === 'mobile-preview'
-                    ? 'responsive'
-                    : 'mobile-preview',
-              })
-            }
-          />
+          <Suspense fallback={<AvelonShimmerLoader />}>
+            <ColorStudioView
+              activeColor={devConfig.expressColor}
+              onSelectColor={handleSelectColor}
+              onPreviewHome={() => navigateTo('home')}
+              onToggleMobileFrame={() =>
+                updateDevConfig({
+                  viewportMode:
+                    devConfig.viewportMode === 'mobile-preview'
+                      ? 'responsive'
+                      : 'mobile-preview',
+                })
+              }
+            />
+          </Suspense>
         );
       case 'onboarding':
         return (
@@ -1271,18 +1284,20 @@ export default function App() {
           );
         }
         return (
-          <PartnerDeskView
-            applications={applications}
-            cardStyle={devConfig.cardStyle}
-            isAuthenticatedPartner
-            onUpdateStatus={handleUpdateStatus}
-            onOpenReceipt={(rec) => setReceiptApp(rec)}
-            onOpenLogin={() => {
-              updateDevConfig({ role: 'partner' });
-              navigateTo('login');
-            }}
-            onRefreshParent={() => void refreshApplications()}
-          />
+          <Suspense fallback={<AvelonShimmerLoader />}>
+            <PartnerDeskView
+              applications={applications}
+              cardStyle={devConfig.cardStyle}
+              isAuthenticatedPartner
+              onUpdateStatus={handleUpdateStatus}
+              onOpenReceipt={(rec) => setReceiptApp(rec)}
+              onOpenLogin={() => {
+                updateDevConfig({ role: 'partner' });
+                navigateTo('login');
+              }}
+              onRefreshParent={() => void refreshApplications()}
+            />
+          </Suspense>
         );
       default:
         return null;
@@ -1341,20 +1356,22 @@ export default function App() {
         exit={{ opacity: 0, y: -6 }}
         transition={{ duration: pageTransitionDuration, ease: AVELON_EASE }}
       >
-        <AdminQueueView
-          applications={applications}
-          cardStyle={devConfig.cardStyle}
-          isAuthenticatedAdmin
-          isFirebaseAdmin={false}
-          hasServerAdminSession={hasServerAdminSession}
-          activeTab={adminTab}
-          onTabChange={setAdminTab}
-          onAssignPartner={handleAssignPartner}
-          onUpdateStatus={handleUpdateStatus}
-          onOpenAdminLogin={handleSignOut}
-          onOpenReceipt={(rec) => setReceiptApp(rec)}
-          onRefreshParent={() => void refreshApplications()}
-        />
+        <Suspense fallback={<AvelonShimmerLoader />}>
+          <AdminQueueView
+            applications={applications}
+            cardStyle={devConfig.cardStyle}
+            isAuthenticatedAdmin
+            isFirebaseAdmin={false}
+            hasServerAdminSession={hasServerAdminSession}
+            activeTab={adminTab}
+            onTabChange={setAdminTab}
+            onAssignPartner={handleAssignPartner}
+            onUpdateStatus={handleUpdateStatus}
+            onOpenAdminLogin={handleSignOut}
+            onOpenReceipt={(rec) => setReceiptApp(rec)}
+            onRefreshParent={() => void refreshApplications()}
+          />
+        </Suspense>
       </motion.div>
     </AnimatePresence>
   );
@@ -1733,42 +1750,44 @@ export default function App() {
 
           <OfflineIndicator />
 
-          {!isAdminConsole && (
-            <DevPhaseDrawer
-              open={devOpen}
-              onToggle={setDevOpen}
-              config={devConfig}
-              activeScreen={screen}
-              onUpdateConfig={updateDevConfig}
-              onSelectColor={handleSelectColor}
-              onJumpScreen={(next) => {
-                navigateTo(next);
-                if (next === 'partner') updateDevConfig({ role: 'partner' });
-                if (
-                  next === 'home' ||
-                  next === 'services' ||
-                  next === 'applications' ||
-                  next === 'profile'
-                ) {
-                  updateDevConfig({ role: 'customer' });
-                }
-                resetScrollToTop();
-              }}
-              onOpenAdmin={handleOpenAdminPortal}
-              onReplaySplash={() => {
-                setDevOpen(false);
-                setShowSplash(true);
-              }}
-              onPreviewLoading={() => {
-                setDevOpen(false);
-                handlePreviewLoading();
-              }}
-              onLockNow={() => {
-                setDevOpen(false);
-                handleLockNow();
-              }}
-              onResetSandbox={handleResetSandbox}
-            />
+          {import.meta.env.DEV && DevPhaseDrawer && !isAdminConsole && (
+            <Suspense fallback={null}>
+              <DevPhaseDrawer
+                open={devOpen}
+                onToggle={setDevOpen}
+                config={devConfig}
+                activeScreen={screen}
+                onUpdateConfig={updateDevConfig}
+                onSelectColor={handleSelectColor}
+                onJumpScreen={(next) => {
+                  navigateTo(next);
+                  if (next === 'partner') updateDevConfig({ role: 'partner' });
+                  if (
+                    next === 'home' ||
+                    next === 'services' ||
+                    next === 'applications' ||
+                    next === 'profile'
+                  ) {
+                    updateDevConfig({ role: 'customer' });
+                  }
+                  resetScrollToTop();
+                }}
+                onOpenAdmin={handleOpenAdminPortal}
+                onReplaySplash={() => {
+                  setDevOpen(false);
+                  setShowSplash(true);
+                }}
+                onPreviewLoading={() => {
+                  setDevOpen(false);
+                  handlePreviewLoading();
+                }}
+                onLockNow={() => {
+                  setDevOpen(false);
+                  handleLockNow();
+                }}
+                onResetSandbox={handleResetSandbox}
+              />
+            </Suspense>
           )}
         </div>
 

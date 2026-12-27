@@ -92,7 +92,6 @@ export type AuditAction =
   | 'catalogue_published'
   | 'catalogue_version_restored'
   | 'catalogue_reset'
-  | 'admin_claimed'
   | 'admin_provision_rejected'
   | 'auth_token_invalid'
   | 'rbac_denied'
@@ -272,7 +271,7 @@ export interface ServerApplication {
 
 export interface ServerNotification {
   id: string;
-  recipientScope: 'all' | 'role:admin' | 'role:partner' | `user:${string}`;
+  recipientScope: 'all' | 'role:customer' | 'role:admin' | 'role:partner' | `user:${string}`;
   kind:
     | 'status'
     | 'action_required'

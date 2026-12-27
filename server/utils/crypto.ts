@@ -3,16 +3,33 @@ import crypto from 'crypto';
 // Derive vault AES-256-GCM key from env var or ephemeral in-memory random bytes (never written to disk)
 const EPHEMERAL_VAULT_SECRET = crypto.randomBytes(32);
 
+export function isVaultKeyConfigured(): boolean {
+  return (process.env.VAULT_ENCRYPTION_KEY || '').trim().length >= 16;
+}
+
+export function isStrongVaultKeyConfigured(): boolean {
+  return (process.env.VAULT_ENCRYPTION_KEY || '').trim().length >= 32;
+}
+
 export function getVaultEncryptionKey(): Buffer {
   const configured = (process.env.VAULT_ENCRYPTION_KEY || '').trim();
   if (configured.length >= 16) {
     return crypto.createHash('sha256').update(configured).digest();
   }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'VAULT_ENCRYPTION_KEY (minimum 16 characters, recommended 32+) is required in production to prevent undecryptable encrypted vault blobs across restarts.'
+    );
+  }
   return EPHEMERAL_VAULT_SECRET;
 }
 
-export function isVaultKeyConfigured(): boolean {
-  return (process.env.VAULT_ENCRYPTION_KEY || '').trim().length >= 16;
+export function assertVaultKeyReadyForProduction(): void {
+  if (process.env.NODE_ENV === 'production' && !isVaultKeyConfigured()) {
+    throw new Error(
+      'Startup aborted: VAULT_ENCRYPTION_KEY is missing or too short for production mode.'
+    );
+  }
 }
 
 export function hashSecret(value: string): string {
@@ -84,8 +101,8 @@ export function generateRefId(prefix: string, byteLen = 4): string {
 
 export function generateAppRefId(): string {
   const year = new Date().getFullYear();
-  const rand = crypto.randomInt(10000, 99999);
-  return `AVL-${year}-${rand}`;
+  const suffix = crypto.randomBytes(4).toString('hex').toUpperCase();
+  return `AVL-${year}-${suffix}`;
 }
 
 export function maskPhone(raw: string): string {

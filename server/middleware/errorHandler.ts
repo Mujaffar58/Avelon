@@ -38,6 +38,28 @@ export function errorHandler(
     });
     return;
   }
+  const httpErr = err as Error & { status?: number; statusCode?: number; type?: string };
+  if (
+    err instanceof SyntaxError &&
+    (httpErr.status === 400 || httpErr.statusCode === 400 || httpErr.type === 'entity.parse.failed')
+  ) {
+    logger.warn('malformed_json_request', { method: req.method, path: req.path });
+    if (res.headersSent) return;
+    res.status(400).json({
+      error: 'Invalid JSON request payload.',
+      code: 'INVALID_JSON',
+    });
+    return;
+  }
+  if (httpErr.type === 'entity.too.large' || httpErr.status === 413 || httpErr.statusCode === 413) {
+    logger.warn('payload_too_large', { method: req.method, path: req.path });
+    if (res.headersSent) return;
+    res.status(413).json({
+      error: 'Request payload exceeds the maximum allowed size.',
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    return;
+  }
   logger.error('unhandled_api_error', {
     method: req.method,
     path: req.path,

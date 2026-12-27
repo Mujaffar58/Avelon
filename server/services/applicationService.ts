@@ -123,7 +123,12 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     };
   }
 
-  const id = requestedAppId || generateAppRefId();
+  let id = requestedAppId;
+  if (!id) {
+    do {
+      id = generateAppRefId();
+    } while (applicationsStore.has(id));
+  }
   const now = new Date();
   const serviceModule = isValidServiceModule(body.serviceModule)
     ? body.serviceModule

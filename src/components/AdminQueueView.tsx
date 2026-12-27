@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   AlertTriangle,
@@ -42,8 +42,12 @@ import {
 } from '../utils/workflowApi';
 import { formatINR } from '../utils/security';
 import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
-import { AdminCatalogueManager } from './AdminCatalogueManager';
-import { AdminWorkflowManager } from './AdminWorkflowManager';
+const AdminCatalogueManager = lazy(() =>
+  import('./AdminCatalogueManager').then((m) => ({ default: m.AdminCatalogueManager }))
+);
+const AdminWorkflowManager = lazy(() =>
+  import('./AdminWorkflowManager').then((m) => ({ default: m.AdminWorkflowManager }))
+);
 import { AdminSupportPanel } from './AdminSupportPanel';
 import { CaseInspectorDrawer } from './CaseInspectorDrawer';
 import { AVELON_SPRING } from './motion/AvelonMotion';
@@ -321,7 +325,7 @@ export function AdminQueueView({
       const res = await assignApplicationHandler(appId, {
         assignedTo: selectedName,
         assignedTeamType,
-        assignedPartnerUserId: approvedMatch?.id,
+        partnerUserId: approvedMatch?.id,
       });
       if (res.ok) saved = true;
     }
@@ -404,7 +408,7 @@ export function AdminQueueView({
     }
     let saved = false;
     if (hasServerAdminSession) {
-      const res = await verifyApplicationPayment(appId, 'verified');
+      const res = await verifyApplicationPayment(appId, 'verify');
       if (res.ok) saved = true;
     }
     if (isFirebaseAdmin) {
@@ -714,7 +718,7 @@ export function AdminQueueView({
                       a.serviceFee,
                       a.gstAmount,
                       a.totalAmount,
-                      a.paymentStatus || 'sandbox_confirmed',
+                      a.paymentStatus || 'pending',
                       a.submittedAt,
                     ])
                   )
@@ -1101,10 +1105,30 @@ export function AdminQueueView({
       )}
 
       {/* Admin Service Catalogue Management Tab */}
-      {tab === 'catalogue' && <AdminCatalogueManager cardStyle={cardStyle} />}
+      {tab === 'catalogue' && (
+        <Suspense
+          fallback={
+            <div className={`${cardStyle} p-8 text-center text-xs text-slate-500`}>
+              Loading Service Studio…
+            </div>
+          }
+        >
+          <AdminCatalogueManager cardStyle={cardStyle} />
+        </Suspense>
+      )}
 
       {/* Simplified Service Workflow Manager Tab */}
-      {tab === 'workflows' && <AdminWorkflowManager cardStyle={cardStyle} />}
+      {tab === 'workflows' && (
+        <Suspense
+          fallback={
+            <div className={`${cardStyle} p-8 text-center text-xs text-slate-500`}>
+              Loading Workflow Manager…
+            </div>
+          }
+        >
+          <AdminWorkflowManager cardStyle={cardStyle} />
+        </Suspense>
+      )}
 
       <CaseInspectorDrawer
         application={inspectedApp}

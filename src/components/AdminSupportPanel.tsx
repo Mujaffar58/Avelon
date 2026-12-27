@@ -64,10 +64,18 @@ export function AdminSupportPanel({
   const loadTickets = useCallback(async () => {
     setLoading(true);
     const mergedMap = new Map<string, SupportTicket>();
+    let serverCounts: { open: number; inProgress: number; resolved: number } | null = null;
     if (hasServerAdminSession) {
       const res = await fetchAdminTickets();
       if (res.ok) {
         for (const item of res.data.tickets) mergedMap.set(item.id, item);
+        if (res.data.counts) {
+          serverCounts = {
+            open: res.data.counts.open,
+            inProgress: res.data.counts.inProgress,
+            resolved: res.data.counts.resolved,
+          };
+        }
       }
     }
     if (isFirebaseAdmin) {
@@ -85,11 +93,15 @@ export function AdminSupportPanel({
       (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
     );
     setTickets(list);
-    setCounts({
-      open: list.filter((i) => i.status === 'Open').length,
-      inProgress: list.filter((i) => i.status === 'In Progress').length,
-      resolved: list.filter((i) => i.status === 'Resolved').length,
-    });
+    setCounts(
+      serverCounts && !isFirebaseAdmin
+        ? serverCounts
+        : {
+            open: list.filter((i) => i.status === 'Open').length,
+            inProgress: list.filter((i) => i.status === 'In Progress').length,
+            resolved: list.filter((i) => i.status === 'Resolved').length,
+          }
+    );
     const nextStatuses: Record<string, SupportTicketStatus> = {};
     const nextReplies: Record<string, string> = {};
     for (const item of list) {

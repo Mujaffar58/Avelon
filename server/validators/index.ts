@@ -191,6 +191,52 @@ function stripForbiddenKeysDeep(value: unknown, depth = 0): unknown {
   return out;
 }
 
+const ALLOWED_STUDIO_FIELD_TYPES = new Set([
+  'text',
+  'textarea',
+  'number',
+  'date',
+  'email',
+  'phone',
+  'tel',
+  'address',
+  'select',
+  'multi_select',
+  'searchable_select',
+  'radio',
+  'yes_no',
+  'checkbox',
+  'toggle',
+  'pincode',
+  'masked_id',
+  'file',
+  'image',
+  'document',
+  'section_heading',
+  'heading',
+  'info',
+  'divider',
+  'pan',
+  'gstin',
+  'ifsc',
+  'aadhaar_last4',
+]);
+
+const ALLOWED_STEP_KINDS = new Set([
+  'overview',
+  'options',
+  'basic_info',
+  'custom',
+  'documents',
+  'payment',
+  'review',
+  'confirmation',
+]);
+
+function isNonNegativeFinite(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+}
+
 export function validateCataloguePayload(incoming: unknown): {
   ok: true;
   catalogue: Record<string, unknown>;
@@ -211,6 +257,170 @@ export function validateCataloguePayload(incoming: unknown): {
   if (obj.categories.length > 200 || obj.services.length > 500) {
     return { ok: false, status: 400, error: 'Catalogue exceeds maximum allowed item counts.' };
   }
+
+  const catIds = new Set<string>();
+  for (const rawCat of obj.categories) {
+    if (!rawCat || typeof rawCat !== 'object' || Array.isArray(rawCat)) {
+      return { ok: false, status: 400, error: 'Each category must be a valid object.' };
+    }
+    const cat = rawCat as Record<string, unknown>;
+    const catId = typeof cat.id === 'string' ? cat.id.trim() : '';
+    if (!catId) {
+      return { ok: false, status: 400, error: 'Every category must have a non-empty id.' };
+    }
+    if (catIds.has(catId)) {
+      return { ok: false, status: 400, error: `Duplicate category id detected: ${catId}.` };
+    }
+    catIds.add(catId);
+  }
+
+  const svcIds = new Set<string>();
+  for (const rawSvc of obj.services) {
+    if (!rawSvc || typeof rawSvc !== 'object' || Array.isArray(rawSvc)) {
+      return { ok: false, status: 400, error: 'Each service must be a valid object.' };
+    }
+    const svc = rawSvc as Record<string, unknown>;
+    const svcId = typeof svc.id === 'string' ? svc.id.trim() : '';
+    if (!svcId) {
+      return { ok: false, status: 400, error: 'Every service must have a non-empty id.' };
+    }
+    if (svcIds.has(svcId)) {
+      return { ok: false, status: 400, error: `Duplicate service id detected: ${svcId}.` };
+    }
+    svcIds.add(svcId);
+
+    // Fee checks (service level)
+    for (const feeKey of ['govtFee', 'serviceFee', 'consultationFee', 'feeAmount']) {
+      if (!isNonNegativeFinite(svc[feeKey])) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Service "${svcId}" has an invalid or negative "${feeKey}".`,
+        };
+      }
+    }
+
+    // Extra charges checks
+    if (Array.isArray(svc.extraCharges)) {
+      const chargeIds = new Set<string>();
+      for (const rawCh of svc.extraCharges) {
+        if (!rawCh || typeof rawCh !== 'object') continue;
+        const ch = rawCh as Record<string, unknown>;
+        const cid = typeof ch.id === 'string' ? ch.id.trim() : '';
+        if (cid) {
+          if (chargeIds.has(cid)) {
+            return { ok: false, status: 400, error: `Duplicate extra charge id "${cid}" in service "${svcId}".` };
+          }
+          chargeIds.add(cid);
+        }
+        if (!isNonNegativeFinite(ch.amount)) {
+          return { ok: false, status: 400, error: `Invalid or negative extra charge amount in service "${svcId}".` };
+        }
+      }
+    }
+
+    // Options checks
+    const optIds = new Set<string>();
+    if (Array.isArray(svc.options)) {
+      for (const rawOpt of svc.options) {
+        if (!rawOpt || typeof rawOpt !== 'object') {
+          return { ok: false, status: 400, error: `Service "${svcId}" contains an invalid option.` };
+        }
+        const opt = rawOpt as Record<string, unknown>;
+        const oid = typeof opt.id === 'string' ? opt.id.trim() : '';
+        if (!oid) {
+          return { ok: false, status: 400, error: `Every option in service "${svcId}" must have an id.` };
+        }
+        if (optIds.has(oid)) {
+          return { ok: false, status: 400, error: `Duplicate option id "${oid}" in service "${svcId}".` };
+        }
+        optIds.add(oid);
+        for (const feeKey of ['feeAmount', 'govtFee', 'serviceFee']) {
+          if (!isNonNegativeFinite(opt[feeKey])) {
+            return {
+              ok: false,
+              status: 400,
+              error: `Option "${oid}" in service "${svcId}" has an invalid or negative "${feeKey}".`,
+            };
+          }
+        }
+      }
+    }
+
+    // Fields checks + conditional logic references
+    const fieldIds = new Set<string>();
+    const rawFields = Array.isArray(svc.fields) ? svc.fields : [];
+    for (const rawField of rawFields) {
+      if (!rawField || typeof rawField !== 'object') {
+        return { ok: false, status: 400, error: `Service "${svcId}" contains an invalid field.` };
+      }
+      const field = rawField as Record<string, unknown>;
+      const fid = typeof field.id === 'string' ? field.id.trim() : '';
+      if (!fid) {
+        return { ok: false, status: 400, error: `Every field in service "${svcId}" must have an id.` };
+      }
+      if (fieldIds.has(fid)) {
+        return { ok: false, status: 400, error: `Duplicate field id "${fid}" in service "${svcId}".` };
+      }
+      fieldIds.add(fid);
+      const ftype = typeof field.type === 'string' ? field.type.trim() : '';
+      if (!ALLOWED_STUDIO_FIELD_TYPES.has(ftype)) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Unsupported field type "${ftype}" on field "${fid}" in service "${svcId}".`,
+        };
+      }
+    }
+    for (const rawField of rawFields) {
+      if (!rawField || typeof rawField !== 'object') continue;
+      const field = rawField as Record<string, unknown>;
+      const depField = typeof field.showWhenFieldId === 'string' ? field.showWhenFieldId.trim() : '';
+      if (depField && !fieldIds.has(depField)) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Field "${String(field.id)}" in service "${svcId}" references unknown conditional field "${depField}".`,
+        };
+      }
+    }
+
+    // Workflow steps checks (supports both canonical svc.workflow.steps and legacy svc.steps)
+    const workflowObj =
+      svc.workflow && typeof svc.workflow === 'object' && !Array.isArray(svc.workflow)
+        ? (svc.workflow as Record<string, unknown>)
+        : null;
+    const rawSteps = Array.isArray(workflowObj?.steps)
+      ? workflowObj.steps
+      : Array.isArray(svc.steps)
+        ? svc.steps
+        : null;
+    if (rawSteps) {
+      const stepIds = new Set<string>();
+      for (const rawStep of rawSteps) {
+        if (!rawStep || typeof rawStep !== 'object') {
+          return { ok: false, status: 400, error: `Service "${svcId}" contains an invalid workflow step.` };
+        }
+        const step = rawStep as Record<string, unknown>;
+        const stId = typeof step.id === 'string' ? step.id.trim() : '';
+        if (!stId) {
+          return { ok: false, status: 400, error: `Every workflow step in service "${svcId}" must have an id.` };
+        }
+        if (stepIds.has(stId)) {
+          return { ok: false, status: 400, error: `Duplicate workflow step id "${stId}" in service "${svcId}".` };
+        }
+        stepIds.add(stId);
+        if (typeof step.kind === 'string' && !ALLOWED_STEP_KINDS.has(step.kind)) {
+          return {
+            ok: false,
+            status: 400,
+            error: `Unsupported step kind "${step.kind}" in service "${svcId}".`,
+          };
+        }
+      }
+    }
+  }
+
   const sanitized = stripForbiddenKeysDeep(obj) as Record<string, unknown>;
   const serialized = JSON.stringify(sanitized);
   if (serialized.length > MAX_CATALOGUE_BYTES) {

@@ -217,7 +217,14 @@ export interface PanDetailsPayload {
 export type PaymentStatus =
   | 'sandbox_confirmed'
   | 'upi_pending_verify'
-  | 'verified';
+  | 'verified'
+  | 'initiated'
+  | 'pending'
+  | 'successful'
+  | 'failed'
+  | 'cancelled'
+  | 'refund_initiated'
+  | 'refund_completed';
 
 export interface TimelineEvent {
   id: string;
@@ -302,6 +309,22 @@ export interface ApplicationRecord {
   officialRefNumber?: string;
   appointmentDetails?: string;
   serviceDetails?: Record<string, unknown>;
+  catalogueVersion?: number;
+  serviceConfigSnapshot?: {
+    versionNumber: number;
+    serviceId: string;
+    optionId: string;
+    title: string;
+    optionLabel: string;
+    categoryLabel: string;
+    govtFee: number;
+    serviceFee: number;
+    gstAmount: number;
+    totalAmount: number;
+    serviceRoute: ServiceRouteId;
+    recommendedAssignee: string;
+    capturedAtIso: string;
+  };
 }
 
 export interface AppMessage {
@@ -338,7 +361,9 @@ export interface SupportTicket {
 
 export interface PaymentGatewayConfig {
   provider: 'razorpay';
+  mode?: 'test' | 'live' | 'unconfigured' | string;
   configured: boolean;
+  liveBlocked?: boolean;
   keyId: string | null;
 }
 

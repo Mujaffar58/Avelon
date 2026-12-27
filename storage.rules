@@ -17,8 +17,12 @@ service firebase.storage {
     }
 
     function isAdmin() {
+      // Uses custom claim only because Storage rules cannot reliably query named DB
+      // (ai-studio-3d394826-995d-4c80-9b64-1ece668c20bc) across all deployments.
+      // Admin-mediated file operations run exclusively via backend Admin SDK.
       return isVerified()
-        && firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid));
+        && ('admin' in request.auth.token)
+        && request.auth.token.admin == true;
     }
 
     function isAllowedFile() {
@@ -27,14 +31,20 @@ service firebase.storage {
         && request.resource.contentType in ['application/pdf', 'image/jpeg', 'image/png'];
     }
 
-    // Strictly private per-user vault files (PDF/JPEG/PNG, max 5MB)
+    // Backend-encrypted vault blobs are strictly server-only (Admin SDK bypasses rules).
+    match /encrypted-vault/{allEncrypted=**} {
+      allow read, write: if false;
+    }
+
+    // Strictly private per-user vault files (PDF/JPEG/PNG, max 5MB).
+    // Note: Partner reads are mediated exclusively by the authenticated backend API.
     match /users/{userId}/vault/{fileName} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow create, update: if isVerified() && request.auth.uid == userId && isAllowedFile();
       allow delete: if isVerified() && (request.auth.uid == userId || isAdmin());
     }
 
-    // Request supporting documents (owner, admin, or assigned partner via Firestore gate)
+    // Request supporting documents (owner or custom-claim admin only; partner access via backend API).
     match /applications/{appId}/documents/{userId}/{fileName} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow create: if isVerified() && request.auth.uid == userId && isAllowedFile();

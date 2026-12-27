@@ -186,7 +186,7 @@ function mapDocToApplicationRecord(id: string, data: Record<string, unknown>): A
   const gstAmount = Number(data.gstAmount ?? 0) || 0;
   const totalAmount = Number(data.totalAmount ?? govtFee + serviceFee + gstAmount) || 0;
   const status = (String(data.status ?? 'Submitted') as ApplicationStatus);
-  const paymentStatus = (String(data.paymentStatus ?? 'sandbox_confirmed') as PaymentStatus);
+  const paymentStatus = (String(data.paymentStatus ?? 'pending') as PaymentStatus);
 
   return {
     id: String(data.id ?? id),
@@ -205,7 +205,7 @@ function mapDocToApplicationRecord(id: string, data: Record<string, unknown>): A
     totalAmount,
     status,
     paymentStatus,
-    paymentMode: String(data.paymentMode ?? (paymentStatus === 'verified' ? 'Payment Verified' : 'Sandbox (₹0 Charged)')),
+    paymentMode: String(data.paymentMode ?? (paymentStatus === 'verified' ? 'Payment Verified' : 'Pending Payment')),
     upiRefMasked: data.upiRefMasked ? String(data.upiRefMasked) : undefined,
     assignedTo: String(data.assignedTo ?? 'Unassigned'),
     assignedTeamType: String(data.assignedTeamType ?? 'Internal Ops'),
@@ -783,8 +783,8 @@ export async function syncApplicationToFirestore(
       gstAmount,
       totalAmount,
       status: 'Submitted',
-      paymentStatus: app.paymentStatus ?? 'sandbox_confirmed',
-      paymentMode: clampStr(app.paymentMode || 'Sandbox (₹0 Charged)', 120),
+      paymentStatus: app.paymentStatus === 'sandbox_confirmed' ? 'pending' : (app.paymentStatus ?? 'pending'),
+      paymentMode: clampStr(app.paymentMode || 'Pending Payment', 120),
       upiRefMasked: clampStr(app.upiRefMasked, 64),
       assignedTo: clampStr(app.assignedTo || 'Unassigned', 120),
       assignedTeamType: clampStr(app.assignedTeamType || 'Internal Ops', 80),
@@ -857,7 +857,7 @@ export async function syncApplicationToFirestore(
         svc: Number.isFinite(app.serviceFee) ? Math.max(0, app.serviceFee) : -1,
         gst: Number.isFinite(app.gstAmount) ? Math.max(0, app.gstAmount) : -1,
       },
-      paymentStatus: app.paymentStatus ?? 'sandbox_confirmed',
+      paymentStatus: app.paymentStatus ?? 'pending',
       route: app.serviceRoute ?? null,
       emailVerified: user.emailVerified,
       hasEmail: Boolean(user.email),

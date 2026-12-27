@@ -52,8 +52,11 @@ import {
   WorkflowStepConfig,
 } from '../types/catalogue';
 import {
+  createRazorpayOrder,
+  fetchPaymentConfig,
   submitServerApplication,
   uploadEncryptedVaultFile,
+  verifyRazorpayPayment,
 } from '../utils/workflowApi';
 import { getAuthToken } from '../utils/authApi';
 import {
@@ -97,14 +100,48 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function makeRequestId(serviceId: string, isPreview = false): string {
+function makePreviewRequestId(serviceId: string): string {
   const tag =
     serviceId
       .replace(/[^a-zA-Z0-9]/g, '')
       .toUpperCase()
       .slice(0, 4) || 'SRV';
   const rand = Math.floor(100000 + Math.random() * 899999);
-  return isPreview ? `PREVIEW-${tag}-${rand}` : `AVL-${tag}-${rand}`;
+  return `PREVIEW-${tag}-${rand}`;
+}
+
+interface RazorpayCheckoutResponse {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}
+
+type RazorpayConstructor = new (options: Record<string, unknown>) => {
+  open: () => void;
+  on: (event: string, cb: (resp?: unknown) => void) => void;
+};
+
+let razorpayScriptPromise: Promise<boolean> | null = null;
+function loadRazorpayCheckoutScript(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  if ((window as unknown as { Razorpay?: RazorpayConstructor }).Razorpay) {
+    return Promise.resolve(true);
+  }
+  if (!razorpayScriptPromise) {
+    razorpayScriptPromise = new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.async = true;
+      script.onload = () =>
+        resolve(Boolean((window as unknown as { Razorpay?: RazorpayConstructor }).Razorpay));
+      script.onerror = () => {
+        razorpayScriptPromise = null;
+        resolve(false);
+      };
+      document.body.appendChild(script);
+    });
+  }
+  return razorpayScriptPromise;
 }
 
 function formatFeeRangeLabel(min: number, max: number): string {
@@ -184,6 +221,7 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
   const [submittedRecord, setSubmittedRecord] = useState<ApplicationRecord | null>(null);
   const [showAssistTip, setShowAssistTip] = useState(false);
 
@@ -476,13 +514,20 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
             mimeType: file.type,
             dataBase64: base64,
           });
-          if (upRes.ok) {
-            meta.vaultFileId = upRes.data.fileId;
-            meta.encrypted = true;
-            meta.sha256Short = upRes.data.sha256Short;
+          if (!upRes.ok) {
+            const msg = upRes.err.error || 'Encrypted upload failed. Please try again.';
+            setUploadError(msg);
+            setErrors((prev) => ({ ...prev, [docKey]: msg }));
+            return;
           }
-        } catch {
-          // keep local metadata fallback
+          meta.vaultFileId = upRes.data.fileId;
+          meta.encrypted = true;
+          meta.sha256Short = upRes.data.sha256Short;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Encrypted upload failed. Please try again.';
+          setUploadError(msg);
+          setErrors((prev) => ({ ...prev, [docKey]: msg }));
+          return;
         }
       }
 
@@ -523,9 +568,9 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
   const handleSubmit = async (chosenMode: 'pay_now' | 'consult_first') => {
     setProceedMode(chosenMode);
     setSubmitError(null);
+    setPaymentNotice(null);
     setSubmitting(true);
 
-    const requestId = makeRequestId(service.id, previewMode);
     const mobileDigits = mobile.replace(/\D/g, '').slice(-10);
     const mobileMasked =
       mobileDigits.length >= 4 ? `+91 •••••• ${mobileDigits.slice(-4)}` : 'Not provided';
@@ -562,7 +607,8 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
       studioSnapshot: {
         serviceName: service.name,
         optionLabel,
-        baseFee: basePayNowFee,
+        baseFee: isConsult ? consultFee : basePayNowFee,
+        standardBaseFee: basePayNowFee,
         extraChargesTotal: extraCharges.total,
         fieldLabels: visibleFields
           .filter((f) => !FIELD_TYPE_META[f.type]?.isLayoutOnly)
@@ -572,8 +618,8 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
       ...(extraNote.trim() ? { customerNote: extraNote.trim().slice(0, 400) } : {}),
     };
 
-    const record: ApplicationRecord = {
-      id: requestId,
+    const previewRecord: ApplicationRecord = {
+      id: makePreviewRequestId(service.id),
       ownerId: firebaseUser?.uid,
       serviceId: service.id,
       serviceTitle: `${service.shortName} · ${optionLabel}`,
@@ -597,14 +643,14 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
       gstAmount: feeGst,
       totalAmount: feeTotal,
       status: (service.customerStatuses?.[0] as ApplicationRecord['status']) || 'Submitted',
-      paymentStatus: 'sandbox_confirmed',
+      paymentStatus: feeTotal === 0 ? 'verified' : 'pending',
       paymentMode: isConsult
         ? feeTotal === 0
           ? 'Get Help (Free Callback)'
-          : 'Get Help to Complete (Dev Receipt)'
+          : 'Get Help to Complete (Payment Pending)'
         : feeTotal === 0
           ? 'Pay Now (₹0 Assistance)'
-          : 'Pay Now · Sandbox Receipt',
+          : 'Pay Now · Payment Pending',
       assignedTo: 'Unassigned',
       assignedTeamType: `Recommended: ${service.assignedTeam}`,
       submittedAt: today,
@@ -621,46 +667,145 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
 
     if (previewMode) {
       await new Promise((r) => window.setTimeout(r, 250));
-      setSubmittedRecord(record);
+      setSubmittedRecord(previewRecord);
       setStepIndex(flowSteps.length);
       setSubmitting(false);
       return;
     }
 
     try {
-      let persisted = record;
+      const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
 
-      if (firebaseUser) {
-        const cloudSaved = await syncApplicationToFirestore(record);
-        if (cloudSaved) persisted = cloudSaved;
+      // Authoritative server submission FIRST (mints CSPRNG AVL-YYYY-XXXXXXXX ID & computes fees)
+      const serverRes = await submitServerApplication(
+        {
+          serviceId: previewRecord.serviceId,
+          serviceTitle: previewRecord.serviceTitle,
+          applicantName: previewRecord.applicantName,
+          phone: mobileDigits || '0000000000',
+          email: previewRecord.email,
+          stateCity: previewRecord.stateCity,
+          idRef: previewRecord.idReferenceMasked,
+          notes: previewRecord.notes,
+          consentAccepted: true,
+          documents: previewRecord.documents,
+          serviceModule: service.id,
+          serviceOption: selectedOption?.id || 'default',
+          serviceRoute: modeMeta.routeId,
+          serviceDetails,
+        },
+        idToken ? { firebaseIdToken: idToken } : undefined
+      );
+      if (!serverRes.ok) {
+        setSubmitError(serverRes.err.error);
+        setSubmitting(false);
+        return;
+      }
 
-        try {
-          const idToken = await firebaseUser.getIdToken();
-          await submitServerApplication(
-            {
-              applicationId: persisted.id,
-              serviceId: persisted.serviceId,
-              serviceTitle: persisted.serviceTitle,
-              applicantName: persisted.applicantName,
-              phone: mobileDigits || '0000000000',
-              email: persisted.email,
-              stateCity: persisted.stateCity,
-              idRef: persisted.idReferenceMasked,
-              notes: persisted.notes,
-              consentAccepted: true,
-              documents: persisted.documents,
-              serviceModule: service.id,
-              serviceOption: selectedOption?.id || 'default',
-              serviceRoute: modeMeta.routeId,
-              serviceDetails,
-            },
-            { firebaseIdToken: idToken }
+      let persisted: ApplicationRecord = {
+        ...serverRes.data.application,
+        serviceModule: service.id,
+        serviceOption: selectedOption?.id || 'default',
+        serviceRoute: modeMeta.routeId,
+        serviceDetails,
+      };
+
+      // Online payment flow (Razorpay TEST mode only)
+      if (!isConsult && persisted.totalAmount > 0) {
+        const cfgRes = await fetchPaymentConfig();
+        if (
+          cfgRes.ok &&
+          cfgRes.data.configured &&
+          cfgRes.data.mode === 'test' &&
+          !cfgRes.data.liveBlocked
+        ) {
+          const orderRes = await createRazorpayOrder({
+            serviceId: service.id,
+            serviceOption: selectedOption?.id || 'default',
+            applicationId: persisted.id,
+          });
+          if (orderRes.ok) {
+            const loaded = await loadRazorpayCheckoutScript();
+            const RzpCtor = (window as unknown as { Razorpay?: RazorpayConstructor }).Razorpay;
+            if (loaded && RzpCtor) {
+              const payOutcome = await new Promise<'paid' | 'cancelled' | 'failed'>((resolve) => {
+                const rzp = new RzpCtor({
+                  key: orderRes.data.keyId,
+                  amount: orderRes.data.amountPaise,
+                  currency: orderRes.data.currency,
+                  name: 'AVELON',
+                  description: `${service.shortName} · ${optionLabel}`,
+                  order_id: orderRes.data.orderId,
+                  prefill: {
+                    name: persisted.applicantName,
+                    email: persisted.email,
+                    contact: mobileDigits,
+                  },
+                  theme: { color: '#2563eb' },
+                  modal: {
+                    ondismiss: () => resolve('cancelled'),
+                  },
+                  handler: async (resp: RazorpayCheckoutResponse) => {
+                    const verifyRes = await verifyRazorpayPayment({
+                      razorpay_order_id: resp.razorpay_order_id,
+                      razorpay_payment_id: resp.razorpay_payment_id,
+                      razorpay_signature: resp.razorpay_signature,
+                      applicationId: persisted.id,
+                    });
+                    if (verifyRes.ok && verifyRes.data.verified) {
+                      persisted = {
+                        ...persisted,
+                        paymentStatus: 'verified',
+                        paymentMode: 'Razorpay Verified (TEST)',
+                        status:
+                          persisted.status === 'Submitted' ||
+                          persisted.status === 'Payment Pending'
+                            ? 'Admin Verified'
+                            : persisted.status,
+                      };
+                      resolve('paid');
+                    } else {
+                      resolve('failed');
+                    }
+                  },
+                });
+                rzp.on('payment.failed', () => resolve('failed'));
+                rzp.open();
+              });
+              if (payOutcome === 'cancelled') {
+                setPaymentNotice(
+                  'Request saved with payment pending. You can complete payment from My Requests later.'
+                );
+              } else if (payOutcome === 'failed') {
+                setPaymentNotice(
+                  'Payment could not be verified. Your request is saved with payment pending.'
+                );
+              }
+            } else {
+              setPaymentNotice(
+                'Payment checkout could not load right now. Request saved with payment pending.'
+              );
+            }
+          } else {
+            setPaymentNotice(orderRes.err.error || 'Request saved with payment pending.');
+          }
+        } else {
+          setPaymentNotice(
+            cfgRes.ok && cfgRes.data.liveBlocked
+              ? 'Live payments are disabled during testing. Request saved with payment pending.'
+              : 'Online payment gateway (test mode) is not configured yet. Request saved with payment pending.'
           );
-        } catch (err) {
-          console.warn('Server queue mirror warning:', err);
         }
+      }
 
-        await createNotificationInFirestore(firebaseUser.uid, {
+      // Secondary non-blocking Firestore mirror for Firebase-authenticated users
+      if (firebaseUser) {
+        const safeMirror: ApplicationRecord = {
+          ...persisted,
+          paymentStatus: persisted.paymentStatus === 'verified' ? 'pending' : (persisted.paymentStatus ?? 'pending'),
+        };
+        void syncApplicationToFirestore(safeMirror).catch(() => undefined);
+        void createNotificationInFirestore(firebaseUser.uid, {
           kind: 'status',
           title: isConsult
             ? `Consultation requested · ${service.shortName}`
@@ -668,36 +813,6 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
           message: `Request ${persisted.id} (${optionLabel}) received. Our team will reach out shortly.`,
           targetScreen: 'applications',
         }).catch(() => undefined);
-      } else {
-        const serverRes = await submitServerApplication({
-          applicationId: record.id,
-          serviceId: record.serviceId,
-          serviceTitle: record.serviceTitle,
-          applicantName: record.applicantName,
-          phone: mobileDigits || '0000000000',
-          email: record.email,
-          stateCity: record.stateCity,
-          idRef: record.idReferenceMasked,
-          notes: record.notes,
-          consentAccepted: true,
-          documents: record.documents,
-          serviceModule: service.id,
-          serviceOption: selectedOption?.id || 'default',
-          serviceRoute: modeMeta.routeId,
-          serviceDetails,
-        });
-        if (!serverRes.ok) {
-          setSubmitError(serverRes.err.error);
-          setSubmitting(false);
-          return;
-        }
-        persisted = {
-          ...serverRes.data.application,
-          serviceModule: service.id,
-          serviceOption: selectedOption?.id || 'default',
-          serviceRoute: modeMeta.routeId,
-          serviceDetails,
-        };
       }
 
       setSubmittedRecord(persisted);
@@ -2092,7 +2207,23 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
                   <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                     Status: {submittedRecord.status}
                   </span>
+                  {submittedRecord.paymentStatus && (
+                    <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                      Payment:{' '}
+                      {submittedRecord.paymentStatus === 'verified'
+                        ? 'Verified'
+                        : submittedRecord.totalAmount === 0
+                          ? 'Free / ₹0'
+                          : 'Pending'}
+                    </span>
+                  )}
                 </div>
+
+                {paymentNotice && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl px-4 py-2.5 max-w-md mx-auto">
+                    {paymentNotice}
+                  </p>
+                )}
 
                 <div className="flex flex-wrap justify-center gap-2.5 pt-1">
                   {workflow.showReceiptButton !== false && !previewMode && (

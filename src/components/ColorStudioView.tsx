@@ -9,8 +9,7 @@ interface ColorStudioViewProps {
   onToggleMobileFrame: () => void;
 }
 
-const REFERENCE_SCREENSHOT =
-  '/assets/aistudio/Screenshot_2026-12-23-14-26-38-40_40deb401b9ffe8e1df2f1cc5ba480b12_c67ebfe8.jpg';
+const REFERENCE_SCREENSHOT = '/src/assets/images/color-studio-ref.jpg';
 
 function ColorMiniSpecimen({ theme }: { theme: ExpressColorTheme }) {
   const { swatches } = theme;

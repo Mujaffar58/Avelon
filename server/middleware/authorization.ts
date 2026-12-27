@@ -266,6 +266,9 @@ export function canDeleteVaultFile(actor: PolicyActor, entry: EncryptedVaultFile
 
 export function canAccessNotification(actor: PolicyActor, notif: ServerNotification): boolean {
   if (notif.recipientScope === 'all') return true;
+  if (notif.recipientScope === 'role:customer') {
+    return actor.role === 'customer' || actor.role === 'partner_pending';
+  }
   if (notif.recipientScope === 'role:admin' && (actor.role === 'admin' || actor.role === 'staff')) {
     return true;
   }

@@ -331,20 +331,25 @@ export function CaseInspectorDrawer({
     setFeedback(null);
     let updated: ApplicationRecord = {
       ...application,
-      paymentStatus: decision === 'verified' ? 'verified' : 'upi_pending_verify',
+      paymentStatus: decision === 'verified' ? 'verified' : 'failed',
     };
     let saved = false;
     if (isServerAuthed) {
-      const res = await verifyApplicationPayment(application.id, decision);
+      const apiDecision = decision === 'verified' ? 'verify' : 'reject';
+      const res = await verifyApplicationPayment(application.id, apiDecision);
       if (res.ok) {
         updated = res.data.application;
         saved = true;
+      } else {
+        setBusy(false);
+        setFeedback({ kind: 'err', text: res.err.error });
+        return;
       }
     }
     if (isFirebaseAdmin) {
       try {
         await updateApplicationInFirestore(application.id, {
-          paymentStatus: decision === 'verified' ? 'verified' : 'upi_pending_verify',
+          paymentStatus: decision === 'verified' ? 'verified' : 'failed',
         });
         saved = true;
       } catch (err) {
@@ -817,20 +822,35 @@ export function CaseInspectorDrawer({
                   : [];
                 const detailsObj = application.serviceDetails || {};
                 const submittedFields =
-                  detailsObj.fields && typeof detailsObj.fields === 'object'
-                    ? (detailsObj.fields as Record<string, unknown>)
-                    : {};
+                  detailsObj.basicInfo && typeof detailsObj.basicInfo === 'object'
+                    ? (detailsObj.basicInfo as Record<string, unknown>)
+                    : detailsObj.fields && typeof detailsObj.fields === 'object'
+                      ? (detailsObj.fields as Record<string, unknown>)
+                      : {};
+                const resolvedMode =
+                  typeof detailsObj.requestMode === 'string'
+                    ? detailsObj.requestMode
+                    : typeof detailsObj.proceedMode === 'string'
+                      ? detailsObj.proceedMode
+                      : undefined;
                 return (
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <p className="font-semibold text-slate-900 dark:text-white">
                         {catSvc?.name || application.serviceTitle} — Submitted Snapshot
                       </p>
-                      {application.serviceRoute && (
-                        <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-300">
-                          {ROUTE_LABELS[application.serviceRoute]?.short || 'Assisted'}
-                        </span>
-                      )}
+                      <div className="flex items-center gap-1.5">
+                        {typeof application.serviceConfigSnapshot?.versionNumber === 'number' && (
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-mono text-slate-600 dark:text-slate-300">
+                            v{application.serviceConfigSnapshot.versionNumber}
+                          </span>
+                        )}
+                        {application.serviceRoute && (
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-300">
+                            {ROUTE_LABELS[application.serviceRoute]?.short || 'Assisted'}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                       {typeof detailsObj.optionLabel === 'string' && (
@@ -839,11 +859,11 @@ export function CaseInspectorDrawer({
                           <strong>{detailsObj.optionLabel}</strong>
                         </p>
                       )}
-                      {typeof detailsObj.proceedMode === 'string' && (
+                      {resolvedMode && (
                         <p className="sm:col-span-2">
                           <span className="text-slate-500">Proceed Mode:</span>{' '}
                           <strong className="capitalize">
-                            {detailsObj.proceedMode === 'consult_first'
+                            {resolvedMode === 'consult_first'
                               ? 'Consult First – Talk to Team'
                               : 'Pay Now – Get Started'}
                           </strong>

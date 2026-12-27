@@ -14,9 +14,48 @@ import {
   processedWebhookPayments,
   pushNotification,
 } from '../repositories/store.js';
-import type { PaymentTransaction, ServerUser } from '../types/index.js';
+import type { PaymentTransaction, ServerApplication, ServerUser } from '../types/index.js';
 import { verifyHmacSha256 } from '../utils/crypto.js';
 import { displayDate, shortTimestamp } from '../utils/formatting.js';
+
+function markApplicationPaymentVerified(
+  appRecord: ServerApplication,
+  tx: PaymentTransaction,
+  orderId: string,
+  paymentId: string,
+  sourceLabel: string
+): void {
+  const alreadyVerified =
+    appRecord.paymentStatus === 'verified' &&
+    appRecord.razorpayPaymentId === paymentId &&
+    appRecord.razorpayOrderId === orderId;
+  appRecord.paymentStatus = 'verified';
+  appRecord.razorpayOrderId = orderId;
+  appRecord.razorpayPaymentId = paymentId;
+  appRecord.paymentMode = `Razorpay Verified (${tx.mode.toUpperCase()})`;
+  appRecord.updatedAt = displayDate();
+  if (appRecord.status === 'Submitted' || appRecord.status === 'Payment Pending') {
+    appRecord.status = 'Admin Verified';
+  }
+  if (!alreadyVerified) {
+    appRecord.publicTimeline.push({
+      id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      authorRole: 'system',
+      authorLabel: sourceLabel,
+      statusTag: appRecord.status,
+      message: `Online payment verified (${paymentId.slice(-6)}).`,
+      timestamp: shortTimestamp(),
+    });
+    pushNotification({
+      recipientScope: `user:${appRecord.ownerId}`,
+      kind: 'payment',
+      title: `Payment verified · ${appRecord.id}`,
+      message: `₹${tx.totalAmount} received and verified securely.`,
+      targetScreen: 'applications',
+    });
+  }
+  markApplicationDirty(appRecord);
+}
 
 export function getPublicPaymentConfig() {
   const rzp = getRazorpayConfig();
@@ -288,30 +327,7 @@ export function verifyRazorpayPayment(
       return { ok: false as const, status: 400, error: 'Payment amount does not match this application fee.' };
     }
 
-    appRecord.paymentStatus = 'verified';
-    appRecord.razorpayOrderId = orderId;
-    appRecord.razorpayPaymentId = paymentId;
-    appRecord.paymentMode = `Razorpay Verified (${tx.mode.toUpperCase()})`;
-    appRecord.updatedAt = displayDate();
-    if (appRecord.status === 'Submitted' || appRecord.status === 'Payment Pending') {
-      appRecord.status = 'Admin Verified';
-    }
-    appRecord.publicTimeline.push({
-      id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-      authorRole: 'system',
-      authorLabel: 'Razorpay Verified',
-      statusTag: appRecord.status,
-      message: `Online payment verified (${paymentId.slice(-6)}).`,
-      timestamp: shortTimestamp(),
-    });
-    markApplicationDirty(appRecord);
-    pushNotification({
-      recipientScope: `user:${appRecord.ownerId}`,
-      kind: 'payment',
-      title: `Payment verified · ${appRecord.id}`,
-      message: `₹${tx.totalAmount} received and verified securely.`,
-      targetScreen: 'applications',
-    });
+    markApplicationPaymentVerified(appRecord, tx, orderId, paymentId, 'Razorpay Verified');
   }
 
   const nowIso = new Date().toISOString();
@@ -406,14 +422,10 @@ export function processRazorpayWebhook(
       tx.updatedAtIso = tx.verifiedAtIso;
       markPaymentDirty(tx);
     }
-    if (orderId) {
+    if (orderId && tx) {
       for (const app of applicationsStore.values()) {
-        if (app.razorpayOrderId === orderId || (tx?.applicationId && app.id === tx.applicationId)) {
-          app.paymentStatus = 'verified';
-          app.razorpayOrderId = orderId;
-          app.razorpayPaymentId = paymentId;
-          app.updatedAt = displayDate();
-          markApplicationDirty(app);
+        if (app.razorpayOrderId === orderId || (tx.applicationId && app.id === tx.applicationId)) {
+          markApplicationPaymentVerified(app, tx, orderId, paymentId, 'Razorpay Webhook');
           break;
         }
       }

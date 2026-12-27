@@ -12,12 +12,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'favicon.ico',
-          'apple-touch-icon.png',
-          'icon.svg',
-          'icon-maskable.svg',
-        ],
+        includeAssets: [],
         manifest: {
           id: '/',
           name: 'Avelon — Unified Digital Services',
@@ -70,9 +65,16 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,jpg,woff,woff2}'],
-          globIgnores: ['**/node_modules/**/*', 'sw.js', 'workbox-*.js'],
+          maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,woff,woff2}'],
+          globIgnores: [
+            '**/node_modules/**/*',
+            'sw.js',
+            'workbox-*.js',
+            'assets/aistudio/**',
+            '**/color-studio-ref.jpg',
+            'pwa-*.png',
+          ],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/admin(\/|$)/],
           runtimeCaching: [
@@ -111,7 +113,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.NODE_ENV !== 'production' && false,
           type: 'module',
           navigateFallbackAllowlist: [/^\/$/],
         },
@@ -137,6 +139,27 @@ export default defineConfig(() => {
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+              return 'react-vendor';
+            }
+            if (id.includes('node_modules/firebase/')) {
+              return 'firebase-vendor';
+            }
+            if (id.includes('node_modules/framer-motion/') || id.includes('node_modules/lucide-react/')) {
+              return 'ui-motion';
+            }
+            if (id.includes('/src/data/newCatalogue')) {
+              return 'catalogue-data';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
     },

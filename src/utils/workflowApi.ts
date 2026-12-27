@@ -183,23 +183,29 @@ export async function assignApplicationHandler(
   input: {
     assignedTo: string;
     assignedTeamType: string;
+    partnerUserId?: string;
     assignedPartnerUserId?: string;
   }
 ) {
+  const canonicalPartnerId = input.partnerUserId ?? input.assignedPartnerUserId;
   return workflowRequest<{ application: ApplicationRecord }>(
     `/api/admin/applications/${encodeURIComponent(appId)}/assign`,
     {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        assignedTo: input.assignedTo,
+        assignedTeamType: input.assignedTeamType,
+        ...(canonicalPartnerId ? { partnerUserId: canonicalPartnerId } : {}),
+      }),
     }
   );
 }
 
 export async function verifyApplicationPayment(
   appId: string,
-  decision: 'verified' | 'pending'
+  decision: 'verify' | 'reject'
 ) {
-  return workflowRequest<{ application: ApplicationRecord }>(
+  return workflowRequest<{ application: ApplicationRecord; duplicate?: boolean }>(
     `/api/admin/applications/${encodeURIComponent(appId)}/verify-payment`,
     {
       method: 'POST',
@@ -213,6 +219,7 @@ export async function updateWorkflowStatus(
   appId: string,
   input: {
     status: ApplicationStatus;
+    note?: string;
     remark?: string;
     actionRequiredDocLabel?: string;
     panAckNumber?: string;
@@ -224,11 +231,15 @@ export async function updateWorkflowStatus(
     appointmentDetails?: string;
   }
 ) {
+  const note = input.note ?? input.remark;
   return workflowRequest<{ application: ApplicationRecord }>(
     `/api/${roleScope}/applications/${encodeURIComponent(appId)}/status`,
     {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        ...input,
+        ...(note ? { note, remark: note } : {}),
+      }),
     }
   );
 }
@@ -403,7 +414,7 @@ export async function updateAdminTicketStatus(
 export async function fetchAdminTickets() {
   return workflowRequest<{
     tickets: import('../types/avelon').SupportTicket[];
-    counts: { open: number; inProgress: number; resolved: number };
+    counts: { open: number; inProgress: number; resolved: number; total?: number };
   }>('/api/admin/tickets');
 }
 
@@ -414,11 +425,13 @@ export async function sendAdminBroadcast(input: {
   targetScreen: 'applications' | 'profile' | 'help' | 'admin' | 'partner';
 }) {
   return workflowRequest<{
+    notificationId: string;
     notification: {
       id: string;
       title: string;
       message: string;
-      audience: 'all' | 'customer' | 'partner';
+      audience: 'all' | 'customer' | 'partner' | 'admin';
+      recipientScope: string;
       targetScreen: string;
       timestamp: string;
     };
@@ -514,12 +527,15 @@ export async function fetchPaymentConfig() {
   );
 }
 
-export async function createRazorpayOrder(serviceId: string) {
+export async function createRazorpayOrder(
+  input: string | { serviceId: string; serviceOption?: string; applicationId?: string }
+) {
+  const payload = typeof input === 'string' ? { serviceId: input } : input;
   return workflowRequest<import('../types/avelon').RazorpayOrderPayload>(
     '/api/payments/create-order',
     {
       method: 'POST',
-      body: JSON.stringify({ serviceId }),
+      body: JSON.stringify(payload),
     }
   );
 }

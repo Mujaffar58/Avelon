@@ -163,29 +163,28 @@ export function SmartVaultManager({
             fileSizeBytes: res.data.sizeBytes,
             mimeType: res.data.mimeType,
           };
-        } else if (!firebaseUser?.emailVerified) {
+        } else {
           setUploading(false);
-          setError(res.err.error);
+          setError(res.err.error || 'Encrypted upload failed. Please try again.');
           return;
         }
       } catch (err) {
-        if (!firebaseUser?.emailVerified) {
-          setUploading(false);
-          setError(err instanceof Error ? err.message : 'Upload failed.');
-          return;
-        }
+        setUploading(false);
+        setError(err instanceof Error ? err.message : 'Upload failed.');
+        return;
       }
       setUploading(false);
     }
 
     const rawVal = rawId.trim() || `VAULT-${Math.floor(1000 + Math.random() * 9000)}`;
+    const maskedVal = maskIdNumber(rawVal);
     const newDoc: VaultDocument = {
       id: `v-${Date.now()}`,
       title: title.trim(),
       issuer: issuer.trim() || 'Citizen Upload',
       category,
-      maskedValue: maskIdNumber(rawVal),
-      rawPreviewValue: rawVal,
+      maskedValue: maskedVal,
+      rawPreviewValue: maskedVal,
       fileName:
         uploadedMeta.fileName ||
         pickedFile?.fileName ||
@@ -361,7 +360,7 @@ export function SmartVaultManager({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[11px] text-slate-500 inline-flex items-center gap-1.5">
                   <Lock className="w-3.5 h-3.5 text-accent shrink-0" />
-                  Uploaded PDF/JPG/PNG scans are encrypted with AES-256-GCM in server memory.
+                  Uploaded PDF/JPG/PNG scans are encrypted with AES-256-GCM in encrypted persistent storage.
                 </p>
                 <button
                   type="submit"

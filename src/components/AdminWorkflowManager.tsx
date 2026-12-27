@@ -45,7 +45,7 @@ interface AdminWorkflowManagerProps {
 }
 
 export const AdminWorkflowManager: React.FC<AdminWorkflowManagerProps> = ({ cardStyle }) => {
-  const { catalogue, categories, services, saving, saveCatalogue } = useCatalogue();
+  const { catalogue, categories, services, saving, saveStudioDraft, publishStudioDraft } = useCatalogue();
 
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string>(() => services[0]?.id || '');
@@ -153,16 +153,25 @@ export const AdminWorkflowManager: React.FC<AdminWorkflowManagerProps> = ({ card
     };
 
     const nextServices = services.map((s) => (s.id === updated.id ? updated : s));
-    const res = await saveCatalogue({
+    const nextCatalogue = {
       ...catalogue,
-      version: 2,
+      version: 2 as const,
       categories,
       services: nextServices,
-    });
-    if (res.ok) {
-      showToast('ok', `Saved workflow for "${updated.name}".`);
+    };
+    const draftRes = await saveStudioDraft(nextCatalogue);
+    if (!draftRes.ok) {
+      showToast('err', draftRes.error);
+      return;
+    }
+    const pubRes = await publishStudioDraft(
+      draftRes.draft,
+      `Updated workflow for ${updated.name}`
+    );
+    if (pubRes.ok) {
+      showToast('ok', `Published workflow v${pubRes.versionEntry.versionNumber} for "${updated.name}".`);
     } else {
-      showToast('err', res.error);
+      showToast('err', pubRes.error);
     }
   };
 
