@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import { resolveServiceFee } from '../repositories/catalogueRepo.js';
 import {
+  canAccessApplicationThread as canAccessThreadPolicy,
+  isPartnerAssignedToApplication,
+} from '../middleware/authorization.js';
+import {
   applicationsStore,
+  flushOperationalState,
   logAudit,
   messagesStore,
   pushNotification,
@@ -18,7 +23,6 @@ import { generateAppRefId, maskIdRef, maskPhone, maskUpiRef } from '../utils/cry
 import { displayDate, shortTimestamp } from '../utils/formatting.js';
 import {
   VALID_SERVICE_ROUTES,
-  VALID_WORKFLOW_STATUSES,
   isValidServiceModule,
   normalizeDocMime,
   sanitizeIncomingPanDetails,
@@ -36,19 +40,14 @@ export function sanitizeForTeam(app: ServerApplication) {
 }
 
 export function isPartnerAuthorizedForApp(user: ServerUser, app: ServerApplication): boolean {
-  if (user.role === 'admin') return true;
-  if (user.role !== 'partner') return false;
-  return app.assignedPartnerUserId === user.id;
+  return isPartnerAssignedToApplication(user, app);
 }
 
 export function canAccessApplicationThread(
   user: ServerUser,
   app: ServerApplication
 ): boolean {
-  if (user.role === 'admin') return true;
-  if (app.ownerId === user.id) return true;
-  if (user.role === 'partner' && app.assignedPartnerUserId === user.id) return true;
-  return false;
+  return canAccessThreadPolicy(user, app);
 }
 
 function buildSafeDocs(rawDocs: unknown): ServerDocMeta[] {
@@ -141,10 +140,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     id,
     ownerId: caller.id,
     serviceId: fee.serviceId,
-    serviceTitle:
-      typeof body.serviceTitle === 'string' && body.serviceTitle.trim().length > 0
-        ? body.serviceTitle.trim().slice(0, 140)
-        : fee.title,
+    serviceTitle: fee.title,
     categoryLabel: fee.categoryLabel,
     applicantName,
     mobileMasked: maskPhone(String(body.phone || '')),
@@ -188,6 +184,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
   };
 
   applicationsStore.set(id, record);
+  flushOperationalState();
   pushNotification({
     recipientScope: 'role:admin',
     kind: 'status',
@@ -239,16 +236,20 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
     }
 
     const now = new Date();
-    const statusCandidate = String(obj.status || 'Submitted') as WorkflowStatus;
-    const safeStatus: WorkflowStatus = VALID_WORKFLOW_STATUSES.has(statusCandidate)
-      ? statusCandidate
-      : 'Submitted';
+    // Non-admin clients can only mirror new applications as 'Submitted' — never self-verify/complete
+    const safeStatus: WorkflowStatus =
+      caller.role === 'admin' && typeof obj.status === 'string' && obj.status.trim().length > 0
+        ? (obj.status.trim() as WorkflowStatus)
+        : 'Submitted';
 
     const record: ServerApplication = {
       id,
       ownerId: caller.id,
       serviceId: fee!.serviceId,
-      serviceTitle: String(obj.serviceTitle || fee!.title).slice(0, 140),
+      serviceTitle:
+        caller.role === 'admin' && typeof obj.serviceTitle === 'string' && obj.serviceTitle.trim().length > 0
+          ? obj.serviceTitle.trim().slice(0, 140)
+          : fee!.title,
       categoryLabel: fee!.categoryLabel,
       applicantName: String(obj.applicantName || caller.fullName).slice(0, 120),
       mobileMasked: maskPhone(String(obj.mobileMasked || '')),
@@ -262,7 +263,7 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
       status: safeStatus,
       paymentStatus: 'pending',
       paymentMode: String(obj.paymentMode || 'Synced from Firestore').slice(0, 120),
-      assignedTo: String(obj.assignedTo || 'Unassigned').slice(0, 120),
+      assignedTo: caller.role === 'admin' ? String(obj.assignedTo || 'Unassigned').slice(0, 120) : 'Unassigned',
       assignedTeamType: `Recommended: ${fee!.recommendedAssignee}`,
       notes: typeof obj.notes === 'string' ? obj.notes.slice(0, 600) : undefined,
       submittedAt: typeof obj.submittedAt === 'string' ? obj.submittedAt.slice(0, 64) : displayDate(),
@@ -282,7 +283,7 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
       ],
       internalNotes: [],
       payoutStatus: 'not_applicable',
-      escalated: Boolean(obj.escalated),
+      escalated: false,
       serviceModule: fee!.serviceId,
       serviceOption: fee!.optionId,
       serviceRoute: fee!.serviceRoute,
@@ -290,6 +291,10 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
     };
     applicationsStore.set(id, record);
     synced += 1;
+  }
+
+  if (synced > 0) {
+    flushOperationalState();
   }
 
   return { ok: true as const, synced };
@@ -314,13 +319,19 @@ export function postApplicationMessage(
     appId,
     senderId: user.id,
     senderName: user.fullName,
-    senderRole: user.role === 'admin' ? 'admin' : user.role === 'partner' ? 'partner' : 'customer',
+    senderRole:
+      user.role === 'admin' || user.role === 'staff'
+        ? 'admin'
+        : user.role === 'partner'
+          ? 'partner'
+          : 'customer',
     body,
     timestamp: shortTimestamp(),
   };
   const thread = messagesStore.get(appId) || [];
   thread.push(msg);
   messagesStore.set(appId, thread);
+  flushOperationalState();
 
   if (user.role === 'customer') {
     pushNotification({

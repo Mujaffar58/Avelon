@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { PersistenceUnavailableError } from '../repositories/persistence.js';
 import { logger } from '../utils/logger.js';
 
 export function errorHandler(
@@ -7,6 +8,18 @@ export function errorHandler(
   res: Response,
   _next: NextFunction
 ): void {
+  if (err instanceof PersistenceUnavailableError) {
+    logger.error('persistence_unavailable', {
+      method: req.method,
+      path: req.path,
+      error: err.message,
+    });
+    if (res.headersSent) return;
+    res.status(503).json({
+      error: 'Durable data storage is temporarily unavailable. Your change was not saved.',
+    });
+    return;
+  }
   logger.error('unhandled_api_error', {
     method: req.method,
     path: req.path,

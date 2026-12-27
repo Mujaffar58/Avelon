@@ -4,10 +4,12 @@ import {
   LOCKOUT_WINDOW_MS,
   MAX_FAILED_MPIN_ATTEMPTS,
   MAX_FAILED_PASSWORD_ATTEMPTS,
+  getAdminBootstrapTokenEnv,
   getAdminPasscodeEnv,
 } from '../config/env.js';
 import {
   applicationsStore,
+  flushOperationalState,
   logAudit,
   pushNotification,
   runtimeState,
@@ -88,6 +90,7 @@ export function createSessionForUser(
     revoked: false,
   };
   sessionsStore.set(session.id, session);
+  flushOperationalState();
   return { rawToken, session };
 }
 
@@ -101,58 +104,146 @@ export function countActiveAdmins(): number {
 
 export function getAdminSetupStatus() {
   const envConfigured = Boolean(getAdminPasscodeEnv());
-  const claimed = Boolean(runtimeState.claimedAdminPasskeyHash);
+  const bootstrapTokenConfigured = Boolean(getAdminBootstrapTokenEnv());
+  const claimed = Boolean(runtimeState.provisioningLocked || runtimeState.claimedAdminPasskeyHash);
+  const adminCount = countActiveAdmins();
+  const needsFirstRunClaim = !envConfigured && !claimed && bootstrapTokenConfigured;
   return {
-    adminExists: envConfigured || claimed || countActiveAdmins() > 0,
+    // Canonical fields
+    adminExists: envConfigured || claimed || adminCount > 0,
     envConfigured,
     claimed,
-    claimRequired: !envConfigured && !claimed,
+    claimRequired: needsFirstRunClaim,
+    bootstrapTokenRequired: bootstrapTokenConfigured && !envConfigured && !claimed,
+    provisioningLocked: envConfigured || claimed,
+    // Compatibility fields matching AdminPortalGate UI types
+    usingEnvPasscode: envConfigured,
+    needsFirstRunClaim,
+    adminCount,
   };
 }
 
-export function claimFirstRunAdmin(input: {
-  fullName: string;
-  passcode: string;
-  confirmPasscode: string;
-  consentAccepted: boolean;
-}, req: Request) {
+function timingSafeMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Controlled one-time administrator provisioning.
+ * - Disabled permanently if ADMIN_PASSCODE is configured in env.
+ * - Rejected permanently if already provisioned (persisted across server restarts).
+ * - Requires a valid operator-supplied ADMIN_BOOTSTRAP_TOKEN (never public self-service).
+ */
+export function claimFirstRunAdmin(
+  input: {
+    fullName?: string;
+    passcode?: string;
+    confirmPasscode?: string;
+    bootstrapToken?: string;
+    consentAccepted?: boolean;
+  },
+  req: Request
+) {
   if (getAdminPasscodeEnv()) {
+    logAudit({
+      actorId: 'anonymous',
+      actorLabel: 'Admin Provisioning',
+      actorRole: 'anonymous',
+      action: 'admin_provision_rejected',
+      targetSummary: 'Blocked: ADMIN_PASSCODE already governs administrator access',
+      outcome: 'blocked',
+    });
     return {
       ok: false as const,
       status: 403,
       error: 'Admin access is managed by server secret ADMIN_PASSCODE.',
     };
   }
-  if (runtimeState.claimedAdminPasskeyHash) {
+
+  if (runtimeState.provisioningLocked || runtimeState.claimedAdminPasskeyHash) {
+    logAudit({
+      actorId: 'anonymous',
+      actorLabel: 'Admin Provisioning',
+      actorRole: 'anonymous',
+      action: 'admin_provision_rejected',
+      targetSummary: 'Blocked: duplicate administrator provisioning attempt',
+      outcome: 'blocked',
+    });
     return {
       ok: false as const,
       status: 403,
-      error: 'First-run admin claim is already locked.',
+      error: 'Administrator provisioning is already completed and permanently locked.',
     };
   }
+
+  const configuredBootstrap = getAdminBootstrapTokenEnv();
+  if (!configuredBootstrap) {
+    logAudit({
+      actorId: 'anonymous',
+      actorLabel: 'Admin Provisioning',
+      actorRole: 'anonymous',
+      action: 'admin_provision_rejected',
+      targetSummary: 'Blocked: public claim attempted without ADMIN_BOOTSTRAP_TOKEN configured',
+      outcome: 'blocked',
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      error:
+        'Public administrator claiming is disabled. Configure ADMIN_PASSCODE (recommended) or a one-time ADMIN_BOOTSTRAP_TOKEN in Settings -> Secrets.',
+    };
+  }
+
+  const providedToken = String(
+    input.bootstrapToken || req.headers['x-admin-bootstrap-token'] || ''
+  ).trim();
+  if (!providedToken || !timingSafeMatch(providedToken, configuredBootstrap)) {
+    logAudit({
+      actorId: 'anonymous',
+      actorLabel: 'Admin Provisioning',
+      actorRole: 'anonymous',
+      action: 'admin_provision_rejected',
+      targetSummary: 'Blocked: invalid administrator bootstrap token',
+      outcome: 'blocked',
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Invalid or missing administrator setup token.',
+    };
+  }
+
   const fullName = (input.fullName || 'Primary Admin').trim().slice(0, 80);
   const passcode = (input.passcode || '').trim();
   const confirmPasscode = (input.confirmPasscode || '').trim();
-  if (!input.consentAccepted) {
+  if (input.consentAccepted === false) {
     return { ok: false as const, status: 400, error: 'Please accept the admin security policy.' };
   }
-  if (passcode.length < 8) {
+  if (passcode.length < 10) {
     return {
       ok: false as const,
       status: 400,
-      error: 'Admin passkey must be at least 8 characters.',
+      error: 'Admin passkey must be at least 10 characters.',
     };
   }
   if (confirmPasscode && passcode !== confirmPasscode) {
     return { ok: false as const, status: 400, error: 'Passkeys do not match.' };
   }
 
-  runtimeState.claimedAdminPasskeyHash = hashSecret(passcode);
-  runtimeState.claimedAdminAt = new Date().toISOString();
-  runtimeState.claimedAdminByLabel = fullName;
-
   const adminId = 'ADMIN-PRIMARY';
   const nowIso = new Date().toISOString();
+  const passkeyHash = hashSecret(passcode);
+
+  runtimeState.claimedAdminPasskeyHash = passkeyHash;
+  runtimeState.claimedAdminAt = nowIso;
+  runtimeState.claimedAdminByLabel = fullName;
+  runtimeState.claimedAdminId = adminId;
+  runtimeState.provisioningLocked = true;
+  runtimeState.adminFailedAttempts = 0;
+  runtimeState.adminLockedUntil = 0;
+
   const user: ServerUser = {
     id: adminId,
     fullName,
@@ -160,7 +251,7 @@ export function claimFirstRunAdmin(input: {
     phoneMasked: '+91 •••••• 0000',
     role: 'admin',
     status: 'active',
-    passwordHash: runtimeState.claimedAdminPasskeyHash,
+    passwordHash: passkeyHash,
     mpinHash: null,
     failedPasswordAttempts: 0,
     failedMpinAttempts: 0,
@@ -176,13 +267,15 @@ export function claimFirstRunAdmin(input: {
   usersStore.set(adminId, user);
   usersByEmailStore.set(user.email, adminId);
 
+  // Persist lock + admin user atomically before returning success
+  flushOperationalState();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
     actorId: adminId,
     actorLabel: fullName,
     actorRole: 'admin',
     action: 'admin_claimed',
-    targetSummary: 'First-run admin passkey claimed and locked',
+    targetSummary: 'Controlled one-time administrator provisioning completed and locked',
     outcome: 'success',
   });
   return { ok: true as const, user, rawToken };
@@ -193,23 +286,55 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
   if (!passcode) {
     return { ok: false as const, status: 400, error: 'Please enter the admin passkey.' };
   }
+
+  if (runtimeState.adminLockedUntil && Date.now() < runtimeState.adminLockedUntil) {
+    const retryAfterSeconds = Math.ceil((runtimeState.adminLockedUntil - Date.now()) / 1000);
+    return {
+      ok: false as const,
+      status: 423,
+      error: `Admin portal temporarily locked due to repeated failed attempts. Retry in ${retryAfterSeconds}s.`,
+      retryAfterSeconds,
+    };
+  }
+
   const envPass = getAdminPasscodeEnv();
   let matched = false;
   if (envPass) {
-    const a = Buffer.from(passcode);
-    const b = Buffer.from(envPass);
-    matched = a.length === b.length && crypto.timingSafeEqual(a, b);
+    matched = timingSafeMatch(passcode, envPass);
   } else if (runtimeState.claimedAdminPasskeyHash) {
     matched = verifySecret(passcode, runtimeState.claimedAdminPasskeyHash);
   } else {
     return {
       ok: false as const,
       status: 409,
-      error: 'No admin passkey is configured yet. Complete first-run setup or set ADMIN_PASSCODE.',
+      error: 'Administrator access is not configured yet. Set ADMIN_PASSCODE in Settings -> Secrets.',
     };
   }
 
   if (!matched) {
+    runtimeState.adminFailedAttempts += 1;
+    let retryAfterSeconds: number | undefined;
+    if (runtimeState.adminFailedAttempts >= MAX_FAILED_PASSWORD_ATTEMPTS) {
+      runtimeState.adminLockedUntil = Date.now() + LOCKOUT_WINDOW_MS;
+      runtimeState.adminFailedAttempts = 0;
+      retryAfterSeconds = Math.ceil(LOCKOUT_WINDOW_MS / 1000);
+      flushOperationalState();
+      logAudit({
+        actorId: 'anonymous',
+        actorLabel: 'Admin Gate',
+        actorRole: 'anonymous',
+        action: 'lockout_triggered',
+        targetSummary: 'Admin passkey lockout activated (15 min)',
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 423,
+        error: `Too many invalid admin passkey attempts. Locked for ${retryAfterSeconds}s.`,
+        retryAfterSeconds,
+      };
+    }
+    flushOperationalState();
     logAudit({
       actorId: 'anonymous',
       actorLabel: 'Admin Gate',
@@ -218,10 +343,18 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
       targetSummary: 'Invalid admin passkey attempt',
       outcome: 'blocked',
     });
-    return { ok: false as const, status: 401, error: 'Invalid admin passkey.' };
+    return {
+      ok: false as const,
+      status: 401,
+      error: 'Invalid admin passkey.',
+      attemptsRemaining: Math.max(0, MAX_FAILED_PASSWORD_ATTEMPTS - runtimeState.adminFailedAttempts),
+    };
   }
 
-  const adminId = 'ADMIN-PRIMARY';
+  runtimeState.adminFailedAttempts = 0;
+  runtimeState.adminLockedUntil = 0;
+
+  const adminId = runtimeState.claimedAdminId || 'ADMIN-PRIMARY';
   let user = usersStore.get(adminId);
   if (!user) {
     user = {
@@ -248,6 +381,7 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
     usersByEmailStore.set(user.email, adminId);
   }
 
+  flushOperationalState();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
     actorId: user.id,
@@ -260,13 +394,16 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
   return { ok: true as const, user, rawToken };
 }
 
-export function registerCustomer(input: {
-  fullName: string;
-  email: string;
-  phone: string;
-  password: string;
-  consentAccepted: boolean;
-}, req: Request) {
+export function registerCustomer(
+  input: {
+    fullName: string;
+    email: string;
+    phone: string;
+    password: string;
+    consentAccepted: boolean;
+  },
+  req: Request
+) {
   const fullName = (input.fullName || '').trim().slice(0, 100);
   const email = (input.email || '').trim().toLowerCase();
   const phone = (input.phone || '').trim();
@@ -298,7 +435,7 @@ export function registerCustomer(input: {
     fullName,
     email,
     phoneMasked: maskPhone(phone),
-    role: 'customer', // Never allow public registration to elevate role
+    role: 'customer', // Strictly least privilege — never trust client role
     status: 'active',
     passwordHash: hashSecret(password),
     mpinHash: null,
@@ -315,6 +452,7 @@ export function registerCustomer(input: {
   };
   usersStore.set(id, user);
   usersByEmailStore.set(email, id);
+  flushOperationalState();
 
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
@@ -328,16 +466,19 @@ export function registerCustomer(input: {
   return { ok: true as const, user, rawToken };
 }
 
-export function applyAsPartner(input: {
-  fullName: string;
-  email: string;
-  phone: string;
-  password: string;
-  businessName: string;
-  specialty: 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
-  city: string;
-  consentAccepted: boolean;
-}, req: Request) {
+export function applyAsPartner(
+  input: {
+    fullName: string;
+    email: string;
+    phone: string;
+    password: string;
+    businessName: string;
+    specialty: 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
+    city: string;
+    consentAccepted: boolean;
+  },
+  req: Request
+) {
   const email = (input.email || '').trim().toLowerCase();
   if (!isValidEmail(email)) {
     return { ok: false as const, status: 400, error: 'Please enter a valid business email.' };
@@ -386,6 +527,7 @@ export function applyAsPartner(input: {
   };
   usersStore.set(id, user);
   usersByEmailStore.set(email, id);
+  flushOperationalState();
 
   const { rawToken } = createSessionForUser(user, req);
   pushNotification({
@@ -411,7 +553,7 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
   const userId = usersByEmailStore.get(email);
   const user = userId ? usersStore.get(userId) : undefined;
 
-  if (!user) {
+  if (!user || !user.passwordHash) {
     return {
       ok: false as const,
       status: 401,
@@ -434,6 +576,7 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
       user.lockedUntil = Date.now() + LOCKOUT_WINDOW_MS;
       user.status = 'locked';
       user.lockoutCount += 1;
+      flushOperationalState();
       logAudit({
         actorId: user.id,
         actorLabel: user.fullName,
@@ -443,6 +586,7 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
         outcome: 'blocked',
       });
     } else {
+      flushOperationalState();
       logAudit({
         actorId: user.id,
         actorLabel: user.fullName,
@@ -463,6 +607,7 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
   user.failedPasswordAttempts = 0;
   user.lockedUntil = 0;
   if (user.status === 'locked') user.status = 'active';
+  flushOperationalState();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
     actorId: user.id,
@@ -475,17 +620,45 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
   return { ok: true as const, user, rawToken };
 }
 
-export function setupUserMpin(user: ServerUser, mpin: string, currentPassword?: string) {
+export function setupUserMpin(
+  user: ServerUser,
+  mpin: string,
+  currentPassword?: string,
+  currentMpin?: string
+) {
   if (!/^\d{4}$/.test(mpin)) {
     return { ok: false as const, status: 400, error: 'MPIN must be exactly 4 digits.' };
   }
-  if (user.mpinHash && currentPassword !== undefined) {
-    if (!verifySecret(currentPassword, user.passwordHash)) {
-      return { ok: false as const, status: 401, error: 'Current password is incorrect.' };
+  // Never allow resetting an existing MPIN without verifying currentPassword or currentMpin
+  if (user.mpinHash) {
+    const verifiedByPassword =
+      typeof currentPassword === 'string' &&
+      currentPassword.length > 0 &&
+      Boolean(user.passwordHash) &&
+      verifySecret(currentPassword, user.passwordHash);
+    const verifiedByMpin =
+      typeof currentMpin === 'string' &&
+      currentMpin.length > 0 &&
+      verifySecret(currentMpin, user.mpinHash);
+    if (!verifiedByPassword && !verifiedByMpin) {
+      logAudit({
+        actorId: user.id,
+        actorLabel: user.fullName,
+        actorRole: user.role,
+        action: 'mpin_failed',
+        targetSummary: 'Blocked MPIN reset attempt without current credential verification',
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 401,
+        error: 'Current password or current MPIN is required to change your MPIN.',
+      };
     }
   }
   user.mpinHash = hashSecret(mpin);
   user.failedMpinAttempts = 0;
+  flushOperationalState();
   logAudit({
     actorId: user.id,
     actorLabel: user.fullName,
@@ -511,6 +684,7 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
       }
       user.failedMpinAttempts = 0;
     }
+    flushOperationalState();
     logAudit({
       actorId: user.id,
       actorLabel: user.fullName,
@@ -528,6 +702,7 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
     };
   }
   user.failedMpinAttempts = 0;
+  flushOperationalState();
   logAudit({
     actorId: user.id,
     actorLabel: user.fullName,
@@ -582,6 +757,7 @@ export function decidePartnerApplicant(
   target.role = newRole;
   target.partnerDetails.status = decision === 'approve' ? 'approved' : 'rejected';
   target.partnerDetails.reviewedAt = new Date().toISOString();
+  flushOperationalState();
 
   pushNotification({
     recipientScope: `user:${target.id}`,

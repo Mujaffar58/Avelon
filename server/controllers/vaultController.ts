@@ -1,12 +1,14 @@
 import type { Response } from 'express';
 import { ALLOWED_DOC_MIMES, MAX_UPLOAD_BYTES } from '../config/env.js';
-import { applicationsStore, logAudit } from '../repositories/store.js';
+import { canAccessVaultFile, canDeleteVaultFile } from '../middleware/authorization.js';
+import { applicationsStore, flushOperationalState, logAudit } from '../repositories/store.js';
 import {
   decryptVaultFile,
   deleteEncryptedVaultFile,
   getEncryptedVaultFile,
   isPersistentVaultKeyActive,
   saveEncryptedVaultFile,
+  updateEncryptedVaultFileLink,
 } from '../repositories/vaultRepo.js';
 import type { AuthedRequest } from '../types/index.js';
 import { sanitizeDownloadFilename, verifyFileMagicBytes } from '../validators/index.js';
@@ -63,7 +65,7 @@ export function handleUploadVaultFile(req: AuthedRequest, res: Response) {
   if (linkedAppId) {
     const targetApp = applicationsStore.get(linkedAppId);
     if (targetApp && (targetApp.ownerId === req.user!.id || req.user!.role === 'admin')) {
-      saved.linkedAppId = targetApp.id;
+      updateEncryptedVaultFileLink(saved.fileId, targetApp.id);
     }
   }
 
@@ -92,18 +94,19 @@ export function handleGetVaultFile(req: AuthedRequest, res: Response) {
   const entry = getEncryptedVaultFile(String(req.params.fileId || ''));
   if (!entry) return res.status(404).json({ error: 'Vault file not found.' });
 
-  const isOwner = entry.ownerId === req.user!.id;
-  const isAdmin = req.user!.role === 'admin';
-  const isAssignedPartner =
-    req.user!.role === 'partner' &&
-    Boolean(entry.linkedAppId) &&
-    applicationsStore.get(entry.linkedAppId!)?.assignedPartnerUserId === req.user!.id;
-
-  if (!isOwner && !isAdmin && !isAssignedPartner) {
+  if (!canAccessVaultFile(req.user!, entry, (id) => applicationsStore.get(id))) {
     return res.status(403).json({ error: 'Not authorized to access this document.' });
   }
 
-  const plaintext = decryptVaultFile(entry);
+  let plaintext: Buffer;
+  try {
+    plaintext = decryptVaultFile(entry);
+  } catch {
+    return res.status(409).json({
+      error: 'Document could not be decrypted. Configure a persistent VAULT_ENCRYPTION_KEY and re-upload.',
+    });
+  }
+
   res.setHeader('Content-Type', entry.mimeType);
   res.setHeader('Content-Disposition', `inline; filename="${entry.fileName}"`);
   res.setHeader('Cache-Control', 'no-store, private');
@@ -115,7 +118,7 @@ export function handleDeleteVaultFile(req: AuthedRequest, res: Response) {
   const fileId = String(req.params.fileId || '');
   const entry = getEncryptedVaultFile(fileId);
   if (!entry) return res.status(404).json({ error: 'Vault file not found.' });
-  if (entry.ownerId !== req.user!.id && req.user!.role !== 'admin') {
+  if (!canDeleteVaultFile(req.user!, entry)) {
     return res.status(403).json({ error: 'Not authorized to delete this document.' });
   }
   deleteEncryptedVaultFile(fileId);
@@ -141,10 +144,10 @@ export function handleLinkVaultFile(req: AuthedRequest, res: Response) {
   if (app.ownerId !== req.user!.id && req.user!.role !== 'admin') {
     return res.status(403).json({ error: 'Not authorized to update this application.' });
   }
-  if (entry.ownerId !== req.user!.id && req.user!.role !== 'admin') {
+  if (!canDeleteVaultFile(req.user!, entry)) {
     return res.status(403).json({ error: 'Not authorized to link this vault file.' });
   }
-  entry.linkedAppId = app.id;
+  updateEncryptedVaultFileLink(entry.fileId, app.id);
   const matched = app.documents.find((d) => d.label === docLabel);
   if (matched) {
     matched.vaultFileId = entry.fileId;
@@ -165,6 +168,7 @@ export function handleLinkVaultFile(req: AuthedRequest, res: Response) {
       sha256Short: entry.sha256Short,
     });
   }
+  flushOperationalState();
   const { internalNotes: _hidden, ...customerSafe } = app;
   return res.json({
     application: req.user!.role === 'customer' ? customerSafe : app,

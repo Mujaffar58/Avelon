@@ -254,19 +254,8 @@ const MAX_CLOUD_MPIN_ATTEMPTS = 5;
 const BASE_CLOUD_LOCKOUT_MS = 30_000;
 const MAX_CLOUD_LOCKOUT_MS = 5 * 60_000;
 
-const BOOTSTRAPPED_ADMIN_EMAIL = 'mustufasumrah@gmail.com';
-
 export async function checkIsFirestoreAdmin(uid: string): Promise<boolean> {
   if (!uid) return false;
-  const current = auth.currentUser;
-  if (
-    current &&
-    current.uid === uid &&
-    current.emailVerified &&
-    current.email?.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL
-  ) {
-    return true;
-  }
   try {
     const snap = await getDoc(doc(db, 'admins', uid));
     return snap.exists() && snap.data()?.active === true;

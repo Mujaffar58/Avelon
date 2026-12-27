@@ -32,6 +32,7 @@ export function AdminPortalGate({
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [bootstrapToken, setBootstrapToken] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -65,21 +66,40 @@ export function AdminPortalGate({
     adminStatus && !adminStatus.usingEnvPasscode && adminStatus.needsFirstRunClaim
   );
 
+  const isProvisioningDisabled = Boolean(
+    adminStatus &&
+      !adminStatus.usingEnvPasscode &&
+      !adminStatus.claimed &&
+      !adminStatus.needsFirstRunClaim
+  );
+
+  const needsBootstrapToken = Boolean(isFirstRunSetup && adminStatus?.bootstrapTokenRequired);
+
   const strength = evaluatePasswordStrength(passcode);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
 
+    if (isProvisioningDisabled) {
+      setError('Admin provisioning is locked. Configure ADMIN_PASSCODE or ADMIN_BOOTSTRAP_TOKEN on the server.');
+      return;
+    }
+
     if (isFirstRunSetup) {
       if (passcode !== confirmPasscode) {
         setError('Passkeys do not match. Please re-enter carefully.');
+        return;
+      }
+      if (needsBootstrapToken && !bootstrapToken.trim()) {
+        setError('Enter the one-time server bootstrap token to complete setup.');
         return;
       }
       setBusy(true);
       const res = await claimFirstRunAdmin({
         fullName: 'Avelon Admin',
         passcode,
+        ...(needsBootstrapToken ? { bootstrapToken: bootstrapToken.trim() } : {}),
       });
       setBusy(false);
       if (!res.ok) {
@@ -151,6 +171,28 @@ export function AdminPortalGate({
             </div>
           ) : (
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+              {needsBootstrapToken && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="admin-bootstrap-token-input"
+                    className="text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    One-Time Bootstrap Token
+                  </label>
+                  <input
+                    id="admin-bootstrap-token-input"
+                    type="password"
+                    required
+                    autoComplete="off"
+                    value={bootstrapToken}
+                    onChange={(e) => setBootstrapToken(e.target.value)}
+                    disabled={busy}
+                    placeholder="Enter ADMIN_BOOTSTRAP_TOKEN value"
+                    className="w-full min-h-[46px] px-3.5 rounded-xl border avelon-border bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-accent"
+                  />
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label
                   htmlFor="admin-passkey-input"
@@ -167,10 +209,10 @@ export function AdminPortalGate({
                     autoComplete={isFirstRunSetup ? 'new-password' : 'current-password'}
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
-                    disabled={lockSeconds > 0 || busy}
+                    disabled={lockSeconds > 0 || busy || isProvisioningDisabled}
                     placeholder={
                       isFirstRunSetup
-                        ? 'Min 8 chars, upper, lower & number'
+                        ? 'Min 10 chars, upper, lower & number'
                         : 'Enter your admin passkey'
                     }
                     className="w-full min-h-[46px] pl-3.5 pr-11 rounded-xl border avelon-border bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-accent disabled:opacity-60"
@@ -246,9 +288,20 @@ export function AdminPortalGate({
                 </div>
               )}
 
+              {isProvisioningDisabled && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 p-3 text-xs text-amber-800 dark:text-amber-300 leading-relaxed"
+                >
+                  Admin Console setup is locked by security policy. Set{' '}
+                  <span className="font-mono font-semibold">ADMIN_PASSCODE</span> (recommended) or a one-time{' '}
+                  <span className="font-mono font-semibold">ADMIN_BOOTSTRAP_TOKEN</span> in Settings → Secrets to enable access.
+                </div>
+              )}
+
               <button
                 type="submit"
-                disabled={busy || lockSeconds > 0}
+                disabled={busy || lockSeconds > 0 || isProvisioningDisabled}
                 className="w-full min-h-[48px] rounded-full bg-accent text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
               >
                 {busy

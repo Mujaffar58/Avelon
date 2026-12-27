@@ -6,7 +6,7 @@ import {
   roleToScope,
   setScopedSessionCookie,
 } from '../middleware/auth.js';
-import { logAudit, sessionsStore } from '../repositories/store.js';
+import { flushOperationalState, logAudit, sessionsStore } from '../repositories/store.js';
 import {
   applyAsPartner,
   claimFirstRunAdmin,
@@ -34,7 +34,13 @@ export function handleAdminClaim(req: AuthedRequest, res: Response) {
 
 export function handleAdminPasscodeLogin(req: AuthedRequest, res: Response) {
   const result = loginAdminWithPasscode(String(req.body?.passcode || ''), req);
-  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  if (!result.ok) {
+    return res.status(result.status).json({
+      error: result.error,
+      attemptsRemaining: result.attemptsRemaining,
+      retryAfterSeconds: result.retryAfterSeconds,
+    });
+  }
   setScopedSessionCookie(res, req, result.user.role, result.rawToken);
   return res.json({ user: serializeUser(result.user), token: result.rawToken });
 }
@@ -79,6 +85,7 @@ export function handleLogout(req: AuthedRequest, res: Response) {
   if (active) {
     active.session.revoked = true;
     scope = roleToScope(active.user.role);
+    flushOperationalState();
   }
   clearScopedSessionCookies(res, req, scope);
   return res.json({ ok: true });
@@ -92,7 +99,8 @@ export function handleMpinSetup(req: AuthedRequest, res: Response) {
   const result = setupUserMpin(
     req.user!,
     String(req.body?.mpin || '').trim(),
-    typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined
+    typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined,
+    typeof req.body?.currentMpin === 'string' ? req.body.currentMpin : undefined
   );
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ user: serializeUser(req.user!) });
@@ -134,6 +142,7 @@ export function handleRevokeSession(req: AuthedRequest, res: Response) {
     return res.status(404).json({ error: 'Session not found.' });
   }
   s.revoked = true;
+  flushOperationalState();
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -153,6 +162,7 @@ export function handleRevokeOtherSessions(req: AuthedRequest, res: Response) {
       count += 1;
     }
   }
+  if (count > 0) flushOperationalState();
   return res.json({ ok: true, revokedCount: count });
 }
 
@@ -161,10 +171,16 @@ export function handlePrivacyExport(req: AuthedRequest, res: Response) {
 }
 
 export function handlePrivacyDeleteRequest(req: AuthedRequest, res: Response) {
+  if (req.user!.role === 'admin') {
+    return res.status(403).json({
+      error: 'Administrator accounts cannot be self-deleted via the customer privacy endpoint.',
+    });
+  }
   const reason = String(req.body?.reason || 'User requested DPDP deletion').slice(0, 300);
   req.user!.status = 'deletion_requested';
   req.user!.consent.deletionRequestedAt = new Date().toISOString();
   req.user!.consent.deletionReason = reason;
+  flushOperationalState();
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -180,6 +196,7 @@ export function handlePrivacyCancelDeletion(req: AuthedRequest, res: Response) {
   req.user!.status = 'active';
   delete req.user!.consent.deletionRequestedAt;
   delete req.user!.consent.deletionReason;
+  flushOperationalState();
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,

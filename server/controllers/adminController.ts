@@ -1,9 +1,10 @@
 import crypto from 'crypto';
 import type { Response } from 'express';
-import { getOptionalUser } from '../middleware/auth.js';
+import { canAccessNotification } from '../middleware/authorization.js';
 import {
   applicationsStore,
   auditLogStore,
+  flushOperationalState,
   logAudit,
   notificationsStore,
   pushNotification,
@@ -13,23 +14,37 @@ import {
 } from '../repositories/store.js';
 import { computeAdminAnalytics } from '../services/adminOpsService.js';
 import { decidePartnerApplicant, serializeUser } from '../services/authService.js';
-import type { AuthedRequest, ServerSupportTicket } from '../types/index.js';
+import type { AuditAction, AuthedRequest, ServerSupportTicket } from '../types/index.js';
 import { buildPayoutRow, displayDate, formatTimeAgo } from '../utils/formatting.js';
 import { VALID_TICKET_CATEGORIES } from '../validators/index.js';
+
+const ALLOWED_CLIENT_AUDIT_ACTIONS = new Set<AuditAction>([
+  'app_assigned',
+  'status_updated',
+  'remark_added',
+  'internal_note_added',
+  'commission_updated',
+  'payout_settled',
+  'ticket_updated',
+  'broadcast_sent',
+]);
 
 export function handleAdminAudit(_req: AuthedRequest, res: Response) {
   return res.json({ events: auditLogStore.slice(0, 120) });
 }
 
 export function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
-  const action = String(req.body?.action || 'status_updated').slice(0, 48);
-  const summary = String(req.body?.targetSummary || '').slice(0, 180);
+  const actionRaw = String(req.body?.action || '').trim() as AuditAction;
+  if (!ALLOWED_CLIENT_AUDIT_ACTIONS.has(actionRaw)) {
+    return res.status(400).json({ error: 'Unsupported audit event action.' });
+  }
+  const summary = String(req.body?.targetSummary || '').trim().slice(0, 180);
   if (!summary) return res.status(400).json({ error: 'targetSummary is required.' });
   const event = logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
     actorRole: req.user!.role,
-    action: action as typeof auditLogStore[number]['action'],
+    action: actionRaw,
     targetSummary: summary,
     outcome: 'success',
   });
@@ -60,6 +75,7 @@ export function handleUpdateCommissionRate(req: AuthedRequest, res: Response) {
     return res.status(400).json({ error: 'Commission rate must be between 10% and 90%.' });
   }
   runtimeState.commissionRatePercent = Math.round(rate);
+  flushOperationalState();
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -79,6 +95,7 @@ export function handleSettlePayout(req: AuthedRequest, res: Response) {
   }
   app.payoutStatus = 'settled';
   app.settledAt = displayDate();
+  flushOperationalState();
   pushNotification({
     recipientScope: `user:${app.assignedPartnerUserId}`,
     kind: 'payout',
@@ -120,25 +137,10 @@ export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
   });
 }
 
-function getNotificationViewer(req: AuthedRequest) {
-  const user = getOptionalUser(req);
-  if (!user) return { viewerKey: 'anonymous', role: 'anonymous' };
-  return { viewerKey: user.id, role: user.role };
-}
-
 export function handleListNotifications(req: AuthedRequest, res: Response) {
-  const { viewerKey, role } = getNotificationViewer(req);
-  if (viewerKey === 'anonymous') {
-    return res.json({ notifications: [], unreadCount: 0 });
-  }
+  const user = req.user!;
   const visible = notificationsStore
-    .filter((n) => {
-      if (n.recipientScope === 'all') return true;
-      if (n.recipientScope === 'role:admin' && role === 'admin') return true;
-      if (n.recipientScope === 'role:partner' && (role === 'partner' || role === 'admin')) return true;
-      if (n.recipientScope === `user:${viewerKey}`) return true;
-      return false;
-    })
+    .filter((n) => canAccessNotification(user, n))
     .slice(0, 50)
     .map((n) => ({
       id: n.id,
@@ -147,7 +149,7 @@ export function handleListNotifications(req: AuthedRequest, res: Response) {
       message: n.message,
       targetScreen: n.targetScreen,
       timestamp: n.timestamp,
-      read: n.readBy.has(viewerKey),
+      read: n.readBy.has(user.id),
     }));
   const unreadCount = visible.filter((n) => !n.read).length;
   return res.json({ notifications: visible, unreadCount });
@@ -155,14 +157,22 @@ export function handleListNotifications(req: AuthedRequest, res: Response) {
 
 export function handleMarkNotificationRead(req: AuthedRequest, res: Response) {
   const n = notificationsStore.find((item) => item.id === req.params.id);
-  if (n) n.readBy.add(req.user!.id);
+  if (!n) return res.status(404).json({ error: 'Notification not found.' });
+  if (!canAccessNotification(req.user!, n)) {
+    return res.status(403).json({ error: 'Not authorized to access this notification.' });
+  }
+  n.readBy.add(req.user!.id);
+  flushOperationalState();
   return res.json({ ok: true });
 }
 
 export function handleMarkAllNotificationsRead(req: AuthedRequest, res: Response) {
   for (const n of notificationsStore) {
-    n.readBy.add(req.user!.id);
+    if (canAccessNotification(req.user!, n)) {
+      n.readBy.add(req.user!.id);
+    }
   }
+  flushOperationalState();
   return res.json({ ok: true });
 }
 
@@ -199,6 +209,7 @@ export function handleCreateTicket(req: AuthedRequest, res: Response) {
     updatedAt: now,
   };
   ticketsStore.set(ticket.id, ticket);
+  flushOperationalState();
   pushNotification({
     recipientScope: 'role:admin',
     kind: 'status',
@@ -233,6 +244,7 @@ export function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response)
     ticket.adminReply = req.body.adminReply.trim().slice(0, 600);
   }
   ticket.updatedAt = formatTimeAgo(new Date());
+  flushOperationalState();
   pushNotification({
     recipientScope: `user:${ticket.ownerId}`,
     kind: 'status',
@@ -243,7 +255,7 @@ export function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response)
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
-    actorRole: 'admin',
+    actorRole: req.user!.role,
     action: 'ticket_updated',
     targetSummary: `${ticket.id} -> ${status}`,
     outcome: 'success',

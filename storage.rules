@@ -17,10 +17,8 @@ service firebase.storage {
     }
 
     function isAdmin() {
-      return isVerified() && (
-        ('email' in request.auth.token && request.auth.token.email.lower() == 'mustufasumrah@gmail.com') ||
-        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
-      );
+      return isVerified()
+        && firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid));
     }
 
     function isAllowedFile() {

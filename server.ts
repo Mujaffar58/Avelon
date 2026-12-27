@@ -8,6 +8,7 @@ import {
   getAllowedOrigins,
 } from './server/config/env.js';
 import { errorHandler } from './server/middleware/errorHandler.js';
+import { initializePersistence } from './server/repositories/store.js';
 import { apiRouter } from './server/routes/index.js';
 import type { AuthedRequest } from './server/types/index.js';
 import { logger } from './server/utils/logger.js';
@@ -58,7 +59,8 @@ app.use(
   express.json({
     limit: '8mb',
     verify: (req, _res, buf) => {
-      if ((req as AuthedRequest).path === '/api/payments/webhook') {
+      const urlPath = String(req.url || '').split('?')[0];
+      if (urlPath === '/api/payments/webhook') {
         (req as AuthedRequest).rawBody = Buffer.from(buf);
       }
     },
@@ -72,6 +74,8 @@ app.use('/api', apiRouter);
 app.use('/api', errorHandler);
 
 async function startServer() {
+  await initializePersistence();
+
   if (!IS_PRODUCTION) {
     process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');

@@ -83,30 +83,49 @@ import {
   requireAdmin,
   requireAuth,
   requirePartnerOrAdmin,
+  requireStaffOrAdmin,
 } from '../middleware/auth.js';
 import { notFoundApiHandler } from '../middleware/errorHandler.js';
 import {
+  adminAuthRateLimit,
   apiRateLimit,
   authRateLimit,
+  enquiryRateLimit,
+  mpinRateLimit,
   paymentRateLimit,
+  submitRateLimit,
   uploadRateLimit,
+  webhookRateLimit,
 } from '../middleware/rateLimit.js';
+import { getOperationalPersistenceHealth } from '../repositories/store.js';
 
 export const apiRouter = Router();
 
 apiRouter.use(apiRateLimit);
 
+// --- Non-sensitive Service Health ---
+apiRouter.get('/health', (_req, res) => {
+  const persistence = getOperationalPersistenceHealth();
+  return res.status(persistence.ready ? 200 : 503).json({
+    ok: persistence.ready,
+    persistence: {
+      mode: persistence.mode,
+      ready: persistence.ready,
+    },
+  });
+});
+
 // --- Authentication & Admin Bootstrap ---
 apiRouter.get('/auth/admin/status', handleAdminStatus);
-apiRouter.post('/auth/admin/claim', authRateLimit, handleAdminClaim);
-apiRouter.post('/auth/admin/passcode-login', authRateLimit, handleAdminPasscodeLogin);
+apiRouter.post('/auth/admin/claim', adminAuthRateLimit, handleAdminClaim);
+apiRouter.post('/auth/admin/passcode-login', adminAuthRateLimit, handleAdminPasscodeLogin);
 apiRouter.post('/auth/register', authRateLimit, handleRegister);
 apiRouter.post('/auth/partner-apply', authRateLimit, handlePartnerApply);
 apiRouter.post('/auth/login', authRateLimit, handleLogin);
 apiRouter.post('/auth/logout', handleLogout);
 apiRouter.get('/auth/me', requireAuth, handleMe);
-apiRouter.post('/auth/mpin/setup', requireAuth, handleMpinSetup);
-apiRouter.post('/auth/mpin/verify', requireAuth, handleMpinVerify);
+apiRouter.post('/auth/mpin/setup', requireAuth, mpinRateLimit, handleMpinSetup);
+apiRouter.post('/auth/mpin/verify', requireAuth, mpinRateLimit, handleMpinVerify);
 
 // --- Sessions & DPDP Privacy ---
 apiRouter.get('/sessions', requireAuth, handleListSessions);
@@ -130,32 +149,32 @@ apiRouter.post('/admin/catalogue/reset', requireAuth, requireAdmin, handleResetA
 
 // --- Applications & Customer Workflow ---
 apiRouter.get('/applications/preview', requireAuth, handlePreviewApplications);
-apiRouter.post('/applications', handleSubmitApplication);
-apiRouter.post('/applications/sync', handleSyncApplications);
-apiRouter.get('/applications/mine', handleMyApplications);
+apiRouter.post('/applications', requireAuth, submitRateLimit, handleSubmitApplication);
+apiRouter.post('/applications/sync', requireAuth, submitRateLimit, handleSyncApplications);
+apiRouter.get('/applications/mine', requireAuth, handleMyApplications);
 apiRouter.post('/applications/:id/resubmit', requireAuth, handleResubmitDocument);
 apiRouter.get('/applications/:id/messages', requireAuth, handleGetMessages);
 apiRouter.post('/applications/:id/messages', requireAuth, handlePostMessage);
 apiRouter.post('/applications/:id/escalate', requireAuth, handleEscalateApplication);
 apiRouter.post('/applications/:id/link-vault-file', requireAuth, handleLinkVaultFile);
 
-// --- Admin Operations ---
-apiRouter.get('/admin/audit', requireAuth, requireAdmin, handleAdminAudit);
+// --- Admin Operations (staff limited strictly to review/read/ticket-support routes) ---
+apiRouter.get('/admin/audit', requireAuth, requireStaffOrAdmin, handleAdminAudit);
 apiRouter.post('/admin/audit/event', requireAuth, requireAdmin, handleAdminAuditEvent);
 apiRouter.get('/admin/partners', requireAuth, requireAdmin, handleAdminListPartners);
 apiRouter.post('/admin/partners/:userId/decision', requireAuth, requireAdmin, handleAdminPartnerDecision);
-apiRouter.get('/admin/applications', requireAuth, requireAdmin, handleAdminListApplications);
+apiRouter.get('/admin/applications', requireAuth, requireStaffOrAdmin, handleAdminListApplications);
 apiRouter.post('/admin/applications/:id/assign', requireAuth, requireAdmin, handleAdminAssignApplication);
 apiRouter.post('/admin/applications/:id/verify-payment', requireAuth, requireAdmin, handleAdminVerifyManualPayment);
 apiRouter.post('/admin/applications/:id/pan-details', requireAuth, requireAdmin, handleAdminPanDetails);
 apiRouter.post('/admin/applications/:id/status', requireAuth, requireAdmin, createTeamStatusHandler('admin'));
-apiRouter.post('/admin/applications/:id/remarks', requireAuth, requireAdmin, createTeamRemarkHandler('admin'));
-apiRouter.post('/admin/applications/:id/internal-notes', requireAuth, requireAdmin, createInternalNoteHandler('admin'));
+apiRouter.post('/admin/applications/:id/remarks', requireAuth, requireStaffOrAdmin, createTeamRemarkHandler('admin'));
+apiRouter.post('/admin/applications/:id/internal-notes', requireAuth, requireStaffOrAdmin, createInternalNoteHandler('admin'));
 apiRouter.get('/admin/analytics', requireAuth, requireAdmin, handleAdminAnalytics);
 apiRouter.post('/admin/commission-rate', requireAuth, requireAdmin, handleUpdateCommissionRate);
 apiRouter.post('/admin/payouts/:id/settle', requireAuth, requireAdmin, handleSettlePayout);
-apiRouter.get('/admin/tickets', requireAuth, requireAdmin, handleAdminListTickets);
-apiRouter.post('/admin/tickets/:id/status', requireAuth, requireAdmin, handleAdminUpdateTicketStatus);
+apiRouter.get('/admin/tickets', requireAuth, requireStaffOrAdmin, handleAdminListTickets);
+apiRouter.post('/admin/tickets/:id/status', requireAuth, requireStaffOrAdmin, handleAdminUpdateTicketStatus);
 apiRouter.post('/admin/broadcast', requireAuth, requireAdmin, handleAdminBroadcast);
 
 // --- Partner Desk ---
@@ -166,11 +185,11 @@ apiRouter.post('/partner/applications/:id/internal-notes', requireAuth, requireP
 apiRouter.get('/partner/payouts', requireAuth, requirePartnerOrAdmin, handlePartnerPayouts);
 
 // --- Notifications & Support Tickets ---
-apiRouter.get('/notifications', handleListNotifications);
+apiRouter.get('/notifications', requireAuth, handleListNotifications);
 apiRouter.post('/notifications/:id/read', requireAuth, handleMarkNotificationRead);
 apiRouter.post('/notifications/read-all', requireAuth, handleMarkAllNotificationsRead);
 apiRouter.get('/tickets', requireAuth, handleListTickets);
-apiRouter.post('/tickets', requireAuth, handleCreateTicket);
+apiRouter.post('/tickets', requireAuth, enquiryRateLimit, handleCreateTicket);
 
 // --- Encrypted Document Vault ---
 apiRouter.get('/vault/status', requireAuth, handleVaultStatus);
@@ -182,7 +201,7 @@ apiRouter.delete('/vault/files/:fileId', requireAuth, handleDeleteVaultFile);
 apiRouter.get('/payments/config', handlePaymentConfig);
 apiRouter.post('/payments/create-order', requireAuth, paymentRateLimit, handleCreateOrder);
 apiRouter.post('/payments/verify', requireAuth, paymentRateLimit, handleVerifyPayment);
-apiRouter.post('/payments/webhook', handlePaymentWebhook);
+apiRouter.post('/payments/webhook', webhookRateLimit, handlePaymentWebhook);
 apiRouter.get('/payments/receipt/:orderId', requireAuth, handlePaymentReceipt);
 
 // Unknown API guard

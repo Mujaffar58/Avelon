@@ -1,16 +1,22 @@
 import crypto from 'crypto';
 import type { Response } from 'express';
-import { resolveSubmissionCaller } from '../middleware/auth.js';
+import {
+  TERMINAL_APPLICATION_STATUSES,
+  canAccessApplicationThread,
+  canEscalateApplication,
+  canResubmitApplication,
+  canUpdateApplicationStatus,
+  isPartnerAssignedToApplication,
+} from '../middleware/authorization.js';
 import {
   applicationsStore,
+  flushOperationalState,
   logAudit,
   messagesStore,
   pushNotification,
   usersStore,
 } from '../repositories/store.js';
 import {
-  canAccessApplicationThread,
-  isPartnerAuthorizedForApp,
   postApplicationMessage,
   sanitizeForCustomer,
   sanitizeForTeam,
@@ -24,6 +30,18 @@ import {
   sanitizeIncomingPanDetails,
 } from '../validators/index.js';
 
+function getActiveCaller(req: AuthedRequest) {
+  if (req.caller) return req.caller;
+  if (!req.user) return null;
+  return {
+    id: req.user.id,
+    fullName: req.user.fullName,
+    email: req.user.email,
+    role: req.user.role,
+    authSource: 'session' as const,
+  };
+}
+
 export function handlePreviewApplications(req: AuthedRequest, res: Response) {
   const mine = Array.from(applicationsStore.values())
     .filter((a) => a.ownerId === req.user!.id)
@@ -33,7 +51,7 @@ export function handlePreviewApplications(req: AuthedRequest, res: Response) {
 }
 
 export async function handleSubmitApplication(req: AuthedRequest, res: Response) {
-  const caller = await resolveSubmissionCaller(req);
+  const caller = getActiveCaller(req);
   if (!caller) {
     return res.status(401).json({ error: 'Authentication required to submit an application.' });
   }
@@ -48,7 +66,7 @@ export async function handleSubmitApplication(req: AuthedRequest, res: Response)
 }
 
 export async function handleSyncApplications(req: AuthedRequest, res: Response) {
-  const caller = await resolveSubmissionCaller(req);
+  const caller = getActiveCaller(req);
   if (!caller) {
     return res.status(401).json({ error: 'Authentication required to sync applications.' });
   }
@@ -62,7 +80,7 @@ export async function handleSyncApplications(req: AuthedRequest, res: Response) 
 }
 
 export async function handleMyApplications(req: AuthedRequest, res: Response) {
-  const caller = await resolveSubmissionCaller(req);
+  const caller = getActiveCaller(req);
   if (!caller) {
     return res.status(401).json({ error: 'Authentication required.' });
   }
@@ -77,8 +95,10 @@ export function handleResubmitDocument(req: AuthedRequest, res: Response) {
   const appId = String(req.params.id || '');
   const app = applicationsStore.get(appId);
   if (!app) return res.status(404).json({ error: 'Application not found.' });
-  if (app.ownerId !== req.user!.id && req.user!.role !== 'admin') {
-    return res.status(403).json({ error: 'Not authorized to update this application.' });
+  const decision = canResubmitApplication(req.user!, app);
+  if (!decision.allowed) {
+    const status = app.ownerId !== req.user!.id && req.user!.role !== 'admin' ? 403 : 409;
+    return res.status(status).json({ error: decision.reason || 'Not authorized to update this application.' });
   }
 
   const label = String(req.body?.label || 'Updated Document').slice(0, 120);
@@ -97,12 +117,13 @@ export function handleResubmitDocument(req: AuthedRequest, res: Response) {
   app.updatedAt = displayDate();
   app.publicTimeline.push({
     id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-    authorRole: 'customer',
+    authorRole: req.user!.role === 'admin' ? 'admin' : 'customer',
     authorLabel: req.user!.fullName,
     statusTag: 'Under Review',
     message: `Customer re-uploaded ${label} (${fileName}).`,
     timestamp: shortTimestamp(),
   });
+  flushOperationalState();
   pushNotification({
     recipientScope: app.assignedPartnerUserId ? `user:${app.assignedPartnerUserId}` : 'role:admin',
     kind: 'status',
@@ -139,6 +160,9 @@ export function handleAdminListApplications(_req: AuthedRequest, res: Response) 
 export function handleAdminAssignApplication(req: AuthedRequest, res: Response) {
   const app = applicationsStore.get(String(req.params.id || ''));
   if (!app) return res.status(404).json({ error: 'Application not found.' });
+  if (TERMINAL_APPLICATION_STATUSES.has(app.status)) {
+    return res.status(409).json({ error: 'Closed applications cannot be reassigned.' });
+  }
 
   const partnerUserId =
     typeof req.body?.partnerUserId === 'string' ? req.body.partnerUserId.trim() : '';
@@ -168,6 +192,7 @@ export function handleAdminAssignApplication(req: AuthedRequest, res: Response) 
     message: `Assigned to ${app.assignedTo}.`,
     timestamp: shortTimestamp(),
   });
+  flushOperationalState();
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -195,6 +220,7 @@ export function handleAdminVerifyManualPayment(req: AuthedRequest, res: Response
       message: 'Payment reference could not be verified. Please contact support.',
       timestamp: shortTimestamp(),
     });
+    flushOperationalState();
     logAudit({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
@@ -218,6 +244,7 @@ export function handleAdminVerifyManualPayment(req: AuthedRequest, res: Response
     message: 'Payment reference manually verified by administrator.',
     timestamp: shortTimestamp(),
   });
+  flushOperationalState();
   pushNotification({
     recipientScope: `user:${app.ownerId}`,
     kind: 'payment',
@@ -248,6 +275,7 @@ export function handleAdminPanDetails(req: AuthedRequest, res: Response) {
     app.adminRemarks = req.body.adminRemarks.trim().slice(0, 1000);
   }
   app.updatedAt = displayDate();
+  flushOperationalState();
   return res.json({ application: sanitizeForTeam(app) });
 }
 
@@ -255,12 +283,16 @@ export function createTeamStatusHandler(roleScope: 'admin' | 'partner') {
   return (req: AuthedRequest, res: Response) => {
     const app = applicationsStore.get(String(req.params.id || ''));
     if (!app) return res.status(404).json({ error: 'Application not found.' });
-    if (roleScope === 'partner' && !isPartnerAuthorizedForApp(req.user!, app)) {
-      return res.status(403).json({ error: 'Not assigned to this application.' });
-    }
     const nextStatus = String(req.body?.status || '').trim() as WorkflowStatus;
     if (!VALID_WORKFLOW_STATUSES.has(nextStatus)) {
       return res.status(400).json({ error: 'Invalid workflow status.' });
+    }
+    if (roleScope === 'partner') {
+      const check = canUpdateApplicationStatus(req.user!, app, nextStatus);
+      if (!check.allowed) {
+        const statusCode = TERMINAL_APPLICATION_STATUSES.has(app.status) && isPartnerAssignedToApplication(req.user!, app) ? 409 : 403;
+        return res.status(statusCode).json({ error: check.reason || 'Not authorized to update status.' });
+      }
     }
     const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
     app.status = nextStatus;
@@ -283,6 +315,7 @@ export function createTeamStatusHandler(roleScope: 'admin' | 'partner') {
       message: note || `Status updated to ${nextStatus}.`,
       timestamp: shortTimestamp(),
     });
+    flushOperationalState();
     pushNotification({
       recipientScope: `user:${app.ownerId}`,
       kind: nextStatus === 'Action Required' || nextStatus === 'Documents Required' ? 'action_required' : 'status',
@@ -306,7 +339,7 @@ export function createTeamRemarkHandler(roleScope: 'admin' | 'partner') {
   return (req: AuthedRequest, res: Response) => {
     const app = applicationsStore.get(String(req.params.id || ''));
     if (!app) return res.status(404).json({ error: 'Application not found.' });
-    if (roleScope === 'partner' && !isPartnerAuthorizedForApp(req.user!, app)) {
+    if (roleScope === 'partner' && !isPartnerAssignedToApplication(req.user!, app)) {
       return res.status(403).json({ error: 'Not assigned to this application.' });
     }
     const message = String(req.body?.message || '').trim().slice(0, 800);
@@ -319,6 +352,7 @@ export function createTeamRemarkHandler(roleScope: 'admin' | 'partner') {
       message,
       timestamp: shortTimestamp(),
     });
+    flushOperationalState();
     logAudit({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
@@ -335,7 +369,7 @@ export function createInternalNoteHandler(roleScope: 'admin' | 'partner') {
   return (req: AuthedRequest, res: Response) => {
     const app = applicationsStore.get(String(req.params.id || ''));
     if (!app) return res.status(404).json({ error: 'Application not found.' });
-    if (roleScope === 'partner' && !isPartnerAuthorizedForApp(req.user!, app)) {
+    if (roleScope === 'partner' && !isPartnerAssignedToApplication(req.user!, app)) {
       return res.status(403).json({ error: 'Not assigned to this application.' });
     }
     const message = String(req.body?.message || '').trim().slice(0, 800);
@@ -347,6 +381,7 @@ export function createInternalNoteHandler(roleScope: 'admin' | 'partner') {
       message,
       timestamp: shortTimestamp(),
     });
+    flushOperationalState();
     logAudit({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
@@ -361,7 +396,7 @@ export function createInternalNoteHandler(roleScope: 'admin' | 'partner') {
 
 export function handlePartnerListApplications(req: AuthedRequest, res: Response) {
   const assigned = Array.from(applicationsStore.values())
-    .filter((a) => isPartnerAuthorizedForApp(req.user!, a))
+    .filter((a) => isPartnerAssignedToApplication(req.user!, a))
     .sort((a, b) => b.createdAtMs - a.createdAtMs)
     .map(sanitizeForTeam);
   return res.json({ applications: assigned });
@@ -390,12 +425,15 @@ export function handlePostMessage(req: AuthedRequest, res: Response) {
 export function handleEscalateApplication(req: AuthedRequest, res: Response) {
   const app = applicationsStore.get(String(req.params.id || ''));
   if (!app) return res.status(404).json({ error: 'Application not found.' });
-  if (app.ownerId !== req.user!.id && req.user!.role !== 'admin') {
-    return res.status(403).json({ error: 'Not authorized to escalate this application.' });
+  const check = canEscalateApplication(req.user!, app);
+  if (!check.allowed) {
+    const statusCode = app.ownerId !== req.user!.id && req.user!.role !== 'admin' ? 403 : 409;
+    return res.status(statusCode).json({ error: check.reason || 'Not authorized to escalate this application.' });
   }
   app.escalated = true;
   app.escalationReason = String(req.body?.reason || 'Delayed processing escalation').slice(0, 300);
   app.updatedAt = displayDate();
+  flushOperationalState();
   pushNotification({
     recipientScope: 'role:admin',
     kind: 'escalation',

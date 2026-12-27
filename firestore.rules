@@ -38,10 +38,9 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerified() && (
-        ('email' in request.auth.token && request.auth.token.email.lower() == 'mustufasumrah@gmail.com') ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isVerified()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
     }
 
     function isPartner() {
@@ -227,7 +226,7 @@ service cloud.firestore {
     }
 
     function canCreateApplication(data, appId) {
-      return isSignedIn()
+      return isVerified()
         && isShortId(appId)
         && data.keys().hasAll(['id', 'ownerId', 'serviceId', 'serviceTitle', 'categoryLabel', 'applicantName', 'govtFee', 'serviceFee', 'gstAmount', 'totalAmount', 'status', 'paymentStatus', 'escalated', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
@@ -253,8 +252,10 @@ service cloud.firestore {
         && !('assignedPartnerUserId' in data)
         && !('adminRemarks' in data)
         && (!('payoutStatus' in data) || data.payoutStatus == 'not_applicable')
-        && data.paymentStatus in ['sandbox_confirmed', 'upi_pending_verify', 'verified', 'initiated', 'pending', 'successful', 'failed', 'cancelled', 'refund_initiated', 'refund_completed']
-        && (!(data.paymentStatus in ['verified', 'successful', 'refund_completed']) || isAdmin())
+        && (
+          data.paymentStatus in ['sandbox_confirmed', 'upi_pending_verify', 'initiated', 'pending']
+          || isAdmin()
+        )
         && data.serviceId is string && isValidId(data.serviceId) && data.serviceId.size() <= 80
         && data.serviceTitle is string && data.serviceTitle.size() >= 1 && data.serviceTitle.size() <= 140
         && data.categoryLabel is string && data.categoryLabel.size() >= 1 && data.categoryLabel.size() <= 80
@@ -445,7 +446,7 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
 
-      allow create: if isSignedIn()
+      allow create: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && isOwner(userId)
@@ -453,7 +454,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isSignedIn()
+      allow update: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
@@ -595,7 +596,7 @@ service cloud.firestore {
 
       allow create: if canCreateApplication(request.resource.data, appId);
 
-      allow update: if isSignedIn()
+      allow update: if isVerified()
         && isShortId(appId)
         && isValidApplication(incoming(), appId)
         && incoming().id == existing().id

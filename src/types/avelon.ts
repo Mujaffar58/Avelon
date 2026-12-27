@@ -591,5 +591,11 @@ export interface AdminSetupStatus {
   needsFirstRunClaim: boolean;
   usingEnvPasscode: boolean;
   adminCount: number;
+  adminExists?: boolean;
+  envConfigured?: boolean;
+  claimed?: boolean;
+  claimRequired?: boolean;
+  bootstrapTokenRequired?: boolean;
+  provisioningLocked?: boolean;
 }
 

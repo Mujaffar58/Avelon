@@ -182,6 +182,7 @@ export async function fetchAdminSetupStatus() {
 export async function claimFirstRunAdmin(input: {
   fullName?: string;
   passcode: string;
+  bootstrapToken?: string;
 }) {
   const result = await request<{ token: string; user: AuthUser }>(
     '/api/auth/admin/claim',

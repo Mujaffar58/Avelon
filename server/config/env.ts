@@ -12,16 +12,12 @@ export const ROOT_DIR = path.resolve(__dirname, '../..');
 export const PORT = Number(process.env.PORT || 3000);
 export const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-export const BOOTSTRAPPED_ADMIN_EMAIL = (
-  process.env.BOOTSTRAPPED_ADMIN_EMAIL || 'mustufasumrah@gmail.com'
-)
-  .trim()
-  .toLowerCase();
-
 export const CATALOGUE_DATA_DIR = path.join(ROOT_DIR, '.avelon-data');
 export const CATALOGUE_FILE_PATH = path.join(CATALOGUE_DATA_DIR, 'catalogue-v3.json');
 export const CATALOGUE_DRAFT_FILE_PATH = path.join(CATALOGUE_DATA_DIR, 'catalogue-draft-v3.json');
 export const CATALOGUE_VERSIONS_FILE_PATH = path.join(CATALOGUE_DATA_DIR, 'catalogue-versions-v3.json');
+export const STATE_JOURNAL_FILE_PATH = path.join(CATALOGUE_DATA_DIR, 'avelon-state-v1.json');
+export const VAULT_BLOBS_DIR = path.join(CATALOGUE_DATA_DIR, 'vault');
 export const MAX_CATALOGUE_BYTES = 1_500_000;
 
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -55,6 +51,26 @@ export const FIREBASE_CONFIG = (() => {
 
 export function getAdminPasscodeEnv(): string {
   return (process.env.ADMIN_PASSCODE || '').trim();
+}
+
+export function getAdminBootstrapTokenEnv(): string {
+  return (process.env.ADMIN_BOOTSTRAP_TOKEN || '').trim();
+}
+
+export type PersistenceBackendMode = 'local_journal' | 'firestore';
+
+export function getPersistenceBackendMode(): PersistenceBackendMode {
+  const explicit = (process.env.PERSISTENCE_BACKEND || '').trim().toLowerCase();
+  const firestoreOptIn = (process.env.FIRESTORE_ADMIN_ENABLED || '').trim().toLowerCase() === 'true';
+  if (explicit === 'firestore' || firestoreOptIn) {
+    return 'firestore';
+  }
+  return 'local_journal';
+}
+
+export function shouldCheckFirebaseRevocation(): boolean {
+  return getPersistenceBackendMode() === 'firestore' &&
+    (process.env.FIREBASE_CHECK_REVOCATION || '').trim().toLowerCase() === 'true';
 }
 
 export function getRazorpayConfig() {

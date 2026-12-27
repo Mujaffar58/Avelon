@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 
-export type AccountRole = 'customer' | 'partner_pending' | 'partner' | 'admin';
+export type AccountRole = 'customer' | 'partner_pending' | 'partner' | 'staff' | 'admin';
 export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
 export type SessionScope = 'customer' | 'partner' | 'admin';
 
@@ -92,6 +92,14 @@ export type AuditAction =
   | 'catalogue_published'
   | 'catalogue_version_restored'
   | 'catalogue_reset'
+  | 'admin_claimed'
+  | 'admin_provision_rejected'
+  | 'auth_token_invalid'
+  | 'rbac_denied'
+  | 'persistence_error'
+  | 'webhook_received'
+  | 'webhook_duplicate'
+  | 'webhook_rejected'
   | 'data_exported'
   | 'deletion_requested'
   | 'deletion_cancelled';
@@ -329,6 +337,8 @@ export interface CallerIdentity {
   email: string;
   role: AccountRole;
   viaFirebase?: boolean;
+  emailVerified?: boolean;
+  authSource?: 'firebase' | 'session';
 }
 
 export interface AuthedRequest extends Request {
