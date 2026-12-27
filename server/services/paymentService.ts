@@ -1,11 +1,15 @@
 import crypto from 'crypto';
-import { getRazorpayConfig } from '../config/env.js';
+import { getPersistenceBackendMode, getRazorpayConfig } from '../config/env.js';
 import { canAccessPayment } from '../middleware/authorization.js';
 import { resolveServiceFee } from '../repositories/catalogueRepo.js';
 import {
   applicationsStore,
   flushOperationalState,
+  flushOperationalStateAsync,
   logAudit,
+  markApplicationDirty,
+  markPaymentDirty,
+  markWebhookProcessedDirty,
   paymentTransactionsStore,
   processedWebhookPayments,
   pushNotification,
@@ -148,7 +152,7 @@ export async function createRazorpayOrder(
       updatedAtIso: nowIso,
     };
     paymentTransactionsStore.set(orderData.id, tx);
-    flushOperationalState();
+    markPaymentDirty(tx);
 
     logAudit({
       actorId: caller.id,
@@ -158,6 +162,7 @@ export async function createRazorpayOrder(
       targetSummary: `${orderData.id} (${fee.title} · ₹${fee.totalAmount} · ${rzp.mode})`,
       outcome: 'success',
     });
+    await flushOperationalStateAsync();
 
     return {
       ok: true as const,
@@ -251,7 +256,10 @@ export function verifyRazorpayPayment(
     tx.status = 'failed';
     tx.failureReason = 'Invalid payment signature';
     tx.updatedAtIso = new Date().toISOString();
-    flushOperationalState();
+    markPaymentDirty(tx);
+    if (getPersistenceBackendMode() === 'local_journal') {
+      flushOperationalState();
+    }
     logAudit({
       actorId: caller.id,
       actorLabel: 'Payment Verification',
@@ -296,6 +304,7 @@ export function verifyRazorpayPayment(
       message: `Online payment verified (${paymentId.slice(-6)}).`,
       timestamp: shortTimestamp(),
     });
+    markApplicationDirty(appRecord);
     pushNotification({
       recipientScope: `user:${appRecord.ownerId}`,
       kind: 'payment',
@@ -310,7 +319,10 @@ export function verifyRazorpayPayment(
   tx.status = 'successful';
   tx.verifiedAtIso = nowIso;
   tx.updatedAtIso = nowIso;
-  flushOperationalState();
+  markPaymentDirty(tx);
+  if (getPersistenceBackendMode() === 'local_journal') {
+    flushOperationalState();
+  }
 
   logAudit({
     actorId: caller.id,
@@ -386,11 +398,13 @@ export function processRazorpayWebhook(
       return { ok: false as const, status: 400, error: 'Webhook payment amount mismatch.' };
     }
     processedWebhookPayments.add(idempotencyKey);
+    markWebhookProcessedDirty(idempotencyKey);
     if (tx) {
       tx.paymentId = paymentId;
       tx.status = 'successful';
       tx.verifiedAtIso = new Date().toISOString();
       tx.updatedAtIso = tx.verifiedAtIso;
+      markPaymentDirty(tx);
     }
     if (orderId) {
       for (const app of applicationsStore.values()) {
@@ -399,28 +413,36 @@ export function processRazorpayWebhook(
           app.razorpayOrderId = orderId;
           app.razorpayPaymentId = paymentId;
           app.updatedAt = displayDate();
+          markApplicationDirty(app);
           break;
         }
       }
     }
   } else if (event === 'payment.failed') {
     processedWebhookPayments.add(idempotencyKey);
+    markWebhookProcessedDirty(idempotencyKey);
     if (tx && tx.status !== 'successful') {
       tx.status = 'failed';
       tx.failureReason = String(entity?.error_description || 'Payment failed');
       tx.updatedAtIso = new Date().toISOString();
+      markPaymentDirty(tx);
     }
   } else if (event === 'refund.processed') {
     processedWebhookPayments.add(idempotencyKey);
+    markWebhookProcessedDirty(idempotencyKey);
     if (tx) {
       tx.status = 'refund_completed';
       tx.updatedAtIso = new Date().toISOString();
+      markPaymentDirty(tx);
     }
   } else {
     processedWebhookPayments.add(idempotencyKey);
+    markWebhookProcessedDirty(idempotencyKey);
   }
 
-  flushOperationalState();
+  if (getPersistenceBackendMode() === 'local_journal') {
+    flushOperationalState();
+  }
   logAudit({
     actorId: 'webhook',
     actorLabel: 'Razorpay Webhook',

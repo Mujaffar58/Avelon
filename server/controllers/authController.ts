@@ -6,7 +6,13 @@ import {
   roleToScope,
   setScopedSessionCookie,
 } from '../middleware/auth.js';
-import { flushOperationalState, logAudit, sessionsStore } from '../repositories/store.js';
+import {
+  flushOperationalStateAsync,
+  logAudit,
+  markSessionDirty,
+  markUserDirty,
+  sessionsStore,
+} from '../repositories/store.js';
 import {
   applyAsPartner,
   claimFirstRunAdmin,
@@ -25,15 +31,17 @@ export function handleAdminStatus(_req: AuthedRequest, res: Response) {
   return res.json(getAdminSetupStatus());
 }
 
-export function handleAdminClaim(req: AuthedRequest, res: Response) {
+export async function handleAdminClaim(req: AuthedRequest, res: Response) {
   const result = claimFirstRunAdmin(req.body || {}, req);
+  await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   setScopedSessionCookie(res, req, result.user.role, result.rawToken);
   return res.status(201).json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
-export function handleAdminPasscodeLogin(req: AuthedRequest, res: Response) {
+export async function handleAdminPasscodeLogin(req: AuthedRequest, res: Response) {
   const result = loginAdminWithPasscode(String(req.body?.passcode || ''), req);
+  await flushOperationalStateAsync();
   if (!result.ok) {
     return res.status(result.status).json({
       error: result.error,
@@ -45,26 +53,29 @@ export function handleAdminPasscodeLogin(req: AuthedRequest, res: Response) {
   return res.json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
-export function handleRegister(req: AuthedRequest, res: Response) {
+export async function handleRegister(req: AuthedRequest, res: Response) {
   const result = registerCustomer(req.body || {}, req);
+  await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   setScopedSessionCookie(res, req, result.user.role, result.rawToken);
   return res.status(201).json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
-export function handlePartnerApply(req: AuthedRequest, res: Response) {
+export async function handlePartnerApply(req: AuthedRequest, res: Response) {
   const result = applyAsPartner(req.body || {}, req);
+  await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   setScopedSessionCookie(res, req, result.user.role, result.rawToken);
   return res.status(201).json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
-export function handleLogin(req: AuthedRequest, res: Response) {
+export async function handleLogin(req: AuthedRequest, res: Response) {
   const result = loginWithPassword(
     String(req.body?.email || ''),
     String(req.body?.password || ''),
     req
   );
+  await flushOperationalStateAsync();
   if (!result.ok) {
     return res.status(result.status).json({
       error: result.error,
@@ -76,7 +87,7 @@ export function handleLogin(req: AuthedRequest, res: Response) {
   return res.json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
-export function handleLogout(req: AuthedRequest, res: Response) {
+export async function handleLogout(req: AuthedRequest, res: Response) {
   const active = findActiveSession(req);
   if (active && active.viaCookie && !isSameOriginMutation(req)) {
     return res.status(403).json({ error: 'Cross-origin logout blocked.' });
@@ -84,8 +95,9 @@ export function handleLogout(req: AuthedRequest, res: Response) {
   let scope: SessionScope | undefined;
   if (active) {
     active.session.revoked = true;
+    markSessionDirty(active.session);
     scope = roleToScope(active.user.role);
-    flushOperationalState();
+    await flushOperationalStateAsync();
   }
   clearScopedSessionCookies(res, req, scope);
   return res.json({ ok: true });
@@ -95,19 +107,21 @@ export function handleMe(req: AuthedRequest, res: Response) {
   return res.json({ user: serializeUser(req.user!) });
 }
 
-export function handleMpinSetup(req: AuthedRequest, res: Response) {
+export async function handleMpinSetup(req: AuthedRequest, res: Response) {
   const result = setupUserMpin(
     req.user!,
     String(req.body?.mpin || '').trim(),
     typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined,
     typeof req.body?.currentMpin === 'string' ? req.body.currentMpin : undefined
   );
+  await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ user: serializeUser(req.user!) });
 }
 
-export function handleMpinVerify(req: AuthedRequest, res: Response) {
+export async function handleMpinVerify(req: AuthedRequest, res: Response) {
   const result = verifyUserMpin(req.user!, String(req.body?.mpin || '').trim());
+  await flushOperationalStateAsync();
   if (!result.ok) {
     if (result.forceLogout) {
       clearScopedSessionCookies(res, req, roleToScope(req.user!.role));
@@ -135,14 +149,14 @@ export function handleListSessions(req: AuthedRequest, res: Response) {
   return res.json({ sessions });
 }
 
-export function handleRevokeSession(req: AuthedRequest, res: Response) {
+export async function handleRevokeSession(req: AuthedRequest, res: Response) {
   const sessionId = String(req.params.id || '');
   const s = sessionsStore.get(sessionId);
   if (!s || s.userId !== req.user!.id) {
     return res.status(404).json({ error: 'Session not found.' });
   }
   s.revoked = true;
-  flushOperationalState();
+  markSessionDirty(s);
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -151,26 +165,30 @@ export function handleRevokeSession(req: AuthedRequest, res: Response) {
     targetSummary: `Session ${sessionId} revoked`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.json({ ok: true, revokedCurrent: s.id === req.session?.id });
 }
 
-export function handleRevokeOtherSessions(req: AuthedRequest, res: Response) {
+export async function handleRevokeOtherSessions(req: AuthedRequest, res: Response) {
   let count = 0;
   for (const s of sessionsStore.values()) {
     if (s.userId === req.user!.id && s.id !== req.session?.id && !s.revoked) {
       s.revoked = true;
+      markSessionDirty(s);
       count += 1;
     }
   }
-  if (count > 0) flushOperationalState();
+  if (count > 0) await flushOperationalStateAsync();
   return res.json({ ok: true, revokedCount: count });
 }
 
-export function handlePrivacyExport(req: AuthedRequest, res: Response) {
-  return res.json(exportUserPrivacyData(req.user!));
+export async function handlePrivacyExport(req: AuthedRequest, res: Response) {
+  const data = exportUserPrivacyData(req.user!);
+  await flushOperationalStateAsync();
+  return res.json(data);
 }
 
-export function handlePrivacyDeleteRequest(req: AuthedRequest, res: Response) {
+export async function handlePrivacyDeleteRequest(req: AuthedRequest, res: Response) {
   if (req.user!.role === 'admin') {
     return res.status(403).json({
       error: 'Administrator accounts cannot be self-deleted via the customer privacy endpoint.',
@@ -180,7 +198,7 @@ export function handlePrivacyDeleteRequest(req: AuthedRequest, res: Response) {
   req.user!.status = 'deletion_requested';
   req.user!.consent.deletionRequestedAt = new Date().toISOString();
   req.user!.consent.deletionReason = reason;
-  flushOperationalState();
+  markUserDirty(req.user!);
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -189,14 +207,15 @@ export function handlePrivacyDeleteRequest(req: AuthedRequest, res: Response) {
     targetSummary: 'DPDP account deletion scheduled',
     outcome: 'warning',
   });
+  await flushOperationalStateAsync();
   return res.json({ user: serializeUser(req.user!) });
 }
 
-export function handlePrivacyCancelDeletion(req: AuthedRequest, res: Response) {
+export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Response) {
   req.user!.status = 'active';
   delete req.user!.consent.deletionRequestedAt;
   delete req.user!.consent.deletionReason;
-  flushOperationalState();
+  markUserDirty(req.user!);
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -205,5 +224,6 @@ export function handlePrivacyCancelDeletion(req: AuthedRequest, res: Response) {
     targetSummary: 'DPDP account deletion cancelled',
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.json({ user: serializeUser(req.user!) });
 }

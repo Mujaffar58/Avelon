@@ -1,20 +1,39 @@
 import type { Response } from 'express';
 import {
-  discardCatalogueDraft,
+  discardCatalogueDraftAsync,
   getActiveCatalogue,
   getCatalogueDraft,
   getCatalogueOverride,
   getCatalogueVersionById,
   listCatalogueVersions,
-  publishCatalogueSnapshot,
-  resetCatalogueOverride,
-  saveCatalogueDraft,
+  publishCatalogueSnapshotAsync,
+  resetCatalogueOverrideAsync,
+  saveCatalogueDraftAsync,
 } from '../repositories/catalogueRepo.js';
-import { logAudit } from '../repositories/store.js';
+import { PersistenceUnavailableError } from '../repositories/persistence.js';
+import { logAuditAsync } from '../repositories/store.js';
 import type { CatalogueState } from '../../src/types/catalogue.js';
 import type { AuthedRequest } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 import { validateCataloguePayload } from '../validators/index.js';
+
+function handleCataloguePersistenceError(
+  res: Response,
+  err: unknown,
+  event: string,
+  fallbackMessage: string
+) {
+  logger.warn(event, {
+    error: err instanceof Error ? err.message : String(err),
+  });
+  if (err instanceof PersistenceUnavailableError) {
+    return res.status(503).json({
+      error: 'Durable data storage is temporarily unavailable. Your catalogue change was not saved.',
+      code: 'PERSISTENCE_UNAVAILABLE',
+    });
+  }
+  return res.status(500).json({ error: fallbackMessage });
+}
 
 export function handleGetCatalogue(_req: AuthedRequest, res: Response) {
   return res.json({ catalogue: getCatalogueOverride() });
@@ -32,7 +51,7 @@ export function handleGetActiveCatalogueSummary(_req: AuthedRequest, res: Respon
   });
 }
 
-export function handleSaveAdminCatalogue(req: AuthedRequest, res: Response) {
+export async function handleSaveAdminCatalogue(req: AuthedRequest, res: Response) {
   const validated = validateCataloguePayload(req.body?.catalogue);
   if (!validated.ok) {
     return res.status(validated.status).json({ error: validated.error });
@@ -43,12 +62,12 @@ export function handleSaveAdminCatalogue(req: AuthedRequest, res: Response) {
       : 'Updated and published catalogue';
 
   try {
-    const { published, versionEntry } = publishCatalogueSnapshot({
+    const { published, versionEntry } = await publishCatalogueSnapshotAsync({
       catalogue: validated.catalogue as unknown as CatalogueState,
       publishedBy: req.user?.email || 'admin',
       summary,
     });
-    logAudit({
+    await logAuditAsync({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
@@ -69,10 +88,12 @@ export function handleSaveAdminCatalogue(req: AuthedRequest, res: Response) {
       },
     });
   } catch (err) {
-    logger.warn('catalogue_persist_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return res.status(500).json({ error: 'Unable to persist service catalogue on server.' });
+    return handleCataloguePersistenceError(
+      res,
+      err,
+      'catalogue_persist_failed',
+      'Unable to persist service catalogue on server.'
+    );
   }
 }
 
@@ -83,7 +104,7 @@ export function handleGetCatalogueDraft(_req: AuthedRequest, res: Response) {
   });
 }
 
-export function handleSaveCatalogueDraft(req: AuthedRequest, res: Response) {
+export async function handleSaveCatalogueDraft(req: AuthedRequest, res: Response) {
   const validated = validateCataloguePayload(req.body?.catalogue);
   if (!validated.ok) {
     return res.status(validated.status).json({ error: validated.error });
@@ -95,8 +116,8 @@ export function handleSaveCatalogueDraft(req: AuthedRequest, res: Response) {
     updatedBy: req.user?.email || 'admin',
   };
   try {
-    saveCatalogueDraft(saved);
-    logAudit({
+    await saveCatalogueDraftAsync(saved);
+    await logAuditAsync({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
@@ -106,17 +127,19 @@ export function handleSaveCatalogueDraft(req: AuthedRequest, res: Response) {
     });
     return res.json({ draft: saved });
   } catch (err) {
-    logger.warn('catalogue_draft_persist_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return res.status(500).json({ error: 'Unable to save Service Studio draft.' });
+    return handleCataloguePersistenceError(
+      res,
+      err,
+      'catalogue_draft_persist_failed',
+      'Unable to save Service Studio draft.'
+    );
   }
 }
 
-export function handleDiscardCatalogueDraft(req: AuthedRequest, res: Response) {
+export async function handleDiscardCatalogueDraft(req: AuthedRequest, res: Response) {
   try {
-    discardCatalogueDraft();
-    logAudit({
+    await discardCatalogueDraftAsync();
+    await logAuditAsync({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
@@ -126,14 +149,16 @@ export function handleDiscardCatalogueDraft(req: AuthedRequest, res: Response) {
     });
     return res.json({ ok: true });
   } catch (err) {
-    logger.warn('catalogue_draft_discard_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return res.status(500).json({ error: 'Unable to discard Service Studio draft.' });
+    return handleCataloguePersistenceError(
+      res,
+      err,
+      'catalogue_draft_discard_failed',
+      'Unable to discard Service Studio draft.'
+    );
   }
 }
 
-export function handlePublishCatalogueDraft(req: AuthedRequest, res: Response) {
+export async function handlePublishCatalogueDraft(req: AuthedRequest, res: Response) {
   const incoming = req.body?.catalogue;
   let sourceCatalogue: CatalogueState | null = null;
   if (incoming) {
@@ -156,12 +181,12 @@ export function handlePublishCatalogueDraft(req: AuthedRequest, res: Response) {
       : 'Published Service Studio draft';
 
   try {
-    const { published, versionEntry } = publishCatalogueSnapshot({
+    const { published, versionEntry } = await publishCatalogueSnapshotAsync({
       catalogue: sourceCatalogue,
       publishedBy: req.user?.email || 'admin',
       summary,
     });
-    logAudit({
+    await logAuditAsync({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
@@ -182,10 +207,12 @@ export function handlePublishCatalogueDraft(req: AuthedRequest, res: Response) {
       },
     });
   } catch (err) {
-    logger.warn('catalogue_publish_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return res.status(500).json({ error: 'Unable to publish Service Studio updates.' });
+    return handleCataloguePersistenceError(
+      res,
+      err,
+      'catalogue_publish_failed',
+      'Unable to publish Service Studio updates.'
+    );
   }
 }
 
@@ -196,7 +223,7 @@ export function handleListCatalogueVersions(_req: AuthedRequest, res: Response) 
   });
 }
 
-export function handleRestoreCatalogueVersion(req: AuthedRequest, res: Response) {
+export async function handleRestoreCatalogueVersion(req: AuthedRequest, res: Response) {
   const versionId = String(req.params.versionId || '').trim();
   const entry = getCatalogueVersionById(versionId);
   if (!entry || !entry.snapshot) {
@@ -205,12 +232,12 @@ export function handleRestoreCatalogueVersion(req: AuthedRequest, res: Response)
   const mode = req.body?.mode === 'publish' ? 'publish' : 'draft';
   try {
     if (mode === 'publish') {
-      const { published, versionEntry } = publishCatalogueSnapshot({
+      const { published, versionEntry } = await publishCatalogueSnapshotAsync({
         catalogue: entry.snapshot,
         publishedBy: req.user?.email || 'admin',
         summary: `Restored from v${entry.versionNumber}`,
       });
-      logAudit({
+      await logAuditAsync({
         actorId: req.user!.id,
         actorLabel: req.user!.fullName,
         actorRole: 'admin',
@@ -237,8 +264,8 @@ export function handleRestoreCatalogueVersion(req: AuthedRequest, res: Response)
       updatedAtIso: new Date().toISOString(),
       updatedBy: req.user?.email || 'admin',
     };
-    saveCatalogueDraft(restoredDraft);
-    logAudit({
+    await saveCatalogueDraftAsync(restoredDraft);
+    await logAuditAsync({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
@@ -248,17 +275,19 @@ export function handleRestoreCatalogueVersion(req: AuthedRequest, res: Response)
     });
     return res.json({ mode: 'draft', draft: restoredDraft });
   } catch (err) {
-    logger.warn('catalogue_restore_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return res.status(500).json({ error: 'Unable to restore catalogue version.' });
+    return handleCataloguePersistenceError(
+      res,
+      err,
+      'catalogue_restore_failed',
+      'Unable to restore catalogue version.'
+    );
   }
 }
 
-export function handleResetAdminCatalogue(req: AuthedRequest, res: Response) {
+export async function handleResetAdminCatalogue(req: AuthedRequest, res: Response) {
   try {
-    resetCatalogueOverride();
-    logAudit({
+    await resetCatalogueOverrideAsync();
+    await logAuditAsync({
       actorId: req.user!.id,
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
@@ -268,9 +297,11 @@ export function handleResetAdminCatalogue(req: AuthedRequest, res: Response) {
     });
     return res.json({ ok: true });
   } catch (err) {
-    logger.warn('catalogue_reset_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return res.status(500).json({ error: 'Unable to reset service catalogue.' });
+    return handleCataloguePersistenceError(
+      res,
+      err,
+      'catalogue_reset_failed',
+      'Unable to reset service catalogue.'
+    );
   }
 }

@@ -6,11 +6,15 @@ import {
   MAX_FAILED_PASSWORD_ATTEMPTS,
   getAdminBootstrapTokenEnv,
   getAdminPasscodeEnv,
+  getPersistenceBackendMode,
 } from '../config/env.js';
 import {
   applicationsStore,
   flushOperationalState,
   logAudit,
+  markRuntimeStateDirty,
+  markSessionDirty,
+  markUserDirty,
   pushNotification,
   runtimeState,
   sessionsStore,
@@ -33,6 +37,12 @@ import {
 } from '../utils/crypto.js';
 import { formatTimeAgo } from '../utils/formatting.js';
 import { isValidEmail } from '../validators/index.js';
+
+function flushIfLocalJournal(): void {
+  if (getPersistenceBackendMode() === 'local_journal') {
+    flushOperationalState();
+  }
+}
 
 export function serializeUser(user: ServerUser) {
   return {
@@ -90,7 +100,8 @@ export function createSessionForUser(
     revoked: false,
   };
   sessionsStore.set(session.id, session);
-  flushOperationalState();
+  markSessionDirty(session);
+  flushIfLocalJournal();
   return { rawToken, session };
 }
 
@@ -266,9 +277,11 @@ export function claimFirstRunAdmin(
   };
   usersStore.set(adminId, user);
   usersByEmailStore.set(user.email, adminId);
+  markRuntimeStateDirty();
+  markUserDirty(user);
 
   // Persist lock + admin user atomically before returning success
-  flushOperationalState();
+  flushIfLocalJournal();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
     actorId: adminId,
@@ -318,7 +331,8 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
       runtimeState.adminLockedUntil = Date.now() + LOCKOUT_WINDOW_MS;
       runtimeState.adminFailedAttempts = 0;
       retryAfterSeconds = Math.ceil(LOCKOUT_WINDOW_MS / 1000);
-      flushOperationalState();
+      markRuntimeStateDirty();
+      flushIfLocalJournal();
       logAudit({
         actorId: 'anonymous',
         actorLabel: 'Admin Gate',
@@ -334,7 +348,8 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
         retryAfterSeconds,
       };
     }
-    flushOperationalState();
+    markRuntimeStateDirty();
+    flushIfLocalJournal();
     logAudit({
       actorId: 'anonymous',
       actorLabel: 'Admin Gate',
@@ -380,8 +395,10 @@ export function loginAdminWithPasscode(passcodeRaw: string, req: Request) {
     usersStore.set(adminId, user);
     usersByEmailStore.set(user.email, adminId);
   }
+  markRuntimeStateDirty();
+  markUserDirty(user);
 
-  flushOperationalState();
+  flushIfLocalJournal();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
     actorId: user.id,
@@ -452,7 +469,8 @@ export function registerCustomer(
   };
   usersStore.set(id, user);
   usersByEmailStore.set(email, id);
-  flushOperationalState();
+  markUserDirty(user);
+  flushIfLocalJournal();
 
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
@@ -527,7 +545,8 @@ export function applyAsPartner(
   };
   usersStore.set(id, user);
   usersByEmailStore.set(email, id);
-  flushOperationalState();
+  markUserDirty(user);
+  flushIfLocalJournal();
 
   const { rawToken } = createSessionForUser(user, req);
   pushNotification({
@@ -576,7 +595,8 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
       user.lockedUntil = Date.now() + LOCKOUT_WINDOW_MS;
       user.status = 'locked';
       user.lockoutCount += 1;
-      flushOperationalState();
+      markUserDirty(user);
+      flushIfLocalJournal();
       logAudit({
         actorId: user.id,
         actorLabel: user.fullName,
@@ -586,7 +606,8 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
         outcome: 'blocked',
       });
     } else {
-      flushOperationalState();
+      markUserDirty(user);
+      flushIfLocalJournal();
       logAudit({
         actorId: user.id,
         actorLabel: user.fullName,
@@ -607,7 +628,8 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
   user.failedPasswordAttempts = 0;
   user.lockedUntil = 0;
   if (user.status === 'locked') user.status = 'active';
-  flushOperationalState();
+  markUserDirty(user);
+  flushIfLocalJournal();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({
     actorId: user.id,
@@ -658,7 +680,8 @@ export function setupUserMpin(
   }
   user.mpinHash = hashSecret(mpin);
   user.failedMpinAttempts = 0;
-  flushOperationalState();
+  markUserDirty(user);
+  flushIfLocalJournal();
   logAudit({
     actorId: user.id,
     actorLabel: user.fullName,
@@ -680,11 +703,15 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
     const forceLogout = remaining === 0;
     if (forceLogout) {
       for (const s of sessionsStore.values()) {
-        if (s.userId === user.id) s.revoked = true;
+        if (s.userId === user.id) {
+          s.revoked = true;
+          markSessionDirty(s);
+        }
       }
       user.failedMpinAttempts = 0;
     }
-    flushOperationalState();
+    markUserDirty(user);
+    flushIfLocalJournal();
     logAudit({
       actorId: user.id,
       actorLabel: user.fullName,
@@ -702,7 +729,8 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
     };
   }
   user.failedMpinAttempts = 0;
-  flushOperationalState();
+  markUserDirty(user);
+  flushIfLocalJournal();
   logAudit({
     actorId: user.id,
     actorLabel: user.fullName,
@@ -757,7 +785,8 @@ export function decidePartnerApplicant(
   target.role = newRole;
   target.partnerDetails.status = decision === 'approve' ? 'approved' : 'rejected';
   target.partnerDetails.reviewedAt = new Date().toISOString();
-  flushOperationalState();
+  markUserDirty(target);
+  flushIfLocalJournal();
 
   pushNotification({
     recipientScope: `user:${target.id}`,

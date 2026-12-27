@@ -1,7 +1,10 @@
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { getStorage } from 'firebase-admin/storage';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type { CatalogueState, CatalogueVersionEntry } from '../../src/types/catalogue.js';
 import {
   CATALOGUE_DATA_DIR,
   FIREBASE_CONFIG,
@@ -23,11 +26,39 @@ import type {
 } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 
+export const CURRENT_JOURNAL_SCHEMA_VERSION = 2;
+export const MAX_FIRESTORE_BATCH_OPS = 400; // Safe margin below Firestore 500-op hard limit
+export const MAX_FIRESTORE_DOC_BYTES = 900_000; // Safe margin below Firestore 1 MiB hard limit
+
 export class PersistenceUnavailableError extends Error {
   readonly code = 'PERSISTENCE_UNAVAILABLE';
-  constructor(message: string) {
+  readonly partialCommit?: {
+    operationId: string;
+    committedBatches: number;
+    totalBatches: number;
+    failedAtBatch: number;
+  };
+
+  constructor(
+    message: string,
+    partialCommit?: {
+      operationId: string;
+      committedBatches: number;
+      totalBatches: number;
+      failedAtBatch: number;
+    }
+  ) {
     super(message);
     this.name = 'PersistenceUnavailableError';
+    this.partialCommit = partialCommit;
+  }
+}
+
+export class PersistenceConflictError extends Error {
+  readonly code = 'PERSISTENCE_CONFLICT';
+  constructor(message: string) {
+    super(message);
+    this.name = 'PersistenceConflictError';
   }
 }
 
@@ -40,6 +71,7 @@ export interface PersistedRuntimeState {
   commissionRatePercent: number;
   adminFailedAttempts: number;
   adminLockedUntil: number;
+  docVersion?: number;
 }
 
 export interface PersistedNotification {
@@ -63,6 +95,17 @@ export interface PersistedVaultMeta {
   uploadedAt: string;
   linkedAppId?: string;
   blobStoredOnDisk: boolean;
+  storageBackend?: 'local_encrypted' | 'firebase_storage';
+  storageObjectPath?: string;
+}
+
+export interface DeletionTombstone {
+  id: string;
+  collectionPath: string;
+  docId: string;
+  actorId: string;
+  reason: string;
+  deletedAtIso: string;
 }
 
 export interface PersistedStateSnapshot {
@@ -77,12 +120,142 @@ export interface PersistedStateSnapshot {
   processedWebhooks: string[];
   auditLogs: AuditEvent[];
   runtimeState: PersistedRuntimeState;
+  deletionTombstones?: DeletionTombstone[];
 }
 
-interface JournalEnvelope {
+export interface PendingBatchMutation {
+  type: 'set' | 'delete';
+  collectionPath: string;
+  docId: string;
+  data?: Record<string, unknown>;
+  merge?: boolean;
+  expectedDocVersion?: number;
+}
+
+export interface CataloguePersistenceBundle {
+  published: CatalogueState | null;
+  draft: CatalogueState | null;
+  versions: CatalogueVersionEntry[];
+}
+
+/**
+ * Minimal Firestore driver abstraction so Stage 3.1 contract tests can exercise
+ * awaited commits, batch splitting, optimistic concurrency, deletions, and failure
+ * injection (HTTP 503) without needing live IAM credentials or a Java emulator.
+ * Default implementation uses the real `firebase-admin/firestore` SDK (ADC only).
+ */
+export interface FirestoreDriver {
+  listCollection(collectionPath: string): Promise<Array<{ id: string; data: Record<string, unknown> }>>;
+  getDocument(collectionPath: string, docId: string): Promise<Record<string, unknown> | null>;
+  setDocument(
+    collectionPath: string,
+    docId: string,
+    data: Record<string, unknown>,
+    options?: { merge?: boolean }
+  ): Promise<void>;
+  deleteDocument(collectionPath: string, docId: string): Promise<void>;
+  commitBatch(
+    ops: Array<{
+      type: 'set' | 'delete';
+      collectionPath: string;
+      docId: string;
+      data?: Record<string, unknown>;
+      merge?: boolean;
+    }>
+  ): Promise<void>;
+  runVersionedTransaction(params: {
+    collectionPath: string;
+    docId: string;
+    expectedVersion?: number;
+    updater: (current: Record<string, unknown> | null) => Record<string, unknown>;
+  }): Promise<Record<string, unknown>>;
+  probeReadWrite(): Promise<{ readOk: boolean; writeOk: boolean }>;
+}
+
+/**
+ * Durable object-storage abstraction for AES-256-GCM encrypted vault ciphertext blobs.
+ * Default implementation uses `firebase-admin/storage` with private ACL, zero public URLs,
+ * and backend-mediated authorization (does NOT rely on cross-service Storage rules targeting
+ * a named Firestore database).
+ */
+export interface VaultObjectStorageDriver {
+  putObject(objectPath: string, data: Buffer, contentType: string): Promise<void>;
+  getObject(objectPath: string): Promise<Buffer | null>;
+  deleteObject(objectPath: string): Promise<void>;
+  probe(): Promise<boolean>;
+}
+
+interface JournalEnvelopeV1 {
   schemaVersion: 1;
   savedAtIso: string;
   state: PersistedStateSnapshot;
+}
+
+interface JournalEnvelopeV2 {
+  schemaVersion: 2;
+  savedAtIso: string;
+  integritySha256: string;
+  state: PersistedStateSnapshot;
+}
+
+let testFirestoreDriver: FirestoreDriver | null = null;
+let testStorageDriver: VaultObjectStorageDriver | null = null;
+let persistenceMetrics = {
+  hydrated: false,
+  lastSuccessfulCommitIso: null as string | null,
+  lastFailedCommitIso: null as string | null,
+  lastError: null as string | null,
+  unresolvedFailures: 0,
+  totalCommits: 0,
+  totalBatchesCommitted: 0,
+};
+
+export function setPersistenceDriversForTest(drivers: {
+  firestore?: FirestoreDriver | null;
+  storage?: VaultObjectStorageDriver | null;
+}): void {
+  if ('firestore' in drivers) testFirestoreDriver = drivers.firestore ?? null;
+  if ('storage' in drivers) testStorageDriver = drivers.storage ?? null;
+}
+
+export function resetPersistenceMetricsForTest(): void {
+  persistenceMetrics = {
+    hydrated: false,
+    lastSuccessfulCommitIso: null,
+    lastFailedCommitIso: null,
+    lastError: null,
+    unresolvedFailures: 0,
+    totalCommits: 0,
+    totalBatchesCommitted: 0,
+  };
+}
+
+export function markPersistenceHydrated(hydrated: boolean): void {
+  persistenceMetrics.hydrated = hydrated;
+}
+
+export function recordPersistenceCommitSuccess(batchesCommitted = 1): void {
+  persistenceMetrics.lastSuccessfulCommitIso = new Date().toISOString();
+  persistenceMetrics.totalCommits += 1;
+  persistenceMetrics.totalBatchesCommitted += batchesCommitted;
+  persistenceMetrics.lastError = null;
+  persistenceMetrics.unresolvedFailures = 0;
+}
+
+export function recordPersistenceCommitFailure(err: unknown): void {
+  persistenceMetrics.lastFailedCommitIso = new Date().toISOString();
+  persistenceMetrics.unresolvedFailures += 1;
+  persistenceMetrics.lastError = redactPersistenceError(err);
+}
+
+function redactPersistenceError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  // Strip any bearer tokens, private keys, or full absolute paths from diagnostic logs
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/-----BEGIN[^-]+-----/g, '[KEY_REDACTED]')
+    .replace(/\/[^\s:]+\.json/g, '[FILE_PATH]')
+    .slice(0, 280);
 }
 
 export function getJournalFilePath(): string {
@@ -97,26 +270,187 @@ export function getVaultDirPath(): string {
   return VAULT_BLOBS_DIR;
 }
 
+export function getConfiguredStorageBucket(): string {
+  return (process.env.FIREBASE_STORAGE_BUCKET || FIREBASE_CONFIG.storageBucket || '').trim();
+}
+
 function ensureDir(dirPath: string): void {
   if (!fs.existsSync(dirPath)) {
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   }
 }
 
-function getFirestoreAdminDb(): Firestore | null {
-  if (getPersistenceBackendMode() !== 'firestore') return null;
-  if (!FIREBASE_CONFIG.projectId) {
+function computeStateIntegrityHash(state: PersistedStateSnapshot): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(state))
+    .digest('hex');
+}
+
+function validateFirestoreDocSize(collectionPath: string, docId: string, data: Record<string, unknown>): void {
+  const byteLen = Buffer.byteLength(JSON.stringify(data), 'utf8');
+  if (byteLen > MAX_FIRESTORE_DOC_BYTES) {
     throw new PersistenceUnavailableError(
-      'FIRESTORE_PROJECT_ID is missing while PERSISTENCE_BACKEND=firestore.'
+      `Document ${collectionPath}/${docId} exceeds safe Firestore size limit (${byteLen} > ${MAX_FIRESTORE_DOC_BYTES} bytes).`
     );
   }
-  const app = getApps().length
+}
+
+function getFirebaseAdminApp() {
+  if (!FIREBASE_CONFIG.projectId) {
+    throw new PersistenceUnavailableError(
+      'FIREBASE_PROJECT_ID is missing while PERSISTENCE_BACKEND=firestore.'
+    );
+  }
+  return getApps().length
     ? getApp()
-    : initializeApp({ projectId: FIREBASE_CONFIG.projectId });
+    : initializeApp({
+        projectId: FIREBASE_CONFIG.projectId,
+        ...(getConfiguredStorageBucket() ? { storageBucket: getConfiguredStorageBucket() } : {}),
+      });
+}
+
+function getFirestoreAdminDb(): Firestore {
+  const app = getFirebaseAdminApp();
   return FIREBASE_CONFIG.firestoreDatabaseId &&
     FIREBASE_CONFIG.firestoreDatabaseId !== '(default)'
     ? getFirestore(app, FIREBASE_CONFIG.firestoreDatabaseId)
     : getFirestore(app);
+}
+
+function createRealFirestoreDriver(): FirestoreDriver {
+  return {
+    async listCollection(collectionPath) {
+      const db = getFirestoreAdminDb();
+      const snap = await db.collection(collectionPath).get();
+      return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> }));
+    },
+    async getDocument(collectionPath, docId) {
+      const db = getFirestoreAdminDb();
+      const snap = await db.collection(collectionPath).doc(docId).get();
+      return snap.exists ? ((snap.data() as Record<string, unknown>) || {}) : null;
+    },
+    async setDocument(collectionPath, docId, data, options) {
+      validateFirestoreDocSize(collectionPath, docId, data);
+      const db = getFirestoreAdminDb();
+      await db.collection(collectionPath).doc(docId).set(data, { merge: options?.merge ?? false });
+    },
+    async deleteDocument(collectionPath, docId) {
+      const db = getFirestoreAdminDb();
+      await db.collection(collectionPath).doc(docId).delete();
+    },
+    async commitBatch(ops) {
+      const db = getFirestoreAdminDb();
+      const batch = db.batch();
+      for (const op of ops) {
+        const ref = db.collection(op.collectionPath).doc(op.docId);
+        if (op.type === 'delete') {
+          batch.delete(ref);
+        } else {
+          const payload = op.data || {};
+          validateFirestoreDocSize(op.collectionPath, op.docId, payload);
+          batch.set(ref, payload, { merge: op.merge ?? false });
+        }
+      }
+      await batch.commit();
+    },
+    async runVersionedTransaction({ collectionPath, docId, expectedVersion, updater }) {
+      const db = getFirestoreAdminDb();
+      const ref = db.collection(collectionPath).doc(docId);
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const current = snap.exists ? ((snap.data() as Record<string, unknown>) || {}) : null;
+        if (
+          expectedVersion !== undefined &&
+          current &&
+          typeof current.docVersion === 'number' &&
+          current.docVersion !== expectedVersion
+        ) {
+          throw new PersistenceConflictError(
+            `Version conflict on ${collectionPath}/${docId}: expected ${expectedVersion}, found ${current.docVersion}.`
+          );
+        }
+        const next = updater(current);
+        validateFirestoreDocSize(collectionPath, docId, next);
+        tx.set(ref, next, { merge: false });
+        return next;
+      });
+    },
+    async probeReadWrite() {
+      const db = getFirestoreAdminDb();
+      const probeRef = db.collection('systemConfig').doc('_readiness_probe');
+      await probeRef.get();
+      const readOk = true;
+      await probeRef.set(
+        {
+          checkedAtIso: new Date().toISOString(),
+          databaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+        },
+        { merge: true }
+      );
+      return { readOk, writeOk: true };
+    },
+  };
+}
+
+function createRealStorageDriver(): VaultObjectStorageDriver {
+  const getBucket = () => {
+    const bucketName = getConfiguredStorageBucket();
+    if (!bucketName) {
+      throw new PersistenceUnavailableError(
+        'FIREBASE_STORAGE_BUCKET is missing while encrypted vault object storage is enabled.'
+      );
+    }
+    return getStorage(getFirebaseAdminApp()).bucket(bucketName);
+  };
+  return {
+    async putObject(objectPath, data, contentType) {
+      const file = getBucket().file(objectPath);
+      await file.save(data, {
+        contentType,
+        resumable: false,
+        metadata: {
+          cacheControl: 'no-store, private',
+        },
+      });
+    },
+    async getObject(objectPath) {
+      const file = getBucket().file(objectPath);
+      const [exists] = await file.exists();
+      if (!exists) return null;
+      const [buf] = await file.download();
+      return buf;
+    },
+    async deleteObject(objectPath) {
+      const file = getBucket().file(objectPath);
+      await file.delete({ ignoreNotFound: true });
+    },
+    async probe() {
+      const [exists] = await getBucket().exists();
+      return Boolean(exists);
+    },
+  };
+}
+
+export function getActiveFirestoreDriver(): FirestoreDriver {
+  if (getPersistenceBackendMode() !== 'firestore') {
+    throw new PersistenceUnavailableError('Firestore Admin backend is not enabled.');
+  }
+  if (testFirestoreDriver) return testFirestoreDriver;
+  return createRealFirestoreDriver();
+}
+
+export function getActiveStorageDriver(): VaultObjectStorageDriver {
+  if (getPersistenceBackendMode() !== 'firestore') {
+    throw new PersistenceUnavailableError('Firebase Storage object backend is not enabled.');
+  }
+  if (testStorageDriver) return testStorageDriver;
+  return createRealStorageDriver();
+}
+
+export function sanitizeFirestoreDocId(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 128);
+  return cleaned || `doc_${Date.now()}`;
 }
 
 /**
@@ -157,35 +491,193 @@ function writeJsonAtomic(filePath: string, payload: unknown): void {
 export function getPersistenceStatus(): {
   mode: PersistenceBackendMode;
   ready: boolean;
+  hydrated: boolean;
   journalPath?: string;
 } {
   const mode = getPersistenceBackendMode();
   if (mode === 'firestore') {
+    // Never treat projectId alone as ready — require successful hydration and zero unresolved failures
+    const ready =
+      Boolean(FIREBASE_CONFIG.projectId) &&
+      persistenceMetrics.hydrated &&
+      persistenceMetrics.unresolvedFailures === 0;
     return {
       mode,
-      ready: Boolean(FIREBASE_CONFIG.projectId),
+      ready,
+      hydrated: persistenceMetrics.hydrated,
     };
   }
   return {
     mode,
-    ready: true,
+    ready: persistenceMetrics.unresolvedFailures === 0,
+    hydrated: true,
     journalPath: getJournalFilePath(),
   };
+}
+
+export function getLivenessStatus() {
+  return {
+    alive: true,
+    uptimeSeconds: Math.floor(process.uptime()),
+  };
+}
+
+export async function runPersistenceReadinessCheck(options: { probeDatabase?: boolean; probeStorage?: boolean } = {}) {
+  const mode = getPersistenceBackendMode();
+  const baseChecks = {
+    mode,
+    configPresent: mode === 'firestore' ? Boolean(FIREBASE_CONFIG.projectId) : true,
+    projectSelected: mode === 'firestore' ? Boolean(FIREBASE_CONFIG.projectId) : true,
+    databaseSelected:
+      mode === 'firestore' ? Boolean(FIREBASE_CONFIG.firestoreDatabaseId || '(default)') : true,
+    hydrated: mode === 'firestore' ? persistenceMetrics.hydrated : true,
+    unresolvedFailures: persistenceMetrics.unresolvedFailures,
+    readProbeOk: mode === 'local_journal',
+    writeProbeOk: mode === 'local_journal',
+    storageProbeOk: mode === 'local_journal' ? true : null as boolean | null,
+  };
+
+  if (mode === 'firestore' && options.probeDatabase) {
+    try {
+      const driver = getActiveFirestoreDriver();
+      const probe = await driver.probeReadWrite();
+      baseChecks.readProbeOk = probe.readOk;
+      baseChecks.writeProbeOk = probe.writeOk;
+    } catch (err) {
+      baseChecks.readProbeOk = false;
+      baseChecks.writeProbeOk = false;
+      recordPersistenceCommitFailure(err);
+    }
+  } else if (mode === 'firestore') {
+    baseChecks.readProbeOk = persistenceMetrics.hydrated;
+    baseChecks.writeProbeOk = persistenceMetrics.hydrated && persistenceMetrics.unresolvedFailures === 0;
+  }
+
+  if (mode === 'firestore' && options.probeStorage) {
+    try {
+      baseChecks.storageProbeOk = await getActiveStorageDriver().probe();
+    } catch {
+      baseChecks.storageProbeOk = false;
+    }
+  }
+
+  const ready =
+    baseChecks.configPresent &&
+    baseChecks.projectSelected &&
+    baseChecks.databaseSelected &&
+    baseChecks.hydrated &&
+    baseChecks.readProbeOk &&
+    baseChecks.writeProbeOk &&
+    baseChecks.unresolvedFailures === 0 &&
+    (baseChecks.storageProbeOk === null || baseChecks.storageProbeOk === true);
+
+  return {
+    ready,
+    checks: baseChecks,
+  };
+}
+
+export async function getAdminPersistenceDiagnostics() {
+  const readiness = await runPersistenceReadinessCheck({
+    probeDatabase: getPersistenceBackendMode() === 'firestore',
+    probeStorage: getPersistenceBackendMode() === 'firestore' && Boolean(getConfiguredStorageBucket()),
+  });
+  return {
+    liveness: getLivenessStatus(),
+    readiness,
+    projectId: FIREBASE_CONFIG.projectId || null,
+    firestoreDatabaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
+    storageBucketConfigured: Boolean(getConfiguredStorageBucket()),
+    metrics: {
+      hydrated: persistenceMetrics.hydrated,
+      totalCommits: persistenceMetrics.totalCommits,
+      totalBatchesCommitted: persistenceMetrics.totalBatchesCommitted,
+      unresolvedFailures: persistenceMetrics.unresolvedFailures,
+      lastSuccessfulCommitIso: persistenceMetrics.lastSuccessfulCommitIso,
+      lastFailedCommitIso: persistenceMetrics.lastFailedCommitIso,
+      lastError: persistenceMetrics.lastError,
+    },
+    warnings: [
+      ...(getPersistenceBackendMode() === 'local_journal'
+        ? [
+            'Local journal mode is for single-instance development/testing only and is unsuitable for horizontally scaled or ephemeral-filesystem production hosting.',
+          ]
+        : []),
+      ...(!getConfiguredStorageBucket() && getPersistenceBackendMode() === 'firestore'
+        ? ['FIREBASE_STORAGE_BUCKET is not configured for durable encrypted vault blobs.']
+        : []),
+    ],
+  };
+}
+
+// ---- Local Journal Schema Migration (v1 -> v2) & Backup/Restore ----
+
+export function migrateLocalJournalFile(filePath = getJournalFilePath()): {
+  migrated: boolean;
+  fromVersion: number;
+  toVersion: number;
+  backupPath?: string;
+} {
+  if (!fs.existsSync(filePath)) {
+    return { migrated: false, fromVersion: 0, toVersion: CURRENT_JOURNAL_SCHEMA_VERSION };
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw) as Partial<JournalEnvelopeV1 | JournalEnvelopeV2>;
+  if (parsed.schemaVersion === CURRENT_JOURNAL_SCHEMA_VERSION && parsed.state) {
+    return { migrated: false, fromVersion: 2, toVersion: 2 };
+  }
+  if (parsed.schemaVersion === 1 && parsed.state) {
+    const backupPath = `${filePath}.v1.backup.${Date.now()}`;
+    fs.copyFileSync(filePath, backupPath);
+    fs.chmodSync(backupPath, 0o600);
+    const normalizedState: PersistedStateSnapshot = {
+      ...parsed.state,
+      vaultMeta: parsed.state.vaultMeta || [],
+      deletionTombstones: parsed.state.deletionTombstones || [],
+      runtimeState: {
+        ...parsed.state.runtimeState,
+        docVersion: parsed.state.runtimeState?.docVersion ?? 1,
+      },
+    };
+    const v2: JournalEnvelopeV2 = {
+      schemaVersion: 2,
+      savedAtIso: new Date().toISOString(),
+      integritySha256: computeStateIntegrityHash(normalizedState),
+      state: normalizedState,
+    };
+    writeJsonAtomic(filePath, v2);
+    return { migrated: true, fromVersion: 1, toVersion: 2, backupPath };
+  }
+  throw new PersistenceUnavailableError(
+    `Unsupported journal schema version: ${String(parsed.schemaVersion)}`
+  );
 }
 
 export function loadPersistedStateSync(): PersistedStateSnapshot | null {
   const mode = getPersistenceBackendMode();
   if (mode === 'firestore') {
-    // Firestore hydration is async and happens via hydrateFromFirestoreIfEnabled()
     return null;
   }
   const filePath = getJournalFilePath();
   if (!fs.existsSync(filePath)) return null;
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<JournalEnvelope>;
+    const parsed = JSON.parse(raw) as Partial<JournalEnvelopeV1 | JournalEnvelopeV2>;
+    if (parsed && parsed.schemaVersion === 2 && parsed.state) {
+      const env2 = parsed as JournalEnvelopeV2;
+      if (env2.integritySha256) {
+        const expected = computeStateIntegrityHash(env2.state);
+        if (expected !== env2.integritySha256) {
+          throw new Error('Journal integrity checksum mismatch');
+        }
+      }
+      return env2.state;
+    }
     if (parsed && parsed.schemaVersion === 1 && parsed.state) {
-      return parsed.state;
+      // Auto-upgrade v1 safely by creating a backup copy first
+      const migrated = migrateLocalJournalFile(filePath);
+      logger.info('state_journal_migrated', migrated);
+      return loadPersistedStateSync();
     }
     throw new Error('Unexpected state journal schema version');
   } catch (err) {
@@ -196,7 +688,7 @@ export function loadPersistedStateSync(): PersistedStateSnapshot | null {
       // ignore rename failure
     }
     logger.error('state_journal_corrupt', {
-      error: err instanceof Error ? err.message : String(err),
+      error: redactPersistenceError(err),
       backedUpTo: path.basename(backup),
     });
     return null;
@@ -206,196 +698,386 @@ export function loadPersistedStateSync(): PersistedStateSnapshot | null {
 export function savePersistedStateSync(snapshot: PersistedStateSnapshot): void {
   const mode = getPersistenceBackendMode();
   if (mode === 'firestore') {
-    // Asynchronous Firestore mirror triggered via savePersistedStateAsync()
-    // Callers using Firestore mode should await flushOperationalStateAsync()
-    return;
+    throw new PersistenceUnavailableError(
+      'Synchronous state persistence is disabled in firestore mode. Call await flushOperationalStateAsync().'
+    );
   }
-  const envelope: JournalEnvelope = {
-    schemaVersion: 1,
+  const normalized: PersistedStateSnapshot = {
+    ...snapshot,
+    deletionTombstones: snapshot.deletionTombstones || [],
+  };
+  const envelope: JournalEnvelopeV2 = {
+    schemaVersion: CURRENT_JOURNAL_SCHEMA_VERSION,
     savedAtIso: new Date().toISOString(),
-    state: snapshot,
+    integritySha256: computeStateIntegrityHash(normalized),
+    state: normalized,
   };
   writeJsonAtomic(getJournalFilePath(), envelope);
+  recordPersistenceCommitSuccess(1);
 }
 
-/**
- * Hydrates operational collections from Cloud Firestore via Admin SDK.
- * Activated ONLY when PERSISTENCE_BACKEND=firestore (requires user-owned / upgraded
- * project with roles/datastore.user granted to the runtime service account via ADC).
- */
+// ---- Complete Firestore Hydration, Targeted Commits & Deletions ----
+
 export async function loadPersistedStateFromFirestore(): Promise<PersistedStateSnapshot> {
-  const db = getFirestoreAdminDb();
-  if (!db) {
-    throw new PersistenceUnavailableError('Firestore Admin backend is not enabled.');
-  }
+  const driver = getActiveFirestoreDriver();
   try {
     const [
-      usersSnap,
-      sessionsSnap,
-      appsSnap,
-      ticketsSnap,
-      notifsSnap,
-      paymentsSnap,
-      webhooksSnap,
-      auditSnap,
-      runtimeSnap,
-      vaultMetaSnap,
+      usersDocs,
+      sessionsDocs,
+      appsDocs,
+      ticketsDocs,
+      notifsDocs,
+      paymentsDocs,
+      webhooksDocs,
+      auditDocs,
+      runtimeData,
+      vaultMetaDocs,
+      tombstoneDocs,
     ] = await Promise.all([
-      db.collection('users').get(),
-      db.collection('serverSessions').get(),
-      db.collection('applications').get(),
-      db.collection('tickets').get(),
-      db.collection('serverNotifications').orderBy('timestamp', 'desc').limit(200).get(),
-      db.collection('payments').get(),
-      db.collection('webhookEvents').get(),
-      db.collection('auditLogs').orderBy('timestamp', 'desc').limit(500).get(),
-      db.collection('systemConfig').doc('runtime').get(),
-      db.collection('vaultMeta').get(),
+      driver.listCollection('users'),
+      driver.listCollection('serverSessions'),
+      driver.listCollection('applications'),
+      driver.listCollection('tickets'),
+      driver.listCollection('serverNotifications'),
+      driver.listCollection('payments'),
+      driver.listCollection('webhookEvents'),
+      driver.listCollection('auditLogs'),
+      driver.getDocument('systemConfig', 'runtime'),
+      driver.listCollection('vaultMeta'),
+      driver.listCollection('deletionTombstones'),
     ]);
 
     const messages: Record<string, ServerAppMessage[]> = {};
-    for (const appDoc of appsSnap.docs) {
-      const msgSnap = await appDoc.ref.collection('messages').get();
-      if (!msgSnap.empty) {
-        messages[appDoc.id] = msgSnap.docs.map((d) => d.data() as ServerAppMessage);
+    for (const appDoc of appsDocs) {
+      const msgDocs = await driver.listCollection(`applications/${appDoc.id}/messages`);
+      if (msgDocs.length > 0) {
+        messages[appDoc.id] = msgDocs.map((d) => d.data as unknown as ServerAppMessage);
       }
     }
 
+    const notifications = notifsDocs
+      .map((d) => d.data as unknown as PersistedNotification)
+      .slice(0, 200);
+
+    const auditLogs = auditDocs
+      .map((d) => d.data as unknown as AuditEvent)
+      .slice(0, 500);
+
+    const defaultRuntime: PersistedRuntimeState = {
+      claimedAdminPasskeyHash: null,
+      claimedAdminAt: null,
+      claimedAdminByLabel: 'Primary Admin',
+      claimedAdminId: null,
+      provisioningLocked: false,
+      commissionRatePercent: 60,
+      adminFailedAttempts: 0,
+      adminLockedUntil: 0,
+      docVersion: 0,
+    };
+
     return {
-      users: usersSnap.docs.map((d) => d.data() as ServerUser),
-      sessions: sessionsSnap.docs.map((d) => d.data() as ServerSession),
-      applications: appsSnap.docs.map((d) => d.data() as ServerApplication),
+      users: usersDocs.map((d) => d.data as unknown as ServerUser),
+      sessions: sessionsDocs.map((d) => d.data as unknown as ServerSession),
+      applications: appsDocs.map((d) => d.data as unknown as ServerApplication),
       messages,
-      tickets: ticketsSnap.docs.map((d) => d.data() as ServerSupportTicket),
-      notifications: notifsSnap.docs.map((d) => d.data() as PersistedNotification),
-      vaultMeta: vaultMetaSnap.docs.map((d) => d.data() as PersistedVaultMeta),
-      payments: paymentsSnap.docs.map((d) => d.data() as PaymentTransaction),
-      processedWebhooks: webhooksSnap.docs.map((d) => d.id),
-      auditLogs: auditSnap.docs.map((d) => d.data() as AuditEvent),
-      runtimeState: (runtimeSnap.exists
-        ? (runtimeSnap.data() as PersistedRuntimeState)
-        : {
-            claimedAdminPasskeyHash: null,
-            claimedAdminAt: null,
-            claimedAdminByLabel: 'Primary Admin',
-            claimedAdminId: null,
-            provisioningLocked: false,
-            commissionRatePercent: 60,
-            adminFailedAttempts: 0,
-            adminLockedUntil: 0,
-          }),
+      tickets: ticketsDocs.map((d) => d.data as unknown as ServerSupportTicket),
+      notifications,
+      vaultMeta: vaultMetaDocs.map((d) => d.data as unknown as PersistedVaultMeta),
+      payments: paymentsDocs.map((d) => d.data as unknown as PaymentTransaction),
+      processedWebhooks: webhooksDocs.map((d) => String(d.data.id || d.id)),
+      auditLogs,
+      runtimeState: runtimeData ? (runtimeData as unknown as PersistedRuntimeState) : defaultRuntime,
+      deletionTombstones: tombstoneDocs.map((d) => d.data as unknown as DeletionTombstone),
     };
   } catch (err) {
+    recordPersistenceCommitFailure(err);
     throw new PersistenceUnavailableError(
-      `Firestore read failed: ${err instanceof Error ? err.message : String(err)}`
+      `Firestore read failed: ${redactPersistenceError(err)}`
     );
   }
 }
 
 /**
- * Atomic transactional persistence for critical Firestore mutations (e.g., admin provisioning,
- * payment verification + application update, webhook idempotency).
+ * Commits bounded batches of targeted set/delete operations to Firestore.
+ * Respects <=400 ops per batch and <=900 KiB per document.
+ * Reports exact partial-completion details if a later batch fails.
  */
-export async function runFirestoreTransaction<T>(
-  fn: (tx: FirebaseFirestore.Transaction, db: Firestore) => Promise<T>
-): Promise<T> {
-  const db = getFirestoreAdminDb();
-  if (!db) {
-    throw new PersistenceUnavailableError('Firestore Admin backend is not enabled.');
+export async function commitFirestoreMutations(
+  ops: PendingBatchMutation[]
+): Promise<{ batchesCommitted: number; operationId: string }> {
+  if (ops.length === 0) {
+    return { batchesCommitted: 0, operationId: 'noop' };
   }
-  return db.runTransaction((tx) => fn(tx, db));
+  const driver = getActiveFirestoreDriver();
+  for (const op of ops) {
+    if (op.type === 'set') {
+      validateFirestoreDocSize(op.collectionPath, op.docId, op.data || {});
+    }
+  }
+  const operationId = `OP-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const chunks: PendingBatchMutation[][] = [];
+  for (let i = 0; i < ops.length; i += MAX_FIRESTORE_BATCH_OPS) {
+    chunks.push(ops.slice(i, i + MAX_FIRESTORE_BATCH_OPS));
+  }
+
+  let committed = 0;
+  try {
+    for (let idx = 0; idx < chunks.length; idx++) {
+      await driver.commitBatch(chunks[idx]);
+      committed += 1;
+    }
+    recordPersistenceCommitSuccess(committed);
+    return { batchesCommitted: committed, operationId };
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    const partial =
+      chunks.length > 1
+        ? {
+            operationId,
+            committedBatches: committed,
+            totalBatches: chunks.length,
+            failedAtBatch: committed + 1,
+          }
+        : undefined;
+    throw new PersistenceUnavailableError(
+      `Firestore batch commit failed (${operationId}, ${committed}/${chunks.length} batches): ${redactPersistenceError(err)}`,
+      partial
+    );
+  }
+}
+
+export async function runVersionedFirestoreUpdate(params: {
+  collectionPath: string;
+  docId: string;
+  expectedVersion?: number;
+  updater: (current: Record<string, unknown> | null) => Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  const driver = getActiveFirestoreDriver();
+  try {
+    const res = await driver.runVersionedTransaction({
+      ...params,
+      updater: (current) => {
+        const next = params.updater(current);
+        validateFirestoreDocSize(params.collectionPath, params.docId, next);
+        return next;
+      },
+    });
+    recordPersistenceCommitSuccess(1);
+    return res;
+  } catch (err) {
+    if (err instanceof PersistenceConflictError) throw err;
+    recordPersistenceCommitFailure(err);
+    throw new PersistenceUnavailableError(
+      `Firestore transaction failed for ${params.collectionPath}/${params.docId}: ${redactPersistenceError(err)}`
+    );
+  }
 }
 
 export async function persistDocumentToFirestore(
   collectionPath: string,
   docId: string,
-  data: Record<string, unknown>
+  data: Record<string, unknown>,
+  options?: { merge?: boolean }
 ): Promise<void> {
-  const db = getFirestoreAdminDb();
-  if (!db) return;
+  validateFirestoreDocSize(collectionPath, docId, data);
+  const driver = getActiveFirestoreDriver();
   try {
-    await db.collection(collectionPath).doc(docId).set(data, { merge: true });
+    await driver.setDocument(collectionPath, docId, data, options);
+    recordPersistenceCommitSuccess(1);
   } catch (err) {
+    recordPersistenceCommitFailure(err);
     throw new PersistenceUnavailableError(
-      `Firestore write failed for ${collectionPath}/${docId}: ${
-        err instanceof Error ? err.message : String(err)
-      }`
+      `Firestore write failed for ${collectionPath}/${docId}: ${redactPersistenceError(err)}`
     );
   }
 }
 
+export async function deleteDocumentFromFirestore(
+  collectionPath: string,
+  docId: string
+): Promise<void> {
+  const driver = getActiveFirestoreDriver();
+  try {
+    await driver.deleteDocument(collectionPath, docId);
+    recordPersistenceCommitSuccess(1);
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    throw new PersistenceUnavailableError(
+      `Firestore delete failed for ${collectionPath}/${docId}: ${redactPersistenceError(err)}`
+    );
+  }
+}
+
+/**
+ * Full-snapshot writer preserved strictly for backup restoration / initial migration tooling.
+ * Includes vaultMeta AND deletionTombstones. Normal request paths use targeted delta commits!
+ */
 export async function persistStateToFirestoreBatch(
   snapshot: PersistedStateSnapshot
-): Promise<void> {
-  const db = getFirestoreAdminDb();
-  if (!db) return;
-  try {
-    // Commit runtime config & records in bounded batches (<500 ops each)
-    const ops: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown> }> = [
-      {
-        ref: db.collection('systemConfig').doc('runtime'),
-        data: snapshot.runtimeState as unknown as Record<string, unknown>,
-      },
-    ];
-    for (const u of snapshot.users) {
-      ops.push({ ref: db.collection('users').doc(u.id), data: u as unknown as Record<string, unknown> });
-    }
-    for (const s of snapshot.sessions) {
-      ops.push({ ref: db.collection('serverSessions').doc(s.id), data: s as unknown as Record<string, unknown> });
-    }
-    for (const a of snapshot.applications) {
-      ops.push({ ref: db.collection('applications').doc(a.id), data: a as unknown as Record<string, unknown> });
-    }
-    for (const t of snapshot.tickets) {
-      ops.push({ ref: db.collection('tickets').doc(t.id), data: t as unknown as Record<string, unknown> });
-    }
-    for (const p of snapshot.payments) {
-      ops.push({ ref: db.collection('payments').doc(p.orderId), data: p as unknown as Record<string, unknown> });
-    }
-    for (const key of snapshot.processedWebhooks) {
-      const safeId = key.replace(/[^a-zA-Z0-9_.:-]/g, '_').slice(0, 128);
+): Promise<{ batchesCommitted: number; operationId: string }> {
+  const ops: PendingBatchMutation[] = [
+    {
+      type: 'set',
+      collectionPath: 'systemConfig',
+      docId: 'runtime',
+      data: snapshot.runtimeState as unknown as Record<string, unknown>,
+      merge: false,
+    },
+  ];
+  for (const u of snapshot.users) {
+    ops.push({ type: 'set', collectionPath: 'users', docId: u.id, data: u as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const s of snapshot.sessions) {
+    ops.push({ type: 'set', collectionPath: 'serverSessions', docId: s.id, data: s as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const a of snapshot.applications) {
+    ops.push({ type: 'set', collectionPath: 'applications', docId: a.id, data: a as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const t of snapshot.tickets) {
+    ops.push({ type: 'set', collectionPath: 'tickets', docId: t.id, data: t as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const p of snapshot.payments) {
+    ops.push({ type: 'set', collectionPath: 'payments', docId: p.orderId, data: p as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const v of snapshot.vaultMeta) {
+    ops.push({ type: 'set', collectionPath: 'vaultMeta', docId: v.fileId, data: v as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const key of snapshot.processedWebhooks) {
+    const safeId = sanitizeFirestoreDocId(key);
+    ops.push({
+      type: 'set',
+      collectionPath: 'webhookEvents',
+      docId: safeId,
+      data: { id: key, processedAtIso: new Date().toISOString() },
+      merge: true,
+    });
+  }
+  for (const n of snapshot.notifications.slice(0, 200)) {
+    ops.push({ type: 'set', collectionPath: 'serverNotifications', docId: n.id, data: n as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const evt of snapshot.auditLogs.slice(0, 500)) {
+    ops.push({ type: 'set', collectionPath: 'auditLogs', docId: evt.id, data: evt as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const tb of snapshot.deletionTombstones || []) {
+    ops.push({ type: 'set', collectionPath: 'deletionTombstones', docId: tb.id, data: tb as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const [appId, thread] of Object.entries(snapshot.messages)) {
+    for (const msg of thread) {
       ops.push({
-        ref: db.collection('webhookEvents').doc(safeId),
-        data: { id: key, processedAtIso: new Date().toISOString() },
+        type: 'set',
+        collectionPath: `applications/${appId}/messages`,
+        docId: msg.id,
+        data: msg as unknown as Record<string, unknown>,
+        merge: false,
       });
     }
-    for (const n of snapshot.notifications.slice(0, 100)) {
-      ops.push({
-        ref: db.collection('serverNotifications').doc(n.id),
-        data: n as unknown as Record<string, unknown>,
-      });
-    }
-    for (const evt of snapshot.auditLogs.slice(0, 100)) {
-      ops.push({
-        ref: db.collection('auditLogs').doc(evt.id),
-        data: evt as unknown as Record<string, unknown>,
-      });
-    }
-    for (const [appId, thread] of Object.entries(snapshot.messages)) {
-      for (const msg of thread) {
-        ops.push({
-          ref: db.collection('applications').doc(appId).collection('messages').doc(msg.id),
-          data: msg as unknown as Record<string, unknown>,
-        });
-      }
-    }
+  }
+  return commitFirestoreMutations(ops);
+}
 
-    for (let i = 0; i < ops.length; i += 400) {
-      const chunk = ops.slice(i, i + 400);
-      const batch = db.batch();
-      for (const op of chunk) {
-        batch.set(op.ref, op.data, { merge: true });
-      }
-      await batch.commit();
-    }
+// ---- Firestore Catalogue & Service Studio Persistence ----
+
+export async function loadCatalogueFromFirestore(): Promise<CataloguePersistenceBundle> {
+  const driver = getActiveFirestoreDriver();
+  try {
+    const [publishedDoc, draftDoc, versionDocs] = await Promise.all([
+      driver.getDocument('catalogue', 'current'),
+      driver.getDocument('catalogueDrafts', 'current'),
+      driver.listCollection('catalogueVersions'),
+    ]);
+    const published = publishedDoc?.catalogueJson
+      ? (JSON.parse(String(publishedDoc.catalogueJson)) as CatalogueState)
+      : null;
+    const draft = draftDoc?.catalogueJson
+      ? (JSON.parse(String(draftDoc.catalogueJson)) as CatalogueState)
+      : null;
+    const versions = versionDocs
+      .map((d) => {
+        const snapshot = d.data.snapshotJson
+          ? (JSON.parse(String(d.data.snapshotJson)) as CatalogueState)
+          : undefined;
+        return {
+          versionId: String(d.data.versionId || d.id),
+          versionNumber: Number(d.data.versionNumber || 0),
+          publishedAtIso: String(d.data.publishedAtIso || ''),
+          publishedBy: String(d.data.publishedBy || ''),
+          summary: String(d.data.summary || ''),
+          categoriesCount: Number(d.data.categoriesCount || 0),
+          servicesCount: Number(d.data.servicesCount || 0),
+          snapshot,
+        } as CatalogueVersionEntry;
+      })
+      .sort((a, b) => b.versionNumber - a.versionNumber);
+    return { published, draft, versions };
   } catch (err) {
+    recordPersistenceCommitFailure(err);
     throw new PersistenceUnavailableError(
-      `Firestore batch commit failed: ${err instanceof Error ? err.message : String(err)}`
+      `Failed to load catalogue from Firestore: ${redactPersistenceError(err)}`
     );
   }
 }
 
-// ---- Encrypted Vault Ciphertext Blob Helpers (strictly path-confined) ----
+export async function saveCataloguePublishedToFirestore(data: CatalogueState): Promise<void> {
+  await persistDocumentToFirestore(
+    'catalogue',
+    'current',
+    {
+      id: 'current',
+      version: data.version,
+      publishedVersion: data.publishedVersion ?? 1,
+      catalogueJson: JSON.stringify(data),
+      updatedBy: data.updatedBy || 'admin',
+      updatedAtIso: data.updatedAtIso || new Date().toISOString(),
+    },
+    { merge: false }
+  );
+}
+
+export async function saveCatalogueDraftToFirestore(data: CatalogueState): Promise<void> {
+  await persistDocumentToFirestore(
+    'catalogueDrafts',
+    'current',
+    {
+      id: 'current',
+      version: data.version,
+      catalogueJson: JSON.stringify(data),
+      updatedBy: data.updatedBy || 'admin',
+      updatedAtIso: data.updatedAtIso || new Date().toISOString(),
+    },
+    { merge: false }
+  );
+}
+
+export async function deleteCatalogueDraftFromFirestore(): Promise<void> {
+  await deleteDocumentFromFirestore('catalogueDrafts', 'current');
+}
+
+export async function saveCatalogueVersionToFirestore(entry: CatalogueVersionEntry): Promise<void> {
+  await persistDocumentToFirestore(
+    'catalogueVersions',
+    entry.versionId,
+    {
+      versionId: entry.versionId,
+      versionNumber: entry.versionNumber,
+      publishedAtIso: entry.publishedAtIso,
+      publishedBy: entry.publishedBy,
+      summary: entry.summary,
+      categoriesCount: entry.categoriesCount,
+      servicesCount: entry.servicesCount,
+      snapshotJson: entry.snapshot ? JSON.stringify(entry.snapshot) : '',
+    },
+    { merge: false }
+  );
+}
+
+export async function resetCatalogueInFirestore(): Promise<void> {
+  await commitFirestoreMutations([
+    { type: 'delete', collectionPath: 'catalogue', docId: 'current' },
+    { type: 'delete', collectionPath: 'catalogueDrafts', docId: 'current' },
+  ]);
+}
+
+// ---- Encrypted Vault Ciphertext Blob Helpers (Local Disk + Firebase Storage Object Storage) ----
 
 function resolveVaultBlobPath(fileId: string): string {
   if (!/^[A-Za-z0-9_-]{4,64}$/.test(fileId)) {
@@ -409,9 +1091,16 @@ function resolveVaultBlobPath(fileId: string): string {
   return resolved;
 }
 
-export function saveEncryptedVaultBlobSync(entry: EncryptedVaultFile): void {
-  const filePath = resolveVaultBlobPath(entry.fileId);
-  const serialized = {
+export function buildVaultStorageObjectPath(ownerId: string, fileId: string): string {
+  const safeOwner = ownerId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(fileId)) {
+    throw new Error('Invalid vault file identifier.');
+  }
+  return `encrypted-vault/${safeOwner}/${fileId}.enc.json`;
+}
+
+function serializeVaultEnvelope(entry: EncryptedVaultFile) {
+  return {
     fileId: entry.fileId,
     ownerId: entry.ownerId,
     fileName: entry.fileName,
@@ -424,38 +1113,37 @@ export function saveEncryptedVaultBlobSync(entry: EncryptedVaultFile): void {
     uploadedAt: entry.uploadedAt,
     linkedAppId: entry.linkedAppId,
   };
-  writeJsonAtomic(filePath, serialized);
+}
+
+function deserializeVaultEnvelope(raw: Record<string, unknown>): EncryptedVaultFile {
+  return {
+    fileId: String(raw.fileId),
+    ownerId: String(raw.ownerId),
+    fileName: String(raw.fileName),
+    mimeType: String(raw.mimeType),
+    originalSizeBytes: Number(raw.originalSizeBytes || 0),
+    iv: Buffer.from(String(raw.iv), 'base64'),
+    authTag: Buffer.from(String(raw.authTag), 'base64'),
+    ciphertext: Buffer.from(String(raw.ciphertext), 'base64'),
+    sha256Short: String(raw.sha256Short),
+    uploadedAt: String(raw.uploadedAt),
+    linkedAppId: typeof raw.linkedAppId === 'string' ? raw.linkedAppId : undefined,
+  };
+}
+
+export function saveEncryptedVaultBlobSync(entry: EncryptedVaultFile): void {
+  const filePath = resolveVaultBlobPath(entry.fileId);
+  writeJsonAtomic(filePath, serializeVaultEnvelope(entry));
 }
 
 export function loadEncryptedVaultBlobSync(fileId: string): EncryptedVaultFile | null {
   try {
     const filePath = resolveVaultBlobPath(fileId);
     if (!fs.existsSync(filePath)) return null;
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
-      fileId: string;
-      ownerId: string;
-      fileName: string;
-      mimeType: string;
-      originalSizeBytes: number;
-      iv: string;
-      authTag: string;
-      ciphertext: string;
-      sha256Short: string;
-      uploadedAt: string;
-      linkedAppId?: string;
-    };
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
     return {
-      fileId: raw.fileId,
-      ownerId: raw.ownerId,
-      fileName: raw.fileName,
-      mimeType: raw.mimeType,
-      originalSizeBytes: raw.originalSizeBytes,
-      iv: Buffer.from(raw.iv, 'base64'),
-      authTag: Buffer.from(raw.authTag, 'base64'),
-      ciphertext: Buffer.from(raw.ciphertext, 'base64'),
-      sha256Short: raw.sha256Short,
-      uploadedAt: raw.uploadedAt,
-      linkedAppId: raw.linkedAppId,
+      ...deserializeVaultEnvelope(raw),
+      storageBackend: 'local_encrypted',
     };
   } catch {
     return null;
@@ -470,5 +1158,52 @@ export function deleteEncryptedVaultBlobSync(fileId: string): void {
     }
   } catch {
     // ignore missing file cleanup
+  }
+}
+
+export async function saveVaultBlobToObjectStorage(entry: EncryptedVaultFile): Promise<string> {
+  const objectPath = entry.storageObjectPath || buildVaultStorageObjectPath(entry.ownerId, entry.fileId);
+  const payload = Buffer.from(JSON.stringify(serializeVaultEnvelope(entry)), 'utf8');
+  try {
+    await getActiveStorageDriver().putObject(objectPath, payload, 'application/octet-stream');
+    recordPersistenceCommitSuccess(1);
+    return objectPath;
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    throw new PersistenceUnavailableError(
+      `Encrypted vault object write failed: ${redactPersistenceError(err)}`
+    );
+  }
+}
+
+export async function loadVaultBlobFromObjectStorage(
+  objectPath: string
+): Promise<EncryptedVaultFile | null> {
+  try {
+    const buf = await getActiveStorageDriver().getObject(objectPath);
+    if (!buf) return null;
+    const raw = JSON.parse(buf.toString('utf8')) as Record<string, unknown>;
+    return {
+      ...deserializeVaultEnvelope(raw),
+      storageBackend: 'firebase_storage',
+      storageObjectPath: objectPath,
+    };
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    throw new PersistenceUnavailableError(
+      `Encrypted vault object read failed: ${redactPersistenceError(err)}`
+    );
+  }
+}
+
+export async function deleteVaultBlobFromObjectStorage(objectPath: string): Promise<void> {
+  try {
+    await getActiveStorageDriver().deleteObject(objectPath);
+    recordPersistenceCommitSuccess(1);
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    throw new PersistenceUnavailableError(
+      `Encrypted vault object delete failed: ${redactPersistenceError(err)}`
+    );
   }
 }

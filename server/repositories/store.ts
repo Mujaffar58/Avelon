@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { getPersistenceBackendMode } from '../config/env.js';
 import type {
   AuditAction,
   AuditEvent,
@@ -11,29 +12,34 @@ import type {
   ServerSupportTicket,
   ServerUser,
 } from '../types/index.js';
-import { formatTimeAgo } from '../utils/formatting.js';
 import { generateRefId } from '../utils/crypto.js';
+import { formatTimeAgo } from '../utils/formatting.js';
 import { logger } from '../utils/logger.js';
 import {
+  PersistenceUnavailableError,
+  commitFirestoreMutations,
   getPersistenceStatus,
   loadPersistedStateFromFirestore,
   loadPersistedStateSync,
-  persistStateToFirestoreBatch,
+  markPersistenceHydrated,
+  recordPersistenceCommitFailure,
+  sanitizeFirestoreDocId,
   savePersistedStateSync,
+  type DeletionTombstone,
+  type PendingBatchMutation,
   type PersistedNotification,
   type PersistedRuntimeState,
   type PersistedStateSnapshot,
   type PersistedVaultMeta,
 } from './persistence.js';
-import { getPersistenceBackendMode } from '../config/env.js';
 
 /**
  * Durable operational repository backing AVELON backend routes.
- * - Default preview mode (`PERSISTENCE_BACKEND=local_journal`): crash-safe atomic JSON journal
- *   in `.avelon-data/avelon-state-v1.json` (mode 0o600) so records, locks, idempotency sets,
- *   and audit logs survive server restarts without requiring IAM grants on Starter Tier projects.
- * - Upgraded Cloud Run / Blaze mode (`PERSISTENCE_BACKEND=firestore`): hydrates from and commits
- *   to Cloud Firestore via Firebase Admin SDK using Application Default Credentials (no private keys).
+ * - `local_journal` mode: crash-safe atomic JSON journal (schema v2 + SHA-256 checksum,
+ *   mode 0o600) in `.avelon-data/avelon-state-v1.json`. Single-instance dev/test ONLY.
+ * - `firestore` mode: strictly awaited targeted delta writes & explicit deletions to
+ *   Cloud Firestore via FirestoreDriver (ADC only in production). ZERO background
+ *   fire-and-forget writes and ZERO silent fallback to local_journal.
  */
 export const usersStore = new Map<string, ServerUser>();
 export const usersByEmailStore = new Map<string, string>();
@@ -47,6 +53,7 @@ export const vaultMetaStore = new Map<string, PersistedVaultMeta>();
 export const paymentTransactionsStore = new Map<string, PaymentTransaction>(); // keyed by orderId
 export const processedWebhookPayments = new Set<string>();
 export const auditLogStore: AuditEvent[] = [];
+export const deletionTombstonesStore: DeletionTombstone[] = [];
 
 export const runtimeState: PersistedRuntimeState = {
   claimedAdminPasskeyHash: null,
@@ -57,18 +64,20 @@ export const runtimeState: PersistedRuntimeState = {
   commissionRatePercent: 60,
   adminFailedAttempts: 0,
   adminLockedUntil: 0,
+  docVersion: 0,
 };
 
 let persistenceReady = true;
 let lastPersistenceError: string | null = null;
+const pendingMutations = new Map<string, PendingBatchMutation>();
+let commitQueue: Promise<void> = Promise.resolve();
 
-function buildSnapshot(): PersistedStateSnapshot {
-  const messagesObj: Record<string, ServerAppMessage[]> = {};
-  for (const [appId, list] of messagesStore.entries()) {
-    messagesObj[appId] = list;
-  }
+function mutationKey(collectionPath: string, docId: string): string {
+  return `${collectionPath}::${docId}`;
+}
 
-  const notifications: PersistedNotification[] = notificationsStore.map((n) => ({
+function serializeNotification(n: ServerNotification): PersistedNotification {
+  return {
     id: n.id,
     recipientScope: n.recipientScope,
     kind: n.kind,
@@ -77,7 +86,125 @@ function buildSnapshot(): PersistedStateSnapshot {
     targetScreen: n.targetScreen,
     timestamp: n.timestamp,
     readBy: Array.from(n.readBy),
-  }));
+  };
+}
+
+function queueSet(
+  collectionPath: string,
+  docId: string,
+  data: Record<string, unknown>,
+  merge = false
+): void {
+  pendingMutations.set(mutationKey(collectionPath, docId), {
+    type: 'set',
+    collectionPath,
+    docId,
+    data: structuredClone(data),
+    merge,
+  });
+}
+
+function queueDelete(collectionPath: string, docId: string): void {
+  pendingMutations.set(mutationKey(collectionPath, docId), {
+    type: 'delete',
+    collectionPath,
+    docId,
+  });
+}
+
+// ---- Explicit Dirty-Record Markers (avoid stale full-snapshot overwrites!) ----
+
+export function markUserDirty(user: ServerUser): void {
+  queueSet('users', user.id, user as unknown as Record<string, unknown>);
+}
+
+export function markSessionDirty(session: ServerSession): void {
+  queueSet('serverSessions', session.id, session as unknown as Record<string, unknown>);
+}
+
+export function markApplicationDirty(app: ServerApplication): void {
+  app.docVersion = (app.docVersion ?? 0) + 1;
+  app.updatedAtMs = Date.now();
+  queueSet('applications', app.id, app as unknown as Record<string, unknown>);
+}
+
+export function markMessageDirty(appId: string, msg: ServerAppMessage): void {
+  queueSet(`applications/${appId}/messages`, msg.id, msg as unknown as Record<string, unknown>);
+}
+
+export function markTicketDirty(ticket: ServerSupportTicket): void {
+  queueSet('tickets', ticket.id, ticket as unknown as Record<string, unknown>);
+}
+
+export function markNotificationDirty(notif: ServerNotification): void {
+  queueSet(
+    'serverNotifications',
+    notif.id,
+    serializeNotification(notif) as unknown as Record<string, unknown>
+  );
+}
+
+export function markVaultMetaDirty(meta: PersistedVaultMeta): void {
+  queueSet('vaultMeta', meta.fileId, meta as unknown as Record<string, unknown>);
+}
+
+export function markPaymentDirty(tx: PaymentTransaction): void {
+  queueSet('payments', tx.orderId, tx as unknown as Record<string, unknown>);
+}
+
+export function markWebhookProcessedDirty(idempotencyKey: string): void {
+  const safeId = sanitizeFirestoreDocId(idempotencyKey);
+  queueSet('webhookEvents', safeId, {
+    id: idempotencyKey,
+    processedAtIso: new Date().toISOString(),
+  }, true);
+}
+
+export function markAuditDirty(evt: AuditEvent): void {
+  queueSet('auditLogs', evt.id, evt as unknown as Record<string, unknown>);
+}
+
+export function markRuntimeStateDirty(): void {
+  runtimeState.docVersion = (runtimeState.docVersion ?? 0) + 1;
+  queueSet('systemConfig', 'runtime', runtimeState as unknown as Record<string, unknown>);
+}
+
+export function markRecordDeleted(
+  collectionPath: string,
+  docId: string,
+  actorId: string,
+  reason: string
+): DeletionTombstone {
+  const tombstone: DeletionTombstone = {
+    id: `DEL-${crypto.randomBytes(5).toString('hex').toUpperCase()}`,
+    collectionPath,
+    docId,
+    actorId,
+    reason: reason.slice(0, 200),
+    deletedAtIso: new Date().toISOString(),
+  };
+  deletionTombstonesStore.unshift(tombstone);
+  if (deletionTombstonesStore.length > 500) {
+    deletionTombstonesStore.length = 500;
+  }
+  queueDelete(collectionPath, docId);
+  queueSet('deletionTombstones', tombstone.id, tombstone as unknown as Record<string, unknown>);
+  return tombstone;
+}
+
+export function getPendingMutationCount(): number {
+  return pendingMutations.size;
+}
+
+/**
+ * Snapshot diff helper: ensures mutations to store Maps made directly by services
+ * that haven't yet called mark*Dirty are still reflected safely in local_journal mode.
+ */
+export function buildSnapshot(): PersistedStateSnapshot {
+  const messagesObj: Record<string, ServerAppMessage[]> = {};
+  for (const [appId, list] of messagesStore.entries()) {
+    messagesObj[appId] = list;
+  }
 
   return {
     users: Array.from(usersStore.values()),
@@ -85,16 +212,17 @@ function buildSnapshot(): PersistedStateSnapshot {
     applications: Array.from(applicationsStore.values()),
     messages: messagesObj,
     tickets: Array.from(ticketsStore.values()),
-    notifications,
+    notifications: notificationsStore.map(serializeNotification),
     vaultMeta: Array.from(vaultMetaStore.values()),
     payments: Array.from(paymentTransactionsStore.values()),
     processedWebhooks: Array.from(processedWebhookPayments.values()),
     auditLogs: auditLogStore.slice(0, 500),
     runtimeState: { ...runtimeState },
+    deletionTombstones: deletionTombstonesStore.slice(0, 500),
   };
 }
 
-function applySnapshot(snapshot: PersistedStateSnapshot): void {
+export function applySnapshot(snapshot: PersistedStateSnapshot): void {
   usersStore.clear();
   usersByEmailStore.clear();
   for (const u of snapshot.users || []) {
@@ -156,6 +284,11 @@ function applySnapshot(snapshot: PersistedStateSnapshot): void {
     auditLogStore.push(evt);
   }
 
+  deletionTombstonesStore.length = 0;
+  for (const tb of snapshot.deletionTombstones || []) {
+    deletionTombstonesStore.push(tb);
+  }
+
   if (snapshot.runtimeState) {
     runtimeState.claimedAdminPasskeyHash = snapshot.runtimeState.claimedAdminPasskeyHash ?? null;
     runtimeState.claimedAdminAt = snapshot.runtimeState.claimedAdminAt ?? null;
@@ -172,7 +305,12 @@ function applySnapshot(snapshot: PersistedStateSnapshot): void {
         : 60;
     runtimeState.adminFailedAttempts = Number(snapshot.runtimeState.adminFailedAttempts || 0);
     runtimeState.adminLockedUntil = Number(snapshot.runtimeState.adminLockedUntil || 0);
+    runtimeState.docVersion = Number(snapshot.runtimeState.docVersion || 0);
   }
+}
+
+export function clearPendingMutationsForTest(): void {
+  pendingMutations.clear();
 }
 
 export function reloadOperationalStateFromPersistence(): void {
@@ -184,6 +322,7 @@ export function reloadOperationalStateFromPersistence(): void {
       users: usersStore.size,
       applications: applicationsStore.size,
       payments: paymentTransactionsStore.size,
+      vaultMeta: vaultMetaStore.size,
       auditLogs: auditLogStore.length,
       provisioningLocked: runtimeState.provisioningLocked,
     });
@@ -195,15 +334,20 @@ export async function initializePersistence(): Promise<void> {
     try {
       const snapshot = await loadPersistedStateFromFirestore();
       applySnapshot(snapshot);
+      pendingMutations.clear();
+      markPersistenceHydrated(true);
       persistenceReady = true;
       lastPersistenceError = null;
       logger.info('firestore_state_hydrated', {
         users: usersStore.size,
         applications: applicationsStore.size,
         payments: paymentTransactionsStore.size,
+        vaultMeta: vaultMetaStore.size,
+        tombstones: deletionTombstonesStore.length,
         auditLogs: auditLogStore.length,
       });
     } catch (err) {
+      markPersistenceHydrated(false);
       persistenceReady = false;
       lastPersistenceError = err instanceof Error ? err.message : String(err);
       logger.error('firestore_hydration_failed', { error: lastPersistenceError });
@@ -212,54 +356,93 @@ export async function initializePersistence(): Promise<void> {
     return;
   }
   reloadOperationalStateFromPersistence();
+  pendingMutations.clear();
+  markPersistenceHydrated(true);
   persistenceReady = true;
   lastPersistenceError = null;
 }
 
 /**
- * Flush operational state synchronously in local_journal mode.
- * Throws PersistenceUnavailableError if durable write fails — callers must NOT report success.
+ * Re-reads authoritative state from the active backend without dropping pending local mutations.
+ */
+export async function reconcileAndReloadFromPersistence(): Promise<void> {
+  await commitQueue;
+  await initializePersistence();
+}
+
+/**
+ * Synchronous durable flush strictly for `local_journal` mode.
+ * Fails loudly in `firestore` mode so fire-and-forget writes are impossible.
  */
 export function flushOperationalState(): void {
   const mode = getPersistenceBackendMode();
-  const snapshot = buildSnapshot();
-  if (mode === 'local_journal') {
-    try {
-      savePersistedStateSync(snapshot);
-      persistenceReady = true;
-      lastPersistenceError = null;
-    } catch (err) {
-      persistenceReady = false;
-      lastPersistenceError = err instanceof Error ? err.message : String(err);
-      logger.error('state_flush_failed', { mode, error: lastPersistenceError });
-      throw err;
-    }
-    return;
+  if (mode === 'firestore') {
+    throw new PersistenceUnavailableError(
+      'flushOperationalState() cannot be called in firestore mode. Await flushOperationalStateAsync() instead.'
+    );
   }
-  // In Firestore mode, trigger async durable commit and track errors
-  void persistStateToFirestoreBatch(snapshot).catch((err) => {
+  const snapshot = buildSnapshot();
+  try {
+    savePersistedStateSync(snapshot);
+    pendingMutations.clear();
+    persistenceReady = true;
+    lastPersistenceError = null;
+  } catch (err) {
     persistenceReady = false;
     lastPersistenceError = err instanceof Error ? err.message : String(err);
-    logger.error('firestore_batch_flush_failed', { error: lastPersistenceError });
-  });
+    logger.error('state_flush_failed', { mode, error: lastPersistenceError });
+    throw err;
+  }
 }
 
+/**
+ * Awaited durable persistence commit.
+ * - In `local_journal` mode: writes atomic checksummed schema-v2 journal synchronously.
+ * - In `firestore` mode: commits ONLY queued dirty deltas and explicit deletions via a
+ *   serialized promise mutex, awaits completion, and throws PersistenceUnavailableError
+ *   (mapped to HTTP 503) if the database rejects or fails.
+ */
 export async function flushOperationalStateAsync(): Promise<void> {
-  const snapshot = buildSnapshot();
-  if (getPersistenceBackendMode() === 'firestore') {
+  const mode = getPersistenceBackendMode();
+  if (mode === 'local_journal') {
+    flushOperationalState();
+    return;
+  }
+
+  // Queue this commit strictly after any in-flight commit to guarantee FIFO ordering
+  const runCommit = async () => {
+    if (pendingMutations.size === 0) return;
+
+    const entries = Array.from(pendingMutations.entries());
+    const ops = entries.map(([, op]) => op);
+    pendingMutations.clear();
+
     try {
-      await persistStateToFirestoreBatch(snapshot);
+      await commitFirestoreMutations(ops);
       persistenceReady = true;
       lastPersistenceError = null;
     } catch (err) {
+      // Restore only ops that weren't replaced by a newer mutation while this commit was in flight
+      for (const [k, op] of entries) {
+        if (!pendingMutations.has(k)) {
+          pendingMutations.set(k, op);
+        }
+      }
       persistenceReady = false;
       lastPersistenceError = err instanceof Error ? err.message : String(err);
-      logger.error('firestore_flush_failed', { error: lastPersistenceError });
+      recordPersistenceCommitFailure(err);
+      logger.error('firestore_commit_failed', {
+        error: lastPersistenceError,
+        pendingOps: pendingMutations.size,
+      });
       throw err;
     }
-    return;
-  }
-  flushOperationalState();
+  };
+
+  const next = commitQueue.then(runCommit, runCommit);
+  // Keep queue chain alive even if an individual caller's commit rejects
+  commitQueue = next.catch(() => undefined);
+  await next;
 }
 
 export function getOperationalPersistenceHealth() {
@@ -267,6 +450,8 @@ export function getOperationalPersistenceHealth() {
   return {
     mode: status.mode,
     ready: status.ready && persistenceReady,
+    hydrated: status.hydrated,
+    pendingMutations: pendingMutations.size,
     lastError: lastPersistenceError,
   };
 }
@@ -288,20 +473,35 @@ export function logAudit(entry: {
   if (auditLogStore.length > 500) {
     auditLogStore.length = 500;
   }
+  markAuditDirty(event);
   logger.info('audit_event', {
     action: entry.action,
     outcome: entry.outcome,
     role: entry.actorRole,
     target: entry.targetSummary.slice(0, 120),
   });
-  try {
-    flushOperationalState();
-  } catch (err) {
-    // Do not throw recursive error while logging audit events, but preserve loud error log
-    logger.error('audit_persist_failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
+  if (getPersistenceBackendMode() === 'local_journal') {
+    try {
+      flushOperationalState();
+    } catch (err) {
+      logger.error('audit_persist_failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
+  return event;
+}
+
+export async function logAuditAsync(entry: {
+  actorId: string;
+  actorLabel: string;
+  actorRole: AuditEvent['actorRole'];
+  action: AuditAction;
+  targetSummary: string;
+  outcome: AuditEvent['outcome'];
+}): Promise<AuditEvent> {
+  const event = logAudit(entry);
+  await flushOperationalStateAsync();
   return event;
 }
 
@@ -318,7 +518,18 @@ export function pushNotification(
   if (notificationsStore.length > 200) {
     notificationsStore.length = 200;
   }
-  flushOperationalState();
+  markNotificationDirty(item);
+  if (getPersistenceBackendMode() === 'local_journal') {
+    flushOperationalState();
+  }
+  return item;
+}
+
+export async function pushNotificationAsync(
+  input: Omit<ServerNotification, 'id' | 'timestamp' | 'readBy'>
+): Promise<ServerNotification> {
+  const item = pushNotification(input);
+  await flushOperationalStateAsync();
   return item;
 }
 

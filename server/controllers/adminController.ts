@@ -2,15 +2,25 @@ import crypto from 'crypto';
 import type { Response } from 'express';
 import { canAccessNotification } from '../middleware/authorization.js';
 import {
+  getAdminPersistenceDiagnostics,
+} from '../repositories/persistence.js';
+import {
   applicationsStore,
   auditLogStore,
-  flushOperationalState,
+  deletionTombstonesStore,
+  flushOperationalStateAsync,
+  getPendingMutationCount,
   logAudit,
+  markApplicationDirty,
+  markNotificationDirty,
+  markRuntimeStateDirty,
+  markTicketDirty,
   notificationsStore,
   pushNotification,
   runtimeState,
   ticketsStore,
   usersStore,
+  vaultMetaStore,
 } from '../repositories/store.js';
 import { computeAdminAnalytics } from '../services/adminOpsService.js';
 import { decidePartnerApplicant, serializeUser } from '../services/authService.js';
@@ -33,7 +43,7 @@ export function handleAdminAudit(_req: AuthedRequest, res: Response) {
   return res.json({ events: auditLogStore.slice(0, 120) });
 }
 
-export function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
+export async function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
   const actionRaw = String(req.body?.action || '').trim() as AuditAction;
   if (!ALLOWED_CLIENT_AUDIT_ACTIONS.has(actionRaw)) {
     return res.status(400).json({ error: 'Unsupported audit event action.' });
@@ -48,6 +58,7 @@ export function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
     targetSummary: summary,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.status(201).json({ event });
 }
 
@@ -58,10 +69,11 @@ export function handleAdminListPartners(_req: AuthedRequest, res: Response) {
   return res.json({ partners });
 }
 
-export function handleAdminPartnerDecision(req: AuthedRequest, res: Response) {
+export async function handleAdminPartnerDecision(req: AuthedRequest, res: Response) {
   const decision = req.body?.decision === 'approve' ? 'approve' : 'reject';
   const result = decidePartnerApplicant(req.user!, String(req.params.userId || ''), decision);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
+  await flushOperationalStateAsync();
   return res.json({ partner: result.partner });
 }
 
@@ -69,13 +81,30 @@ export function handleAdminAnalytics(_req: AuthedRequest, res: Response) {
   return res.json(computeAdminAnalytics());
 }
 
-export function handleUpdateCommissionRate(req: AuthedRequest, res: Response) {
+export async function handleAdminPersistenceDiagnostics(_req: AuthedRequest, res: Response) {
+  const diagnostics = await getAdminPersistenceDiagnostics();
+  return res.json({
+    ...diagnostics,
+    pendingMutations: getPendingMutationCount(),
+    recordCounts: {
+      users: usersStore.size,
+      applications: applicationsStore.size,
+      tickets: ticketsStore.size,
+      notifications: notificationsStore.length,
+      vaultMeta: vaultMetaStore.size,
+      auditLogs: auditLogStore.length,
+      deletionTombstones: deletionTombstonesStore.length,
+    },
+  });
+}
+
+export async function handleUpdateCommissionRate(req: AuthedRequest, res: Response) {
   const rate = Number(req.body?.commissionRatePercent);
   if (!Number.isFinite(rate) || rate < 10 || rate > 90) {
     return res.status(400).json({ error: 'Commission rate must be between 10% and 90%.' });
   }
   runtimeState.commissionRatePercent = Math.round(rate);
-  flushOperationalState();
+  markRuntimeStateDirty();
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -84,10 +113,11 @@ export function handleUpdateCommissionRate(req: AuthedRequest, res: Response) {
     targetSummary: `Partner share updated to ${runtimeState.commissionRatePercent}%`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.json({ commissionRatePercent: runtimeState.commissionRatePercent });
 }
 
-export function handleSettlePayout(req: AuthedRequest, res: Response) {
+export async function handleSettlePayout(req: AuthedRequest, res: Response) {
   const app = applicationsStore.get(String(req.params.id || ''));
   if (!app) return res.status(404).json({ error: 'Application not found.' });
   if (!app.assignedPartnerUserId) {
@@ -95,7 +125,7 @@ export function handleSettlePayout(req: AuthedRequest, res: Response) {
   }
   app.payoutStatus = 'settled';
   app.settledAt = displayDate();
-  flushOperationalState();
+  markApplicationDirty(app);
   pushNotification({
     recipientScope: `user:${app.assignedPartnerUserId}`,
     kind: 'payout',
@@ -111,16 +141,16 @@ export function handleSettlePayout(req: AuthedRequest, res: Response) {
     targetSummary: `${app.id} payout settled`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.json({ row: buildPayoutRow(app, runtimeState.commissionRatePercent) });
 }
 
 export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
   const rows = Array.from(applicationsStore.values())
-    .filter(
-      (a) =>
-        req.user!.role === 'admin'
-          ? Boolean(a.assignedPartnerUserId)
-          : a.assignedPartnerUserId === req.user!.id
+    .filter((a) =>
+      req.user!.role === 'admin'
+        ? Boolean(a.assignedPartnerUserId)
+        : a.assignedPartnerUserId === req.user!.id
     )
     .map((a) => buildPayoutRow(a, runtimeState.commissionRatePercent));
   const settledTotal = rows
@@ -155,24 +185,28 @@ export function handleListNotifications(req: AuthedRequest, res: Response) {
   return res.json({ notifications: visible, unreadCount });
 }
 
-export function handleMarkNotificationRead(req: AuthedRequest, res: Response) {
+export async function handleMarkNotificationRead(req: AuthedRequest, res: Response) {
   const n = notificationsStore.find((item) => item.id === req.params.id);
   if (!n) return res.status(404).json({ error: 'Notification not found.' });
   if (!canAccessNotification(req.user!, n)) {
     return res.status(403).json({ error: 'Not authorized to access this notification.' });
   }
   n.readBy.add(req.user!.id);
-  flushOperationalState();
+  markNotificationDirty(n);
+  await flushOperationalStateAsync();
   return res.json({ ok: true });
 }
 
-export function handleMarkAllNotificationsRead(req: AuthedRequest, res: Response) {
+export async function handleMarkAllNotificationsRead(req: AuthedRequest, res: Response) {
+  let updated = 0;
   for (const n of notificationsStore) {
-    if (canAccessNotification(req.user!, n)) {
+    if (canAccessNotification(req.user!, n) && !n.readBy.has(req.user!.id)) {
       n.readBy.add(req.user!.id);
+      markNotificationDirty(n);
+      updated += 1;
     }
   }
-  flushOperationalState();
+  if (updated > 0) await flushOperationalStateAsync();
   return res.json({ ok: true });
 }
 
@@ -181,7 +215,7 @@ export function handleListTickets(req: AuthedRequest, res: Response) {
   return res.json({ tickets: mine });
 }
 
-export function handleCreateTicket(req: AuthedRequest, res: Response) {
+export async function handleCreateTicket(req: AuthedRequest, res: Response) {
   const subject = String(req.body?.subject || '').trim().slice(0, 140);
   const message = String(req.body?.message || '').trim().slice(0, 1500);
   const categoryRaw = String(req.body?.category || 'Other');
@@ -209,7 +243,7 @@ export function handleCreateTicket(req: AuthedRequest, res: Response) {
     updatedAt: now,
   };
   ticketsStore.set(ticket.id, ticket);
-  flushOperationalState();
+  markTicketDirty(ticket);
   pushNotification({
     recipientScope: 'role:admin',
     kind: 'status',
@@ -225,6 +259,7 @@ export function handleCreateTicket(req: AuthedRequest, res: Response) {
     targetSummary: `${ticket.id} · ${category}`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.status(201).json({ ticket });
 }
 
@@ -232,7 +267,7 @@ export function handleAdminListTickets(_req: AuthedRequest, res: Response) {
   return res.json({ tickets: Array.from(ticketsStore.values()) });
 }
 
-export function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response) {
+export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response) {
   const ticket = ticketsStore.get(String(req.params.id || ''));
   if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
   const status = String(req.body?.status || '') as ServerSupportTicket['status'];
@@ -244,7 +279,7 @@ export function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response)
     ticket.adminReply = req.body.adminReply.trim().slice(0, 600);
   }
   ticket.updatedAt = formatTimeAgo(new Date());
-  flushOperationalState();
+  markTicketDirty(ticket);
   pushNotification({
     recipientScope: `user:${ticket.ownerId}`,
     kind: 'status',
@@ -260,10 +295,11 @@ export function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response)
     targetSummary: `${ticket.id} -> ${status}`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.json({ ticket });
 }
 
-export function handleAdminBroadcast(req: AuthedRequest, res: Response) {
+export async function handleAdminBroadcast(req: AuthedRequest, res: Response) {
   const title = String(req.body?.title || '').trim().slice(0, 140);
   const message = String(req.body?.message || '').trim().slice(0, 400);
   const audience = String(req.body?.audience || 'all');
@@ -287,5 +323,6 @@ export function handleAdminBroadcast(req: AuthedRequest, res: Response) {
     targetSummary: `${audience}: ${title}`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.status(201).json({ notificationId: item.id });
 }

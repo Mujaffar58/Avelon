@@ -1,4 +1,5 @@
 import type { Response } from 'express';
+import { flushOperationalStateAsync } from '../repositories/store.js';
 import {
   createRazorpayOrder,
   getPublicPaymentConfig,
@@ -27,24 +28,26 @@ export async function handleCreateOrder(req: AuthedRequest, res: Response) {
   return res.status(201).json(result.data);
 }
 
-export function handleVerifyPayment(req: AuthedRequest, res: Response) {
+export async function handleVerifyPayment(req: AuthedRequest, res: Response) {
   const result = verifyRazorpayPayment(req.user!, {
     razorpay_order_id: String(req.body?.razorpay_order_id || ''),
     razorpay_payment_id: String(req.body?.razorpay_payment_id || ''),
     razorpay_signature: String(req.body?.razorpay_signature || ''),
     applicationId: typeof req.body?.applicationId === 'string' ? req.body.applicationId : undefined,
   });
+  await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json(result.data);
 }
 
-export function handlePaymentWebhook(req: AuthedRequest, res: Response) {
+export async function handlePaymentWebhook(req: AuthedRequest, res: Response) {
   const sig = String(req.headers['x-razorpay-signature'] || '');
   const result = processRazorpayWebhook(
     req.rawBody,
     sig,
     (req.body || {}) as Record<string, unknown>
   );
+  await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ received: true, duplicate: result.duplicate });
 }

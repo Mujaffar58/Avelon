@@ -1,9 +1,11 @@
 import fs from 'fs';
+import path from 'path';
 import {
   CATALOGUE_DATA_DIR,
   CATALOGUE_DRAFT_FILE_PATH,
   CATALOGUE_FILE_PATH,
   CATALOGUE_VERSIONS_FILE_PATH,
+  getPersistenceBackendMode,
 } from '../config/env.js';
 import { DEFAULT_CATALOGUE_V2 } from '../../src/data/newCatalogue.js';
 import {
@@ -16,6 +18,15 @@ import {
 } from '../../src/types/catalogue.js';
 import type { ResolvedServiceFee } from '../types/index.js';
 import { logger } from '../utils/logger.js';
+import {
+  PersistenceUnavailableError,
+  deleteCatalogueDraftFromFirestore,
+  loadCatalogueFromFirestore,
+  resetCatalogueInFirestore,
+  saveCatalogueDraftToFirestore,
+  saveCataloguePublishedToFirestore,
+  saveCatalogueVersionToFirestore,
+} from './persistence.js';
 
 const MAX_VERSION_HISTORY = 25;
 
@@ -23,17 +34,61 @@ let catalogueOverrideCache: CatalogueState | null = null;
 let catalogueDraftCache: CatalogueState | null = null;
 let catalogueVersionsCache: CatalogueVersionEntry[] = [];
 
+function getCataloguePaths() {
+  const customState = (process.env.AVELON_STATE_PATH || '').trim();
+  if (customState) {
+    const dir = path.dirname(customState);
+    return {
+      dir,
+      published: path.join(dir, 'catalogue-v3.json'),
+      draft: path.join(dir, 'catalogue-draft-v3.json'),
+      versions: path.join(dir, 'catalogue-versions-v3.json'),
+    };
+  }
+  return {
+    dir: CATALOGUE_DATA_DIR,
+    published: CATALOGUE_FILE_PATH,
+    draft: CATALOGUE_DRAFT_FILE_PATH,
+    versions: CATALOGUE_VERSIONS_FILE_PATH,
+  };
+}
+
 function ensureDataDir(): void {
-  if (!fs.existsSync(CATALOGUE_DATA_DIR)) {
-    fs.mkdirSync(CATALOGUE_DATA_DIR, { recursive: true });
+  const { dir } = getCataloguePaths();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   ensureDataDir();
-  const tmpFile = `${filePath}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpFile, filePath);
+  const tmpFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = JSON.stringify(data, null, 2);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpFile, 'w', 0o600);
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpFile, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw new PersistenceUnavailableError(
+      `Catalogue write failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
 }
 
 function isValidCatalogueShape(parsed: unknown): parsed is CatalogueState {
@@ -43,11 +98,12 @@ function isValidCatalogueShape(parsed: unknown): parsed is CatalogueState {
 }
 
 export function loadCatalogueFromDisk(): void {
+  const paths = getCataloguePaths();
   try {
-    if (!fs.existsSync(CATALOGUE_FILE_PATH)) {
+    if (!fs.existsSync(paths.published)) {
       catalogueOverrideCache = null;
     } else {
-      const raw = fs.readFileSync(CATALOGUE_FILE_PATH, 'utf8');
+      const raw = fs.readFileSync(paths.published, 'utf8');
       const parsed = JSON.parse(raw) as unknown;
       if (isValidCatalogueShape(parsed)) {
         catalogueOverrideCache = parsed;
@@ -68,8 +124,8 @@ export function loadCatalogueFromDisk(): void {
   }
 
   try {
-    if (fs.existsSync(CATALOGUE_DRAFT_FILE_PATH)) {
-      const raw = fs.readFileSync(CATALOGUE_DRAFT_FILE_PATH, 'utf8');
+    if (fs.existsSync(paths.draft)) {
+      const raw = fs.readFileSync(paths.draft, 'utf8');
       const parsed = JSON.parse(raw) as unknown;
       catalogueDraftCache = isValidCatalogueShape(parsed) ? parsed : null;
     } else {
@@ -80,8 +136,8 @@ export function loadCatalogueFromDisk(): void {
   }
 
   try {
-    if (fs.existsSync(CATALOGUE_VERSIONS_FILE_PATH)) {
-      const raw = fs.readFileSync(CATALOGUE_VERSIONS_FILE_PATH, 'utf8');
+    if (fs.existsSync(paths.versions)) {
+      const raw = fs.readFileSync(paths.versions, 'utf8');
       const parsed = JSON.parse(raw) as unknown;
       catalogueVersionsCache = Array.isArray(parsed)
         ? (parsed as CatalogueVersionEntry[]).slice(0, MAX_VERSION_HISTORY)
@@ -92,6 +148,26 @@ export function loadCatalogueFromDisk(): void {
   } catch {
     catalogueVersionsCache = [];
   }
+}
+
+export async function initializeCataloguePersistence(): Promise<void> {
+  if (getPersistenceBackendMode() === 'firestore') {
+    const bundle = await loadCatalogueFromFirestore();
+    catalogueOverrideCache = bundle.published && isValidCatalogueShape(bundle.published)
+      ? bundle.published
+      : null;
+    catalogueDraftCache = bundle.draft && isValidCatalogueShape(bundle.draft)
+      ? bundle.draft
+      : null;
+    catalogueVersionsCache = bundle.versions.slice(0, MAX_VERSION_HISTORY);
+    logger.info('catalogue_loaded_from_firestore', {
+      hasOverride: Boolean(catalogueOverrideCache),
+      hasDraft: Boolean(catalogueDraftCache),
+      versions: catalogueVersionsCache.length,
+    });
+    return;
+  }
+  loadCatalogueFromDisk();
 }
 
 export function getCatalogueOverride(): CatalogueState | null {
@@ -107,16 +183,45 @@ export function getCatalogueDraft(): CatalogueState | null {
 }
 
 export function saveCatalogueDraft(data: CatalogueState): CatalogueState {
-  writeJsonAtomic(CATALOGUE_DRAFT_FILE_PATH, data);
+  if (getPersistenceBackendMode() === 'firestore') {
+    throw new PersistenceUnavailableError(
+      'saveCatalogueDraft() cannot run synchronously in firestore mode. Use saveCatalogueDraftAsync().'
+    );
+  }
+  writeJsonAtomic(getCataloguePaths().draft, data);
   catalogueDraftCache = data;
   return data;
 }
 
+export async function saveCatalogueDraftAsync(data: CatalogueState): Promise<CatalogueState> {
+  if (getPersistenceBackendMode() === 'firestore') {
+    await saveCatalogueDraftToFirestore(data);
+    catalogueDraftCache = data;
+    return data;
+  }
+  return saveCatalogueDraft(data);
+}
+
 export function discardCatalogueDraft(): void {
-  if (fs.existsSync(CATALOGUE_DRAFT_FILE_PATH)) {
-    fs.unlinkSync(CATALOGUE_DRAFT_FILE_PATH);
+  if (getPersistenceBackendMode() === 'firestore') {
+    throw new PersistenceUnavailableError(
+      'discardCatalogueDraft() cannot run synchronously in firestore mode. Use discardCatalogueDraftAsync().'
+    );
+  }
+  const { draft } = getCataloguePaths();
+  if (fs.existsSync(draft)) {
+    fs.unlinkSync(draft);
   }
   catalogueDraftCache = null;
+}
+
+export async function discardCatalogueDraftAsync(): Promise<void> {
+  if (getPersistenceBackendMode() === 'firestore') {
+    await deleteCatalogueDraftFromFirestore();
+    catalogueDraftCache = null;
+    return;
+  }
+  discardCatalogueDraft();
 }
 
 export function listCatalogueVersions(includeSnapshots = false): CatalogueVersionEntry[] {
@@ -140,12 +245,17 @@ export function getCatalogueVersionById(versionId: string): CatalogueVersionEntr
 }
 
 export function saveCatalogueOverride(data: CatalogueState): CatalogueState {
-  writeJsonAtomic(CATALOGUE_FILE_PATH, data);
+  if (getPersistenceBackendMode() === 'firestore') {
+    throw new PersistenceUnavailableError(
+      'saveCatalogueOverride() cannot run synchronously in firestore mode. Use publishCatalogueSnapshotAsync().'
+    );
+  }
+  writeJsonAtomic(getCataloguePaths().published, data);
   catalogueOverrideCache = data;
   return data;
 }
 
-export function publishCatalogueSnapshot(input: {
+function buildPublishedPair(input: {
   catalogue: CatalogueState;
   publishedBy: string;
   summary: string;
@@ -180,24 +290,122 @@ export function publishCatalogueSnapshot(input: {
     snapshot: published,
   };
 
-  // Persist published catalogue, append version entry, and clear draft atomically
-  writeJsonAtomic(CATALOGUE_FILE_PATH, published);
+  return { published, versionEntry };
+}
+
+export function publishCatalogueSnapshot(input: {
+  catalogue: CatalogueState;
+  publishedBy: string;
+  summary: string;
+}): { published: CatalogueState; versionEntry: CatalogueVersionEntry } {
+  if (getPersistenceBackendMode() === 'firestore') {
+    throw new PersistenceUnavailableError(
+      'publishCatalogueSnapshot() cannot run synchronously in firestore mode. Use publishCatalogueSnapshotAsync().'
+    );
+  }
+  const paths = getCataloguePaths();
+  const { published, versionEntry } = buildPublishedPair(input);
+  writeJsonAtomic(paths.published, published);
   catalogueOverrideCache = published;
 
   catalogueVersionsCache = [versionEntry, ...catalogueVersionsCache].slice(0, MAX_VERSION_HISTORY);
-  writeJsonAtomic(CATALOGUE_VERSIONS_FILE_PATH, catalogueVersionsCache);
+  writeJsonAtomic(paths.versions, catalogueVersionsCache);
 
   discardCatalogueDraft();
 
   return { published, versionEntry };
 }
 
+export async function publishCatalogueSnapshotAsync(input: {
+  catalogue: CatalogueState;
+  publishedBy: string;
+  summary: string;
+}): Promise<{ published: CatalogueState; versionEntry: CatalogueVersionEntry }> {
+  if (getPersistenceBackendMode() === 'firestore') {
+    const { published, versionEntry } = buildPublishedPair(input);
+    // Write version snapshot first, then active published catalogue, then remove draft
+    await saveCatalogueVersionToFirestore(versionEntry);
+    await saveCataloguePublishedToFirestore(published);
+    await deleteCatalogueDraftFromFirestore();
+    catalogueOverrideCache = published;
+    catalogueVersionsCache = [versionEntry, ...catalogueVersionsCache].slice(0, MAX_VERSION_HISTORY);
+    catalogueDraftCache = null;
+    return { published, versionEntry };
+  }
+  return publishCatalogueSnapshot(input);
+}
+
 export function resetCatalogueOverride(): void {
-  if (fs.existsSync(CATALOGUE_FILE_PATH)) {
-    fs.unlinkSync(CATALOGUE_FILE_PATH);
+  if (getPersistenceBackendMode() === 'firestore') {
+    throw new PersistenceUnavailableError(
+      'resetCatalogueOverride() cannot run synchronously in firestore mode. Use resetCatalogueOverrideAsync().'
+    );
+  }
+  const { published } = getCataloguePaths();
+  if (fs.existsSync(published)) {
+    fs.unlinkSync(published);
   }
   catalogueOverrideCache = null;
   discardCatalogueDraft();
+}
+
+export async function resetCatalogueOverrideAsync(): Promise<void> {
+  if (getPersistenceBackendMode() === 'firestore') {
+    await resetCatalogueInFirestore();
+    catalogueOverrideCache = null;
+    catalogueDraftCache = null;
+    return;
+  }
+  resetCatalogueOverride();
+}
+
+export function exportCatalogueBundleForBackup(): {
+  published: CatalogueState | null;
+  draft: CatalogueState | null;
+  versions: CatalogueVersionEntry[];
+} {
+  return {
+    published: catalogueOverrideCache ? structuredClone(catalogueOverrideCache) : null,
+    draft: catalogueDraftCache ? structuredClone(catalogueDraftCache) : null,
+    versions: structuredClone(catalogueVersionsCache),
+  };
+}
+
+export async function restoreCatalogueBundleFromBackup(bundle: {
+  published: CatalogueState | null;
+  draft: CatalogueState | null;
+  versions: CatalogueVersionEntry[];
+}): Promise<void> {
+  if (getPersistenceBackendMode() === 'firestore') {
+    for (const v of bundle.versions || []) {
+      await saveCatalogueVersionToFirestore(v);
+    }
+    if (bundle.published) {
+      await saveCataloguePublishedToFirestore(bundle.published);
+    }
+    if (bundle.draft) {
+      await saveCatalogueDraftToFirestore(bundle.draft);
+    } else {
+      await deleteCatalogueDraftFromFirestore();
+    }
+    catalogueOverrideCache = bundle.published;
+    catalogueDraftCache = bundle.draft;
+    catalogueVersionsCache = (bundle.versions || []).slice(0, MAX_VERSION_HISTORY);
+    return;
+  }
+  const paths = getCataloguePaths();
+  if (bundle.published) {
+    writeJsonAtomic(paths.published, bundle.published);
+    catalogueOverrideCache = bundle.published;
+  }
+  if (bundle.draft) {
+    writeJsonAtomic(paths.draft, bundle.draft);
+    catalogueDraftCache = bundle.draft;
+  } else {
+    discardCatalogueDraft();
+  }
+  catalogueVersionsCache = (bundle.versions || []).slice(0, MAX_VERSION_HISTORY);
+  writeJsonAtomic(paths.versions, catalogueVersionsCache);
 }
 
 function mapDeliveryModeToRoute(
@@ -248,7 +456,6 @@ export function resolveServiceFee(
 
   if (!service) return null;
 
-  // Reject inactive or hidden/coming_soon services on new submissions
   if (!service.active || service.visibility === 'hidden' || service.visibility === 'coming_soon') {
     return null;
   }
@@ -268,7 +475,7 @@ export function resolveServiceFee(
   );
   const extra = getServiceExtraChargesTotal(service);
   const serviceFee = baseFee + extra.taxable + extra.nonTaxable;
-  const govtFee = 0; // Official govt/statutory fees are quoted transparently per option/authority
+  const govtFee = 0;
   const gstAmount = Math.round((baseFee + extra.taxable) * 0.18);
   const totalAmount = govtFee + serviceFee + gstAmount;
 
@@ -284,8 +491,11 @@ export function resolveServiceFee(
     totalAmount,
     recommendedAssignee: service.assignedTeam || 'Internal Ops',
     serviceRoute: mapDeliveryModeToRoute(service.deliveryMode),
+    catalogueVersion: catalogue.publishedVersion ?? 1,
   };
 }
 
-// Initialize override/draft/version caches on boot
-loadCatalogueFromDisk();
+// Initialize local disk caches on module load strictly in local_journal mode
+if (getPersistenceBackendMode() === 'local_journal') {
+  loadCatalogueFromDisk();
+}

@@ -1,14 +1,19 @@
 import type { Response } from 'express';
-import { ALLOWED_DOC_MIMES, MAX_UPLOAD_BYTES } from '../config/env.js';
+import { ALLOWED_DOC_MIMES, MAX_UPLOAD_BYTES, getPersistenceBackendMode } from '../config/env.js';
 import { canAccessVaultFile, canDeleteVaultFile } from '../middleware/authorization.js';
-import { applicationsStore, flushOperationalState, logAudit } from '../repositories/store.js';
+import {
+  applicationsStore,
+  flushOperationalStateAsync,
+  logAudit,
+  markApplicationDirty,
+} from '../repositories/store.js';
 import {
   decryptVaultFile,
-  deleteEncryptedVaultFile,
-  getEncryptedVaultFile,
+  deleteEncryptedVaultFileAsync,
+  getEncryptedVaultFileAsync,
   isPersistentVaultKeyActive,
-  saveEncryptedVaultFile,
-  updateEncryptedVaultFileLink,
+  saveEncryptedVaultFileAsync,
+  updateEncryptedVaultFileLinkAsync,
 } from '../repositories/vaultRepo.js';
 import type { AuthedRequest } from '../types/index.js';
 import { sanitizeDownloadFilename, verifyFileMagicBytes } from '../validators/index.js';
@@ -17,12 +22,14 @@ export function handleVaultStatus(_req: AuthedRequest, res: Response) {
   return res.json({
     encrypted: true,
     persistentKeyConfigured: isPersistentVaultKeyActive(),
+    storageMode:
+      getPersistenceBackendMode() === 'firestore' ? 'firebase_storage' : 'local_encrypted',
     maxUploadBytes: MAX_UPLOAD_BYTES,
     allowedMimeTypes: Array.from(ALLOWED_DOC_MIMES),
   });
 }
 
-export function handleUploadVaultFile(req: AuthedRequest, res: Response) {
+export async function handleUploadVaultFile(req: AuthedRequest, res: Response) {
   const fileNameRaw = String(req.body?.fileName || 'document.pdf').trim();
   const mimeType = String(req.body?.mimeType || '').trim().toLowerCase();
   const rawBase64 = String(req.body?.dataBase64 || req.body?.base64Data || '').trim();
@@ -55,7 +62,7 @@ export function handleUploadVaultFile(req: AuthedRequest, res: Response) {
   }
 
   const safeName = sanitizeDownloadFilename(fileNameRaw, mimeType);
-  const saved = saveEncryptedVaultFile({
+  const saved = await saveEncryptedVaultFileAsync({
     ownerId: req.user!.id,
     fileName: safeName,
     mimeType,
@@ -65,7 +72,7 @@ export function handleUploadVaultFile(req: AuthedRequest, res: Response) {
   if (linkedAppId) {
     const targetApp = applicationsStore.get(linkedAppId);
     if (targetApp && (targetApp.ownerId === req.user!.id || req.user!.role === 'admin')) {
-      updateEncryptedVaultFileLink(saved.fileId, targetApp.id);
+      await updateEncryptedVaultFileLinkAsync(saved.fileId, targetApp.id);
     }
   }
 
@@ -77,6 +84,7 @@ export function handleUploadVaultFile(req: AuthedRequest, res: Response) {
     targetSummary: `${saved.fileId} (${mimeType}, ${rawBuffer.length}B)`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
 
   return res.status(201).json({
     fileId: saved.fileId,
@@ -85,13 +93,14 @@ export function handleUploadVaultFile(req: AuthedRequest, res: Response) {
     sizeBytes: saved.originalSizeBytes,
     sha256Short: saved.sha256Short,
     encrypted: true,
+    storageBackend: saved.storageBackend,
     persistentKeyConfigured: isPersistentVaultKeyActive(),
     uploadedAt: saved.uploadedAt,
   });
 }
 
-export function handleGetVaultFile(req: AuthedRequest, res: Response) {
-  const entry = getEncryptedVaultFile(String(req.params.fileId || ''));
+export async function handleGetVaultFile(req: AuthedRequest, res: Response) {
+  const entry = await getEncryptedVaultFileAsync(String(req.params.fileId || ''));
   if (!entry) return res.status(404).json({ error: 'Vault file not found.' });
 
   if (!canAccessVaultFile(req.user!, entry, (id) => applicationsStore.get(id))) {
@@ -114,14 +123,14 @@ export function handleGetVaultFile(req: AuthedRequest, res: Response) {
   return res.send(plaintext);
 }
 
-export function handleDeleteVaultFile(req: AuthedRequest, res: Response) {
+export async function handleDeleteVaultFile(req: AuthedRequest, res: Response) {
   const fileId = String(req.params.fileId || '');
-  const entry = getEncryptedVaultFile(fileId);
+  const entry = await getEncryptedVaultFileAsync(fileId);
   if (!entry) return res.status(404).json({ error: 'Vault file not found.' });
   if (!canDeleteVaultFile(req.user!, entry)) {
     return res.status(403).json({ error: 'Not authorized to delete this document.' });
   }
-  deleteEncryptedVaultFile(fileId);
+  await deleteEncryptedVaultFileAsync(fileId, req.user!.id);
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -130,15 +139,16 @@ export function handleDeleteVaultFile(req: AuthedRequest, res: Response) {
     targetSummary: `${fileId} deleted`,
     outcome: 'success',
   });
+  await flushOperationalStateAsync();
   return res.json({ deleted: true, fileId });
 }
 
-export function handleLinkVaultFile(req: AuthedRequest, res: Response) {
+export async function handleLinkVaultFile(req: AuthedRequest, res: Response) {
   const appId = String(req.params.id || '');
   const fileId = String(req.body?.fileId || '').trim();
   const docLabel = String(req.body?.docLabel || 'Supporting Document').trim().slice(0, 120);
   const app = applicationsStore.get(appId);
-  const entry = getEncryptedVaultFile(fileId);
+  const entry = await getEncryptedVaultFileAsync(fileId);
   if (!app) return res.status(404).json({ error: 'Application not found.' });
   if (!entry) return res.status(404).json({ error: 'Vault file not found.' });
   if (app.ownerId !== req.user!.id && req.user!.role !== 'admin') {
@@ -147,7 +157,7 @@ export function handleLinkVaultFile(req: AuthedRequest, res: Response) {
   if (!canDeleteVaultFile(req.user!, entry)) {
     return res.status(403).json({ error: 'Not authorized to link this vault file.' });
   }
-  updateEncryptedVaultFileLink(entry.fileId, app.id);
+  await updateEncryptedVaultFileLinkAsync(entry.fileId, app.id);
   const matched = app.documents.find((d) => d.label === docLabel);
   if (matched) {
     matched.vaultFileId = entry.fileId;
@@ -168,7 +178,8 @@ export function handleLinkVaultFile(req: AuthedRequest, res: Response) {
       sha256Short: entry.sha256Short,
     });
   }
-  flushOperationalState();
+  markApplicationDirty(app);
+  await flushOperationalStateAsync();
   const { internalNotes: _hidden, ...customerSafe } = app;
   return res.json({
     application: req.user!.role === 'customer' ? customerSafe : app,

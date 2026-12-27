@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { getPersistenceBackendMode } from '../config/env.js';
 import { resolveServiceFee } from '../repositories/catalogueRepo.js';
 import {
   canAccessApplicationThread as canAccessThreadPolicy,
@@ -8,6 +9,8 @@ import {
   applicationsStore,
   flushOperationalState,
   logAudit,
+  markApplicationDirty,
+  markMessageDirty,
   messagesStore,
   pushNotification,
 } from '../repositories/store.js';
@@ -181,10 +184,29 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     serviceOption: fee.optionId,
     serviceRoute,
     serviceDetails: sanitizeIncomingServiceDetails(body.serviceDetails),
+    catalogueVersion: fee.catalogueVersion ?? 1,
+    serviceConfigSnapshot: {
+      versionNumber: fee.catalogueVersion ?? 1,
+      serviceId: fee.serviceId,
+      optionId: fee.optionId,
+      title: fee.title,
+      optionLabel: fee.optionLabel,
+      categoryLabel: fee.categoryLabel,
+      govtFee: fee.govtFee,
+      serviceFee: fee.serviceFee,
+      gstAmount: fee.gstAmount,
+      totalAmount: fee.totalAmount,
+      serviceRoute: serviceRoute || fee.serviceRoute || 'assisted',
+      recommendedAssignee: fee.recommendedAssignee,
+      capturedAtIso: now.toISOString(),
+    },
   };
 
   applicationsStore.set(id, record);
-  flushOperationalState();
+  markApplicationDirty(record);
+  if (getPersistenceBackendMode() === 'local_journal') {
+    flushOperationalState();
+  }
   pushNotification({
     recipientScope: 'role:admin',
     kind: 'status',
@@ -228,9 +250,10 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
     if (!existing && !fee) continue;
 
     if (existing) {
-      // Preserve server-owned paymentStatus & internalNotes during sync
+      // Preserve server-owned paymentStatus, internalNotes, and immutable serviceConfigSnapshot during sync
       existing.updatedAt = displayDate();
       if (typeof obj.notes === 'string') existing.notes = obj.notes.slice(0, 600);
+      markApplicationDirty(existing);
       synced += 1;
       continue;
     }
@@ -288,12 +311,29 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
       serviceOption: fee!.optionId,
       serviceRoute: fee!.serviceRoute,
       serviceDetails: sanitizeIncomingServiceDetails(obj.serviceDetails),
+      catalogueVersion: fee!.catalogueVersion ?? 1,
+      serviceConfigSnapshot: {
+        versionNumber: fee!.catalogueVersion ?? 1,
+        serviceId: fee!.serviceId,
+        optionId: fee!.optionId,
+        title: fee!.title,
+        optionLabel: fee!.optionLabel,
+        categoryLabel: fee!.categoryLabel,
+        govtFee: fee!.govtFee,
+        serviceFee: fee!.serviceFee,
+        gstAmount: fee!.gstAmount,
+        totalAmount: fee!.totalAmount,
+        serviceRoute: fee!.serviceRoute,
+        recommendedAssignee: fee!.recommendedAssignee,
+        capturedAtIso: now.toISOString(),
+      },
     };
     applicationsStore.set(id, record);
+    markApplicationDirty(record);
     synced += 1;
   }
 
-  if (synced > 0) {
+  if (synced > 0 && getPersistenceBackendMode() === 'local_journal') {
     flushOperationalState();
   }
 
@@ -331,7 +371,10 @@ export function postApplicationMessage(
   const thread = messagesStore.get(appId) || [];
   thread.push(msg);
   messagesStore.set(appId, thread);
-  flushOperationalState();
+  markMessageDirty(appId, msg);
+  if (getPersistenceBackendMode() === 'local_journal') {
+    flushOperationalState();
+  }
 
   if (user.role === 'customer') {
     pushNotification({

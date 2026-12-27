@@ -8,6 +8,7 @@ import {
   getAllowedOrigins,
 } from './server/config/env.js';
 import { errorHandler } from './server/middleware/errorHandler.js';
+import { initializeCataloguePersistence } from './server/repositories/catalogueRepo.js';
 import { initializePersistence } from './server/repositories/store.js';
 import { apiRouter } from './server/routes/index.js';
 import type { AuthedRequest } from './server/types/index.js';
@@ -75,6 +76,7 @@ app.use('/api', errorHandler);
 
 async function startServer() {
   await initializePersistence();
+  await initializeCataloguePersistence();
 
   if (!IS_PRODUCTION) {
     process.env.DISABLE_HMR = 'true';

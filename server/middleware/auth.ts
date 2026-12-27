@@ -5,11 +5,13 @@ import {
   FIREBASE_CONFIG,
   IS_PRODUCTION,
   SESSION_TTL_MS,
+  getPersistenceBackendMode,
   shouldCheckFirebaseRevocation,
 } from '../config/env.js';
 import {
   flushOperationalState,
   logAudit,
+  markSessionDirty,
   sessionsStore,
   usersStore,
 } from '../repositories/store.js';
@@ -250,10 +252,13 @@ function lookupSessionByToken(rawToken: string): { user: ServerUser; session: Se
     if (s.tokenHash === tokenHash && !s.revoked) {
       if (Date.now() - s.createdAtMs > SESSION_TTL_MS) {
         s.revoked = true;
-        try {
-          flushOperationalState();
-        } catch {
-          // ignore secondary flush error on expiry cleanup
+        markSessionDirty(s);
+        if (getPersistenceBackendMode() === 'local_journal') {
+          try {
+            flushOperationalState();
+          } catch {
+            // ignore secondary flush error on expiry cleanup
+          }
         }
         return null;
       }

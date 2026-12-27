@@ -1,5 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
-import { PersistenceUnavailableError } from '../repositories/persistence.js';
+import {
+  PersistenceConflictError,
+  PersistenceUnavailableError,
+} from '../repositories/persistence.js';
 import { logger } from '../utils/logger.js';
 
 export function errorHandler(
@@ -8,15 +11,30 @@ export function errorHandler(
   res: Response,
   _next: NextFunction
 ): void {
-  if (err instanceof PersistenceUnavailableError) {
-    logger.error('persistence_unavailable', {
+  if (err instanceof PersistenceConflictError) {
+    logger.warn('persistence_conflict', {
       method: req.method,
       path: req.path,
       error: err.message,
     });
     if (res.headersSent) return;
+    res.status(409).json({
+      error: 'This record was updated concurrently. Please refresh and try again.',
+      code: 'CONFLICT',
+    });
+    return;
+  }
+  if (err instanceof PersistenceUnavailableError) {
+    logger.error('persistence_unavailable', {
+      method: req.method,
+      path: req.path,
+      error: err.message,
+      ...(err.partialCommit ? { partialCommit: err.partialCommit } : {}),
+    });
+    if (res.headersSent) return;
     res.status(503).json({
       error: 'Durable data storage is temporarily unavailable. Your change was not saved.',
+      code: 'PERSISTENCE_UNAVAILABLE',
     });
     return;
   }

@@ -86,3 +86,99 @@ Observed output summary: **16/16 primary assertions passed (plus subprocess rest
 13. Rotating spoofed `X-Forwarded-For` headers triggers persistent lockout (`423`) and rate limiting (`429`).
 14. Invalid persistence write target throws `PersistenceUnavailableError` loudly instead of dropping data.
 15. Brand-new child `tsx` process booted on the same state file restores admin session, claim lock, customer/application status/payment, partner assignments, notifications, audit logs, webhook idempotency set, and encrypted vault blob decryption.
+
+---
+
+# Stage 3.1 — Persistence and Recovery Corrections
+
+This section documents the Stage 3.1 Firestore persistence, data integrity, durable encrypted vault storage, versioning, concurrency, health-probe, backup, and disaster-recovery corrections applied to **AVELON** without redesigning the frontend or weakening any Stage 3 security control.
+
+## 1. Persistence Inventory (End-to-End Storage Mapping)
+
+| Record Type | Firestore Collection / Path | Local Journal Path | Write Awaited? | Failure Reported? | Survives Restart? |
+| --- | --- | --- | --- | --- | --- |
+| Users & roles | `users/{userId}` | `state.users[]` | Yes (`flushOperationalStateAsync`) | Yes (`503` / `409`) | Yes |
+| Sessions | `serverSessions/{sessionId}` | `state.sessions[]` | Yes | Yes (`503`) | Yes |
+| Applications & immutable snapshot | `applications/{appId}` | `state.applications[]` | Yes (with `docVersion`, `catalogueVersion`, `serviceConfigSnapshot`) | Yes (`503` / `409`) | Yes |
+| Application thread messages | `applications/{appId}/messages/{msgId}` | `state.messages[appId][]` | Yes | Yes (`503`) | Yes |
+| Support tickets | `tickets/{ticketId}` | `state.tickets[]` | Yes | Yes (`503`) | Yes |
+| Notifications | `serverNotifications/{notifId}` | `state.notifications[]` | Yes | Yes (`503`) | Yes |
+| Vault metadata | `vaultMeta/{fileId}` | `state.vaultMeta[]` | Yes | Yes (`503` + orphan blob rollback) | Yes |
+| Encrypted vault blobs | Object storage `encrypted-vault/{ownerId}/{fileId}.enc.json` (private ACL, AES-256-GCM) | `.avelon-data/vault/{fileId}.enc.json` | Yes (blob first, metadata second) | Yes (`503`) | Yes (with persistent `VAULT_ENCRYPTION_KEY`) |
+| Payment transactions | `payments/{orderId}` | `state.payments[]` | Yes | Yes (`503`) | Yes |
+| Webhook idempotency keys | `webhookEvents/{safeId}` | `state.processedWebhooks[]` | Yes | Yes (`503`) | Yes |
+| Audit logs | `auditLogs/{eventId}` | `state.auditLogs[]` | Yes | Yes (`503`) | Yes |
+| Runtime config & claim lock | `systemConfig/runtime` | `state.runtimeState` | Yes | Yes (`503`) | Yes |
+| Published catalogue | `catalogue/current` | `catalogue-v3.json` | Yes | Yes (`503`) | Yes |
+| Service Studio draft | `catalogueDrafts/current` | `catalogue-draft-v3.json` | Yes | Yes (`503`) | Yes |
+| Catalogue version history | `catalogueVersions/{versionId}` | `catalogue-versions-v3.json` | Yes | Yes (`503`) | Yes |
+| Deletion tombstones | `deletionTombstones/{tombstoneId}` | `state.deletionTombstones[]` | Yes | Yes (`503`) | Yes |
+
+## 2. Elimination of Fire-and-Forget Writes
+- Removed `void persistStateToFirestoreBatch(snapshot).catch(...)` completely from `server/repositories/store.ts` (confirmed via repo-wide `grep`).
+- Replaced full-snapshot background writes with a **targeted dirty-delta ledger** (`pendingMutations`) and a **serialized FIFO commit mutex** (`commitQueue`) in `flushOperationalStateAsync()`.
+- Wrapped all Express 4 route handlers in `server/routes/index.ts` with `asyncHandler(...)` so rejected persistence promises always reach `errorHandler.ts` and return HTTP `503` (`PERSISTENCE_UNAVAILABLE`) or `409` (`CONFLICT`) instead of hanging.
+- Synchronous `flushOperationalState()`, `savePersistedStateSync()`, and sync catalogue/vault write helpers now **throw `PersistenceUnavailableError` loudly** if invoked in `firestore` mode (zero silent no-ops).
+- Failed delta commits restore only keys that were not superseded by a newer queued mutation.
+
+## 3. Complete Firestore Collection & Size/Batch Limits
+- Added missing mappings for `vaultMeta`, `catalogue/current`, `catalogueDrafts/current`, `catalogueVersions/{versionId}`, and `deletionTombstones`.
+- `commitFirestoreMutations()` splits commits into bounded chunks of `<= 400` ops (safe margin below Firestore's 500-op hard limit) and reports exact `partialCommit` metadata (`operationId`, `committedBatches`, `totalBatches`, `failedAtBatch`) when a later batch fails.
+- `validateFirestoreDocSize()` rejects payloads exceeding `900,000` bytes (safe margin below Firestore's 1 MiB limit) across all drivers (`commitFirestoreMutations`, `runVersionedFirestoreUpdate`, and `persistDocumentToFirestore`).
+
+## 4. Explicit Deletions & Tombstones
+- `markRecordDeleted(collectionPath, docId, actorId, reason)` queues an explicit Firestore `delete` operation AND records an immutable entry in `deletionTombstones` so deleted records cannot resurrect from stale merge writes.
+- Vault deletions execute in both `local_journal` and `firestore` modes, deleting the ciphertext blob, `vaultMeta` document, and emitting a deletion tombstone.
+
+## 5. Durable Encrypted Vault Storage (Named-Database Workaround)
+- Because `storage.rules` cross-service checks only address `/databases/(default)/documents/...` and cannot query named database `ai-studio-3d394826-995d-4c80-9b64-1ece668c20bc`, Stage 3.1 stores AES-256-GCM encrypted vault blobs through **backend-mediated `firebase-admin/storage`** (`VaultObjectStorageDriver`) using private ACL, `Cache-Control: no-store, private`, zero public URLs, and server-side RBAC.
+- Upload writes ciphertext blob first, then commits `vaultMeta` to Firestore; if metadata commit fails, the orphan blob is automatically deleted.
+- In `firestore` mode, `VAULT_ENCRYPTION_KEY` is required before accepting vault uploads.
+- Added `FIREBASE_STORAGE_BUCKET=` and `VAULT_RETENTION_DAYS=365` to `.env.example`.
+
+## 6. Immutable Catalogue Snapshots on Historical Applications
+- `resolveServiceFee()` now includes `catalogueVersion`.
+- `submitApplication()` and `syncApplicationsBatch()` persist `catalogueVersion` and an immutable `serviceConfigSnapshot` (`versionNumber`, `serviceId`, `optionId`, `title`, `optionLabel`, `categoryLabel`, `govtFee`, `serviceFee`, `gstAmount`, `totalAmount`, `serviceRoute`, `recommendedAssignee`, `capturedAtIso`).
+- Subsequent catalogue renames, fee edits, or version publishes never alter historical applications.
+
+## 7. Optimistic Concurrency & Multi-Instance Safety
+- Every application update via `markApplicationDirty()` increments `docVersion` and `updatedAtMs`.
+- Added `runVersionedFirestoreUpdate()` using Firestore transactions (`expectedVersion`) raising `PersistenceConflictError`, mapped to HTTP `409` (`CONFLICT`) in `errorHandler.ts`.
+- Documented limitation: `local_journal` remains strictly for single-instance dev/testing; multi-instance production requires `PERSISTENCE_BACKEND=firestore` plus private `FIREBASE_STORAGE_BUCKET`.
+
+## 8. Liveness, Readiness & Admin Diagnostics Separation
+- `GET /api/health` — non-sensitive liveness (`alive`, `uptimeSeconds`) plus safe persistence summary (`mode`, `ready`, `hydrated`).
+- `GET /api/ready` — strict readiness check (`200` / `503`) running `runPersistenceReadinessCheck()` (probes Firestore read/write and Storage bucket when in `firestore` mode; never treats `projectId` presence alone as ready).
+- `GET /api/admin/diagnostics/persistence` — admin-only (`requireAuth`, `requireAdmin`) diagnostic report with redacted errors, commit/batch counts, pending mutations, record counts, and environment warnings (zero secrets, keys, or PII).
+- Error redaction strips `Bearer` tokens, private keys, and `.json` file paths before logging or returning diagnostics.
+
+## 9. Schema Versioning, Safe Migration & Backup/Recovery Utility
+- Upgraded `local_journal` envelope to `schemaVersion: 2` with SHA-256 `integritySha256` checksum verification; corrupt journals are quarantined to `.corrupt.<timestamp>`.
+- Added `migrateLocalJournalFile()` (`v1 -> v2`) creating a mode-`0o600` `.v1.backup.<timestamp>` copy before atomically writing `v2`.
+- Added CLI utility `server/scripts/backup-restore.ts`:
+  - `npx tsx server/scripts/backup-restore.ts backup --data-dir <dir> --backup-dir <dir>`
+  - `npx tsx server/scripts/backup-restore.ts verify --backup-dir <dir>`
+  - `npx tsx server/scripts/backup-restore.ts restore --data-dir <dir> --backup-dir <dir>`
+  - `npx tsx server/scripts/backup-restore.ts migrate-v1-to-v2 --data-dir <dir>`
+  - Verifies per-file SHA-256 hashes, journal envelope checksum, and AES-256-GCM decryption when `VAULT_ENCRYPTION_KEY` is configured.
+
+## 10. Verification Results (Honest Scope Breakdown)
+
+| Test Suite / Check | Scope | Result |
+| --- | --- | --- |
+| `npx tsx server/tests/stage3-security.test.ts` | Live `local_journal` + subprocess restart | **Passed (16/16 + 4 restart checks)** |
+| `npx tsx server/tests/stage3-1-persistence.test.ts` — Part A (3 tests) | Live `local_journal` temp dirs (v1→v2 migration, corruption quarantine, 17-step synthetic DR backup/wipe/restore/decrypt/snapshot) | **Passed (3/3)** |
+| `npx tsx server/tests/stage3-1-persistence.test.ts` — Part B (10 tests) | **In-process Firestore + Object Storage contract drivers** (failed hydration no-fallback, sync-flush throw, awaited write timing, HTTP `503` on failure, >400-op partial batch report, >900 KiB size guard, vault orphan rollback/cold decrypt/delete tombstone, catalogue draft/publish/cold reload, optimistic `409` conflict, liveness/readiness/admin diagnostics) | **Passed (10/10 — 13/13 overall)** |
+| `npx eslint firestore.rules` | Rules syntax & security lint | **Passed (exit 0)** |
+| `compile_applet` + `lint_applet` (`tsc --noEmit`) | Production build & TypeScript strict check | **Verified after Stage 3.1 patch** |
+| Live Cloud Firestore (`PERSISTENCE_BACKEND=firestore`) | GCP project `profound-robot-h5zxv` / DB `ai-studio-3d394826-995d-4c80-9b64-1ece668c20bc` | **Blocked** (requires Blaze/IAM grant for `ais-sandbox@ais-asia-southeast1-27297e060c.iam.gserviceaccount.com`) |
+| Live Firebase Storage (`FIREBASE_STORAGE_BUCKET`) | Private encrypted bucket probe/writes | **Blocked** (requires IAM/bucket provisioning & confirmation) |
+| Local Firebase Emulator Suite | Firestore/Storage rules emulation | **Blocked** (`java` not installed in container) |
+
+## 11. Remaining Operator Prerequisites Before Production Cutover
+1. Upgrade GCP project / grant `roles/datastore.user` and Storage bucket IAM to runtime service account (do NOT deploy rules or use live credentials in preview).
+2. Provision private `FIREBASE_STORAGE_BUCKET` and set `FIREBASE_STORAGE_BUCKET` + persistent 32-byte `VAULT_ENCRYPTION_KEY` in production secrets.
+3. Seed `/admins/{uid}` with `{ uid: "<uid>", active: true }` before deploying `firestore.rules`.
+4. Enable Cloud Firestore scheduled exports + PITR and run a staging restore drill against the real database.
+5. Set `PERSISTENCE_BACKEND=firestore` and confirm `GET /api/ready` returns `200` and `GET /api/admin/diagnostics/persistence` reports `ready: true` and `storageProbeOk: true`.
+6. Execute full emulator/staging verification of `firestore.rules` and real Razorpay TEST-mode end-to-end payment flow before any live launch.

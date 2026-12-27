@@ -100,6 +100,8 @@ export type AuditAction =
   | 'webhook_received'
   | 'webhook_duplicate'
   | 'webhook_rejected'
+  | 'persistence_reconciled'
+  | 'record_deleted'
   | 'data_exported'
   | 'deletion_requested'
   | 'deletion_cancelled';
@@ -245,6 +247,27 @@ export interface ServerApplication {
   officialRefNumber?: string;
   appointmentDetails?: string;
   serviceDetails?: Record<string, unknown>;
+  /** Optimistic concurrency version incremented on every mutation */
+  docVersion?: number;
+  updatedAtMs?: number;
+  /** Published catalogue version number active at submission time */
+  catalogueVersion?: number;
+  /** Immutable snapshot of the service configuration and fee quote at submission time */
+  serviceConfigSnapshot?: {
+    versionNumber: number;
+    serviceId: string;
+    optionId: string;
+    title: string;
+    optionLabel: string;
+    categoryLabel: string;
+    govtFee: number;
+    serviceFee: number;
+    gstAmount: number;
+    totalAmount: number;
+    serviceRoute: 'self_service' | 'assisted' | 'centre_visit' | 'partner';
+    recommendedAssignee: string;
+    capturedAtIso: string;
+  };
 }
 
 export interface ServerNotification {
@@ -303,6 +326,8 @@ export interface EncryptedVaultFile {
   sha256Short: string;
   uploadedAt: string;
   linkedAppId?: string;
+  storageBackend?: 'local_encrypted' | 'firebase_storage';
+  storageObjectPath?: string;
 }
 
 export interface PaymentTransaction {
@@ -360,4 +385,5 @@ export interface ResolvedServiceFee {
   totalAmount: number;
   recommendedAssignee: string;
   serviceRoute: 'self_service' | 'assisted' | 'centre_visit' | 'partner';
+  catalogueVersion?: number;
 }
