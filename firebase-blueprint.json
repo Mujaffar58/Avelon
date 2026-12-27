@@ -1,0 +1,367 @@
+{
+  "entities": {
+    "UserProfileDoc": {
+      "title": "UserProfileDoc",
+      "description": "Private user profile and cloud-sync preferences owned by a single Firebase Auth user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 80 },
+        "avatarUrl": { "type": "string", "maxLength": 65000 },
+        "language": { "type": "string", "enum": ["en", "hi"] },
+        "role": { "type": "string", "enum": ["customer", "partner", "admin"] },
+        "hasPassword": { "type": "boolean" },
+        "passwordLinkedAt": { "type": "string", "maxLength": 64 },
+        "hasMpin": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "language", "role", "createdAt", "updatedAt"]
+    },
+    "VaultDocRecord": {
+      "title": "VaultDocRecord",
+      "description": "Masked metadata for a user's Smart Document Vault entry. Never stores raw file blobs or unmasked ID numbers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "issuer": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Identity", "Tax", "Vehicle", "Business", "Address"] },
+        "maskedValue": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "fileName": { "type": "string", "maxLength": 180 },
+        "fileSizeBytes": { "type": "number" },
+        "mimeType": { "type": "string", "maxLength": 100 },
+        "expiresAt": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Verified", "Pending Sync", "Sample Preview"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "title", "category", "maskedValue", "status", "createdAt", "updatedAt"]
+    },
+    "ApplicationDoc": {
+      "title": "ApplicationDoc",
+      "description": "Citizen/digital service application synced to Firestore with owner, partner assignee, receipt metadata, payment state, and escalation flag.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceId": { "type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceTitle": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "categoryLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "applicantName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "mobileMasked": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 180 },
+        "stateCity": { "type": "string", "maxLength": 120 },
+        "idReferenceMasked": { "type": "string", "maxLength": 64 },
+        "govtFee": { "type": "number" },
+        "serviceFee": { "type": "number" },
+        "gstAmount": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Draft",
+            "Eligibility Review",
+            "Payment Pending",
+            "Submitted",
+            "Submitted to AVELON",
+            "Under Review",
+            "Documents Required",
+            "Correction Required",
+            "Ready for Official Submission",
+            "Approved for Processing",
+            "Processing",
+            "Submitted to Protean / Authorized Provider",
+            "Submitted to Authority / Partner",
+            "Appointment / Visit Required",
+            "Authority Processing",
+            "PAN Allotted",
+            "Approved / Issued / Updated",
+            "Completed",
+            "Rejected",
+            "Cancelled",
+            "Refund Pending",
+            "Refunded",
+            "Admin Verified",
+            "Assigned",
+            "In Review",
+            "Action Required"
+          ]
+        },
+        "paymentStatus": { "type": "string", "enum": ["sandbox_confirmed", "upi_pending_verify", "verified", "initiated", "pending", "successful", "failed", "cancelled", "refund_initiated", "refund_completed"] },
+        "paymentMode": { "type": "string", "maxLength": 120 },
+        "upiRefMasked": { "type": "string", "maxLength": 64 },
+        "assignedTo": { "type": "string", "maxLength": 120 },
+        "assignedTeamType": { "type": "string", "maxLength": 80 },
+        "assignedPartnerUserId": { "type": "string", "maxLength": 128 },
+        "actionRequiredDocLabel": { "type": "string", "maxLength": 140 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "documents": { "type": "array", "maxItems": 15 },
+        "payoutStatus": { "type": "string", "enum": ["not_applicable", "pending", "on_hold", "settled"] },
+        "settledAt": { "type": "string", "maxLength": 64 },
+        "escalated": { "type": "boolean" },
+        "escalationReason": { "type": "string", "maxLength": 300 },
+        "panServiceType": { "type": "string", "enum": ["new", "correction", "reprint"] },
+        "panFormType": { "type": "string", "enum": ["49A", "49AA", "CSF", "REPRINT"] },
+        "panApplicantType": { "type": "string", "enum": ["indian_citizen", "indian_entity", "foreign_citizen", "foreign_entity"] },
+        "panCategory": { "type": "string", "maxLength": 64 },
+        "panProcessingMethod": { "type": "string", "enum": ["basic", "integrated"] },
+        "panDispatchMode": { "type": "string", "enum": ["india", "foreign", "epan"] },
+        "panAckNumber": { "type": "string", "maxLength": 64 },
+        "adminRemarks": { "type": "string", "maxLength": 1000 },
+        "correctionRequestNote": { "type": "string", "maxLength": 500 },
+        "ackDocName": { "type": "string", "maxLength": 200 },
+        "finalPanDocName": { "type": "string", "maxLength": 200 },
+        "panDetailsJson": { "type": "string", "maxLength": 8000 },
+        "serviceModule": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceOption": { "type": "string", "maxLength": 80 },
+        "serviceRoute": { "type": "string", "enum": ["self_service", "assisted", "centre_visit", "partner"] },
+        "officialRefNumber": { "type": "string", "maxLength": 80 },
+        "appointmentDetails": { "type": "string", "maxLength": 300 },
+        "serviceDetailsJson": { "type": "string", "maxLength": 10000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "serviceId", "serviceTitle", "categoryLabel", "applicantName", "govtFee", "serviceFee", "gstAmount", "totalAmount", "status", "paymentStatus", "escalated", "createdAt", "updatedAt"]
+    },
+    "AppMessageDoc": {
+      "title": "AppMessageDoc",
+      "description": "Message inside an application thread between the customer, assigned partner, and admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicationId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "senderRole": { "type": "string", "enum": ["customer", "partner", "admin"] },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "applicationId", "senderId", "senderName", "senderRole", "body", "createdAt"]
+    },
+    "NotificationDoc": {
+      "title": "NotificationDoc",
+      "description": "User-scoped notification entry for status updates, escalations, and payouts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "kind": { "type": "string", "enum": ["status", "action_required", "payment", "assignment", "partner", "payout", "message", "escalation"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "targetScreen": { "type": "string", "enum": ["home", "services", "applications", "profile", "admin", "partner", "help"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "kind", "title", "message", "targetScreen", "read", "createdAt"]
+    },
+    "SupportTicketDoc": {
+      "title": "SupportTicketDoc",
+      "description": "Customer Help Center support ticket persisted in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "category": { "type": "string", "enum": ["Application", "Payment", "Document Vault", "Account", "Other"] },
+        "relatedAppId": { "type": "string", "maxLength": 64 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["Open", "In Progress", "Resolved"] },
+        "adminReply": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "subject", "category", "message", "status", "createdAt", "updatedAt"]
+    },
+    "RoleMarkerDoc": {
+      "title": "RoleMarkerDoc",
+      "description": "Read-only RBAC marker document managed outside the client SDK.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["uid", "active"]
+    },
+    "UserSecurityLockDoc": {
+      "title": "UserSecurityLockDoc",
+      "description": "Strictly owner-only salted PBKDF2-SHA256 hash of a user's 4-digit MPIN and lockout counters. Never readable by admins or other users.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mpinHash": { "type": "string", "minLength": 20, "maxLength": 220, "pattern": "^pbkdf2\\$[0-9]+\\$[A-Za-z0-9+/=]+\\$[A-Za-z0-9+/=]+$" },
+        "failedAttempts": { "type": "number" },
+        "lockedUntilMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "mpinHash", "failedAttempts", "lockedUntilMs", "updatedAt"]
+    },
+    "PanDraftDoc": {
+      "title": "PanDraftDoc",
+      "description": "Strictly owner-only saved PAN application draft (with Aadhaar masked to last 4 digits and no raw file binaries).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceType": { "type": "string", "enum": ["new", "correction", "reprint"] },
+        "formType": { "type": "string", "enum": ["49A", "49AA", "CSF", "REPRINT"] },
+        "applicantType": { "type": "string", "enum": ["indian_citizen", "indian_entity", "foreign_citizen", "foreign_entity"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "step": { "type": "number" },
+        "draftJson": { "type": "string", "maxLength": 12000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "serviceType", "formType", "applicantType", "category", "step", "draftJson", "updatedAt"]
+    },
+    "ServiceDraftDoc": {
+      "title": "ServiceDraftDoc",
+      "description": "Strictly owner-only saved draft for any of the 7 independent government service workflows (no OTPs, passwords, biometrics, or DSC keys).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceModule": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "serviceId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "optionId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "optionLabel": { "type": "string", "maxLength": 120 },
+        "step": { "type": "number" },
+        "draftJson": { "type": "string", "maxLength": 16000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "serviceModule", "serviceId", "optionId", "step", "draftJson", "updatedAt"]
+    },
+    "CatalogueDoc": {
+      "title": "CatalogueDoc",
+      "description": "Admin-managed active service catalogue v2 persisted permanently in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "catalogueJson": { "type": "string", "minLength": 2, "maxLength": 900000 },
+        "updatedBy": { "type": "string", "maxLength": 180 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "version", "catalogueJson", "updatedAt"]
+    },
+    "PaymentLedgerDoc": {
+      "title": "PaymentLedgerDoc",
+      "description": "Verified payment transaction record and receipt snapshot. Never writable by customers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicationId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "maxLength": 80 },
+        "paymentId": { "type": "string", "maxLength": 80 },
+        "mode": { "type": "string", "enum": ["test", "live", "manual_upi"] },
+        "status": { "type": "string", "enum": ["initiated", "pending", "successful", "failed", "cancelled", "refund_initiated", "refund_completed"] },
+        "amountPaise": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "receipt": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "applicationId", "mode", "status", "amountPaise", "currency", "createdAt", "updatedAt"]
+    },
+    "PayoutLedgerDoc": {
+      "title": "PayoutLedgerDoc",
+      "description": "Partner commission and payout settlement ledger managed by administrators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicationId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "partnerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "partnerShare": { "type": "number" },
+        "commissionRatePercent": { "type": "number" },
+        "status": { "type": "string", "enum": ["on_hold", "pending", "settled"] },
+        "referenceNote": { "type": "string", "maxLength": 200 },
+        "settledAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "applicationId", "partnerId", "partnerShare", "commissionRatePercent", "status", "updatedAt"]
+    },
+    "AuditLogDoc": {
+      "title": "AuditLogDoc",
+      "description": "Immutable admin audit log entry (no PII or secrets).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorLabel": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "targetSummary": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "outcome": { "type": "string", "enum": ["success", "blocked", "warning"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "actorLabel", "action", "targetSummary", "outcome", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfileDoc" },
+      "description": "Private user profile isolated strictly to the owning user or admin."
+    },
+    "/users/{userId}/security/lock": {
+      "schema": { "$ref": "#/entities/UserSecurityLockDoc" },
+      "description": "Owner-only salted PBKDF2-SHA256 MPIN hash and cooldown state."
+    },
+    "/users/{userId}/vault/{docId}": {
+      "schema": { "$ref": "#/entities/VaultDocRecord" },
+      "description": "User-owned Smart Document Vault metadata (masked values only)."
+    },
+    "/users/{userId}/drafts/{draftId}": {
+      "schema": { "$ref": "#/entities/PanDraftDoc" },
+      "description": "Strictly owner-only saved PAN application drafts."
+    },
+    "/users/{userId}/serviceDrafts/{draftId}": {
+      "schema": { "$ref": "#/entities/ServiceDraftDoc" },
+      "description": "Strictly owner-only saved drafts for the 7 independent service workflows."
+    },
+    "/users/{userId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationDoc" },
+      "description": "User-scoped notifications."
+    },
+    "/applications/{appId}": {
+      "schema": { "$ref": "#/entities/ApplicationDoc" },
+      "description": "Service applications readable by owner, assigned partner, or admin."
+    },
+    "/applications/{appId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AppMessageDoc" },
+      "description": "Per-application message thread gated by parent application ownership/assignment."
+    },
+    "/tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicketDoc" },
+      "description": "Help Center support tickets owned by the submitting user."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/RoleMarkerDoc" },
+      "description": "Trusted admin role marker documents."
+    },
+    "/partners/{userId}": {
+      "schema": { "$ref": "#/entities/RoleMarkerDoc" },
+      "description": "Trusted partner role marker documents managed by admins."
+    },
+    "/catalogue/{docId}": {
+      "schema": { "$ref": "#/entities/CatalogueDoc" },
+      "description": "Dynamic service catalogue v2 (public read, admin write)."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentLedgerDoc" },
+      "description": "Verified payment ledger (owner/admin read, admin write only)."
+    },
+    "/payouts/{payoutId}": {
+      "schema": { "$ref": "#/entities/PayoutLedgerDoc" },
+      "description": "Partner payout settlement ledger (partner/admin read, admin write only)."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogDoc" },
+      "description": "Immutable admin audit log (admin read/create only)."
+    }
+  }
+}

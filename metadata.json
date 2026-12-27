@@ -1,0 +1,6 @@
+{
+  "name": "Avelon",
+  "description": "Unified digital and government services platform for documents, tax, RTO, banking, schemes, and transparent fee-breakup processing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

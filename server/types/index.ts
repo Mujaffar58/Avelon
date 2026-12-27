@@ -1,0 +1,353 @@
+import type { Request } from 'express';
+
+export type AccountRole = 'customer' | 'partner_pending' | 'partner' | 'admin';
+export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
+export type SessionScope = 'customer' | 'partner' | 'admin';
+
+export interface ConsentRecord {
+  policyVersion: string;
+  purposes: string[];
+  acceptedAt: string;
+  deletionRequestedAt?: string;
+  deletionReason?: string;
+}
+
+export interface PartnerDetails {
+  businessName: string;
+  specialty: 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
+  city: string;
+  status: 'pending' | 'approved' | 'rejected';
+  submittedAt: string;
+  reviewedAt?: string;
+}
+
+export interface ServerUser {
+  id: string;
+  fullName: string;
+  email: string;
+  phoneMasked: string;
+  role: AccountRole;
+  status: AccountStatus;
+  passwordHash: string;
+  mpinHash: string | null;
+  failedPasswordAttempts: number;
+  failedMpinAttempts: number;
+  lockoutCount: number;
+  lockedUntil: number;
+  consent: ConsentRecord;
+  partnerDetails?: PartnerDetails;
+  createdAt: string;
+}
+
+export interface ServerSession {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  deviceLabel: string;
+  regionLabel: string;
+  createdAt: string;
+  createdAtMs: number;
+  lastActiveAt: string;
+  revoked: boolean;
+}
+
+export type AuditAction =
+  | 'register'
+  | 'login_success'
+  | 'login_failed'
+  | 'lockout_triggered'
+  | 'admin_claimed'
+  | 'mpin_set'
+  | 'mpin_unlocked'
+  | 'mpin_failed'
+  | 'session_revoked'
+  | 'partner_applied'
+  | 'partner_approved'
+  | 'partner_rejected'
+  | 'app_submitted'
+  | 'app_assigned'
+  | 'payment_verified'
+  | 'payment_failed'
+  | 'payment_cancelled'
+  | 'payment_refund_initiated'
+  | 'payment_refund_completed'
+  | 'status_updated'
+  | 'remark_added'
+  | 'internal_note_added'
+  | 'doc_reuploaded'
+  | 'commission_updated'
+  | 'payout_settled'
+  | 'case_escalated'
+  | 'message_sent'
+  | 'ticket_created'
+  | 'ticket_updated'
+  | 'broadcast_sent'
+  | 'vault_file_uploaded'
+  | 'vault_file_deleted'
+  | 'razorpay_order_created'
+  | 'razorpay_payment_verified'
+  | 'catalogue_updated'
+  | 'catalogue_draft_saved'
+  | 'catalogue_draft_discarded'
+  | 'catalogue_published'
+  | 'catalogue_version_restored'
+  | 'catalogue_reset'
+  | 'data_exported'
+  | 'deletion_requested'
+  | 'deletion_cancelled';
+
+export interface AuditEvent {
+  id: string;
+  actorId: string;
+  actorLabel: string;
+  actorRole: AccountRole | 'anonymous' | 'system';
+  action: AuditAction;
+  targetSummary: string;
+  outcome: 'success' | 'blocked' | 'warning';
+  timestamp: string;
+}
+
+export type WorkflowStatus =
+  | 'Draft'
+  | 'Eligibility Review'
+  | 'Payment Pending'
+  | 'Submitted'
+  | 'Submitted to AVELON'
+  | 'Under Review'
+  | 'Documents Required'
+  | 'Correction Required'
+  | 'Ready for Official Submission'
+  | 'Approved for Processing'
+  | 'Processing'
+  | 'Submitted to Protean / Authorized Provider'
+  | 'Submitted to Authority / Partner'
+  | 'Appointment / Visit Required'
+  | 'Authority Processing'
+  | 'PAN Allotted'
+  | 'Approved / Issued / Updated'
+  | 'Completed'
+  | 'Rejected'
+  | 'Cancelled'
+  | 'Refund Pending'
+  | 'Refunded'
+  | 'Admin Verified'
+  | 'Assigned'
+  | 'In Review'
+  | 'Action Required';
+
+export type PaymentStatus =
+  | 'sandbox_confirmed'
+  | 'upi_pending_verify'
+  | 'verified'
+  | 'initiated'
+  | 'pending'
+  | 'successful'
+  | 'failed'
+  | 'cancelled'
+  | 'refund_initiated'
+  | 'refund_completed';
+
+export type SlaState = 'on_track' | 'due_soon' | 'overdue' | 'completed';
+export type PayoutStatus = 'not_applicable' | 'pending' | 'on_hold' | 'settled';
+
+export interface ServerDocMeta {
+  id: string;
+  label: string;
+  fileName: string;
+  fileSizeBytes: number;
+  mimeType: string;
+  verifiedLocal: boolean;
+  uploadedAt: string;
+  status: 'Submitted' | 'Re-upload Requested' | 'Replaced';
+  reuploadNote?: string;
+  vaultFileId?: string;
+  encrypted?: boolean;
+  sha256Short?: string;
+}
+
+export interface ServerTimelineEvent {
+  id: string;
+  authorRole: 'customer' | 'admin' | 'partner' | 'system';
+  authorLabel: string;
+  statusTag?: WorkflowStatus;
+  message: string;
+  timestamp: string;
+}
+
+export interface ServerInternalNote {
+  id: string;
+  authorName: string;
+  authorRole: 'admin' | 'partner';
+  message: string;
+  timestamp: string;
+}
+
+export interface ServerApplication {
+  id: string;
+  ownerId: string;
+  serviceId: string;
+  serviceTitle: string;
+  categoryLabel: string;
+  applicantName: string;
+  mobileMasked: string;
+  email: string;
+  stateCity: string;
+  idReferenceMasked: string;
+  govtFee: number;
+  serviceFee: number;
+  gstAmount: number;
+  totalAmount: number;
+  status: WorkflowStatus;
+  paymentStatus: PaymentStatus;
+  paymentMode: string;
+  upiRefMasked?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  assignedTo: string;
+  assignedTeamType: string;
+  assignedPartnerUserId?: string;
+  actionRequiredDocLabel?: string;
+  notes?: string;
+  submittedAt: string;
+  updatedAt: string;
+  createdAtIso: string;
+  createdAtMs: number;
+  documents: ServerDocMeta[];
+  publicTimeline: ServerTimelineEvent[];
+  internalNotes: ServerInternalNote[];
+  payoutStatus: PayoutStatus;
+  settledAt?: string;
+  escalated: boolean;
+  escalationReason?: string;
+  panServiceType?: 'new' | 'correction' | 'reprint';
+  panFormType?: '49A' | '49AA' | 'CSF' | 'REPRINT';
+  panApplicantType?: 'indian_citizen' | 'indian_entity' | 'foreign_citizen' | 'foreign_entity';
+  panCategory?: string;
+  panProcessingMethod?: 'basic' | 'integrated';
+  panDispatchMode?: 'india' | 'foreign' | 'epan';
+  panAckNumber?: string;
+  adminRemarks?: string;
+  correctionRequestNote?: string;
+  ackDocName?: string;
+  finalPanDocName?: string;
+  panDetails?: Record<string, unknown>;
+  serviceModule?: string;
+  serviceOption?: string;
+  serviceRoute?: 'self_service' | 'assisted' | 'centre_visit' | 'partner';
+  officialRefNumber?: string;
+  appointmentDetails?: string;
+  serviceDetails?: Record<string, unknown>;
+}
+
+export interface ServerNotification {
+  id: string;
+  recipientScope: 'all' | 'role:admin' | 'role:partner' | `user:${string}`;
+  kind:
+    | 'status'
+    | 'action_required'
+    | 'payment'
+    | 'assignment'
+    | 'partner'
+    | 'payout'
+    | 'message'
+    | 'escalation';
+  title: string;
+  message: string;
+  targetScreen: 'home' | 'services' | 'applications' | 'profile' | 'admin' | 'partner' | 'help';
+  timestamp: string;
+  readBy: Set<string>;
+}
+
+export interface ServerAppMessage {
+  id: string;
+  appId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'customer' | 'partner' | 'admin';
+  body: string;
+  timestamp: string;
+}
+
+export interface ServerSupportTicket {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  ownerEmail: string;
+  subject: string;
+  category: 'Application' | 'Payment' | 'Document Vault' | 'Account' | 'Other';
+  relatedAppId?: string;
+  message: string;
+  status: 'Open' | 'In Progress' | 'Resolved';
+  adminReply?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EncryptedVaultFile {
+  fileId: string;
+  ownerId: string;
+  fileName: string;
+  mimeType: string;
+  originalSizeBytes: number;
+  iv: Buffer;
+  authTag: Buffer;
+  ciphertext: Buffer;
+  sha256Short: string;
+  uploadedAt: string;
+  linkedAppId?: string;
+}
+
+export interface PaymentTransaction {
+  id: string;
+  orderId: string;
+  paymentId?: string;
+  applicationId?: string;
+  ownerId: string;
+  serviceId: string;
+  serviceOptionId: string;
+  serviceTitle: string;
+  expectedAmountPaise: number;
+  currency: 'INR';
+  mode: 'test' | 'live';
+  status: PaymentStatus;
+  receipt: string;
+  govtFee: number;
+  serviceFee: number;
+  gstAmount: number;
+  totalAmount: number;
+  failureReason?: string;
+  refundId?: string;
+  refundAmountPaise?: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+  verifiedAtIso?: string;
+}
+
+export interface CallerIdentity {
+  id: string;
+  fullName: string;
+  email: string;
+  role: AccountRole;
+  viaFirebase?: boolean;
+}
+
+export interface AuthedRequest extends Request {
+  user?: ServerUser;
+  session?: ServerSession;
+  caller?: CallerIdentity;
+  rawBody?: Buffer;
+}
+
+export interface ResolvedServiceFee {
+  serviceId: string;
+  optionId: string;
+  title: string;
+  optionLabel: string;
+  categoryLabel: string;
+  govtFee: number;
+  serviceFee: number;
+  gstAmount: number;
+  totalAmount: number;
+  recommendedAssignee: string;
+  serviceRoute: 'self_service' | 'assisted' | 'centre_visit' | 'partner';
+}

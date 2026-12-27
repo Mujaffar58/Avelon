@@ -1,0 +1,595 @@
+export type AppScreen =
+  | 'onboarding'
+  | 'login'
+  | 'home'
+  | 'services'
+  | 'apply'
+  | 'applications'
+  | 'profile'
+  | 'admin'
+  | 'partner'
+  | 'help'
+  | 'colors';
+
+export type DesignPresetId = 'civic' | 'express' | 'vault' | 'obsidian' | 'bento';
+
+export type ExpressColorId =
+  | 'saffron'
+  | 'crimson'
+  | 'peacock'
+  | 'indigo'
+  | 'forest'
+  | 'plum';
+
+export type UserRole = 'customer' | 'admin' | 'partner';
+
+export type AccentTheme = 'civic' | 'emerald' | 'slate';
+
+export type NavStyle = 'sidebar' | 'topbar';
+
+export type CardStyle = 'flat' | 'elevated';
+
+export type ViewportMode = 'responsive' | 'mobile-preview';
+
+export type MotionPreset = 'crisp' | 'smooth' | 'reduced';
+
+export type ServiceCategoryId =
+  | 'all'
+  | 'identity'
+  | 'rto'
+  | 'business'
+  | 'banking'
+  | 'schemes'
+  | 'village'
+  | 'jobs';
+
+export type ServicePhase = 'Ready for Phase 2 Integration' | 'Planned Integration' | 'Preview Only';
+
+export interface ServiceItem {
+  id: string;
+  title: string;
+  shortTitle: string;
+  category: Exclude<ServiceCategoryId, 'all'>;
+  categoryLabel: string;
+  department: string;
+  summary: string;
+  turnaround: string;
+  govtFee: number;
+  serviceFee: number;
+  gstRate: number; // applied to service fee only (0.18 = 18%)
+  requiredDocs: string[];
+  popular?: boolean;
+  phase: ServicePhase;
+  recommendedAssignee: 'Internal Ops' | 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
+}
+
+export type DocReviewStatus = 'Submitted' | 'Re-upload Requested' | 'Replaced';
+
+export interface UploadedDocMeta {
+  id: string;
+  label: string;
+  fileName: string;
+  fileSizeBytes: number;
+  mimeType: string;
+  verifiedLocal: boolean;
+  uploadedAt: string;
+  status?: DocReviewStatus;
+  reuploadNote?: string;
+  vaultFileId?: string;
+  encrypted?: boolean;
+  sha256Short?: string;
+  required?: boolean;
+  docCategory?: string;
+}
+
+export type ServiceModuleId =
+  | 'aadhaar'
+  | 'udyam'
+  | 'passport'
+  | 'driving_licence'
+  | 'voter_id'
+  | 'gujarat_land'
+  | 'gst'
+  | (string & {});
+
+export type ServiceRouteId =
+  | 'self_service'
+  | 'assisted'
+  | 'centre_visit'
+  | 'partner';
+
+export type ApplicationStatus =
+  | 'Draft'
+  | 'Eligibility Review'
+  | 'Payment Pending'
+  | 'Submitted'
+  | 'Submitted to AVELON'
+  | 'Under Review'
+  | 'Documents Required'
+  | 'Correction Required'
+  | 'Ready for Official Submission'
+  | 'Approved for Processing'
+  | 'Processing'
+  | 'Submitted to Protean / Authorized Provider'
+  | 'Submitted to Authority / Partner'
+  | 'Appointment / Visit Required'
+  | 'Authority Processing'
+  | 'PAN Allotted'
+  | 'Approved / Issued / Updated'
+  | 'Completed'
+  | 'Rejected'
+  | 'Cancelled'
+  | 'Refund Pending'
+  | 'Refunded'
+  // Legacy / non-PAN statuses retained for backward compatibility
+  | 'Admin Verified'
+  | 'Assigned'
+  | 'In Review'
+  | 'Action Required';
+
+export type PanServiceType = 'new' | 'correction' | 'reprint';
+
+export type PanFormType = '49A' | '49AA' | 'CSF' | 'REPRINT';
+
+export type PanApplicantType =
+  | 'indian_citizen'
+  | 'indian_entity'
+  | 'foreign_citizen'
+  | 'foreign_entity';
+
+export type PanProcessingMethod = 'basic' | 'integrated';
+
+export type PanDispatchMode = 'india' | 'foreign' | 'epan';
+
+export interface PanAddressFields {
+  flatRoomBlock: string;
+  premisesBuilding: string;
+  roadStreet: string;
+  areaLocality: string;
+  townCityDistrict: string;
+  stateUT: string;
+  pincode: string;
+  country: string;
+}
+
+export interface PanRepresentativeAssessee {
+  applicable: boolean;
+  title?: string;
+  lastName?: string;
+  firstName?: string;
+  middleName?: string;
+  address?: Partial<PanAddressFields>;
+}
+
+export interface PanDetailsPayload {
+  serviceType: PanServiceType;
+  formType: PanFormType;
+  applicantType: PanApplicantType;
+  category: string;
+  dispatchMode: PanDispatchMode;
+  processingMethod: PanProcessingMethod;
+  existingPanNumber?: string;
+  correctionFields?: string[];
+  // Individual fields
+  title?: string;
+  lastName?: string;
+  firstName?: string;
+  middleName?: string;
+  nameOnCard: string;
+  knownByOtherName?: boolean;
+  otherName?: string;
+  dobOrIncorpDate: string;
+  gender?: 'Male' | 'Female' | 'Transgender';
+  aadhaarLast4?: string;
+  nameAsPerAadhaar?: string;
+  singleParent?: boolean;
+  fatherLastName?: string;
+  fatherFirstName?: string;
+  fatherMiddleName?: string;
+  motherLastName?: string;
+  motherFirstName?: string;
+  motherMiddleName?: string;
+  parentNameOnCard?: 'Father' | 'Mother';
+  // Entity fields
+  entityName?: string;
+  registrationNumber?: string;
+  authorizedSignatoryName?: string;
+  authorizedSignatoryDesignation?: string;
+  // Contact & addresses
+  isdCode?: string;
+  mobile: string;
+  email: string;
+  residenceAddress?: PanAddressFields;
+  officeName?: string;
+  officeAddress?: Partial<PanAddressFields>;
+  communicationAddress: 'Residence' | 'Office';
+  // Income & AO / Rep assessee
+  sourceOfIncome?: string[];
+  businessProfessionCode?: string;
+  representativeAssessee?: PanRepresentativeAssessee;
+  // Declaration
+  declarationCapacity: string;
+  declarationPlace: string;
+  declarationDate: string;
+  verifierName: string;
+}
+
+export type PaymentStatus =
+  | 'sandbox_confirmed'
+  | 'upi_pending_verify'
+  | 'verified';
+
+export interface TimelineEvent {
+  id: string;
+  authorRole: 'customer' | 'admin' | 'partner' | 'system';
+  authorLabel: string;
+  statusTag?: ApplicationStatus;
+  message: string;
+  timestamp: string;
+}
+
+export interface InternalNote {
+  id: string;
+  authorName: string;
+  authorRole: 'admin' | 'partner';
+  message: string;
+  timestamp: string;
+}
+
+export type SlaState = 'on_track' | 'due_soon' | 'overdue' | 'completed';
+
+export type PayoutStatus = 'not_applicable' | 'pending' | 'on_hold' | 'settled';
+
+export type VaultDocCategory = 'Identity' | 'Tax' | 'Vehicle' | 'Business' | 'Address';
+
+export interface ApplicationRecord {
+  id: string;
+  ownerId?: string;
+  serviceId: string;
+  serviceTitle: string;
+  categoryLabel: string;
+  applicantName: string;
+  mobileMasked: string;
+  email: string;
+  stateCity: string;
+  idReferenceMasked: string;
+  govtFee: number;
+  serviceFee: number;
+  gstAmount: number;
+  totalAmount: number;
+  status: ApplicationStatus;
+  paymentStatus?: PaymentStatus;
+  upiRefMasked?: string;
+  assignedTo: string;
+  assignedTeamType: string;
+  assignedPartnerUserId?: string;
+  actionRequiredDocLabel?: string;
+  escalated?: boolean;
+  escalatedAt?: string;
+  escalationReason?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  submittedAt: string;
+  updatedAt: string;
+  createdAtIso?: string;
+  slaTargetHours?: number;
+  slaState?: SlaState;
+  ageHours?: number;
+  payoutStatus?: PayoutStatus;
+  settledAt?: string;
+  documents: UploadedDocMeta[];
+  notes: string;
+  paymentMode: string;
+  publicTimeline?: TimelineEvent[];
+  internalNotes?: InternalNote[];
+  // Optional Protean PAN-specific fields
+  panServiceType?: PanServiceType;
+  panFormType?: PanFormType;
+  panApplicantType?: PanApplicantType;
+  panCategory?: string;
+  panProcessingMethod?: PanProcessingMethod;
+  panDispatchMode?: PanDispatchMode;
+  panAckNumber?: string;
+  adminRemarks?: string;
+  correctionRequestNote?: string;
+  ackDocName?: string;
+  finalPanDocName?: string;
+  panDetails?: PanDetailsPayload;
+  // Structured fields for the 7 independent government & digital service workflows
+  serviceModule?: ServiceModuleId;
+  serviceOption?: string;
+  serviceRoute?: ServiceRouteId;
+  officialRefNumber?: string;
+  appointmentDetails?: string;
+  serviceDetails?: Record<string, unknown>;
+}
+
+export interface AppMessage {
+  id: string;
+  applicationId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'customer' | 'partner' | 'admin';
+  body: string;
+  timestamp: string;
+}
+
+export type SupportTicketCategory =
+  | 'Application'
+  | 'Payment'
+  | 'Document Vault'
+  | 'Account'
+  | 'Other';
+
+export type SupportTicketStatus = 'Open' | 'In Progress' | 'Resolved';
+
+export interface SupportTicket {
+  id: string;
+  ownerId: string;
+  subject: string;
+  category: SupportTicketCategory;
+  relatedAppId?: string;
+  message: string;
+  status: SupportTicketStatus;
+  adminReply?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentGatewayConfig {
+  provider: 'razorpay';
+  configured: boolean;
+  keyId: string | null;
+}
+
+export interface RazorpayOrderPayload {
+  orderId: string;
+  amountPaise: number;
+  currency: 'INR';
+  keyId: string;
+  serviceTitle: string;
+  breakdown: {
+    govtFee: number;
+    serviceFee: number;
+    gstAmount: number;
+    totalAmount: number;
+  };
+}
+
+export interface VaultDocument {
+  id: string;
+  title: string;
+  issuer: string;
+  category?: VaultDocCategory;
+  maskedValue: string;
+  rawPreviewValue: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  mimeType?: string;
+  vaultFileId?: string;
+  encrypted?: boolean;
+  sha256Short?: string;
+  expiresAt?: string; // ISO YYYY-MM-DD
+  status: 'Verified' | 'Pending Sync' | 'Sample Preview';
+  updatedAt: string;
+}
+
+export type NotificationKind =
+  | 'status'
+  | 'action_required'
+  | 'payment'
+  | 'assignment'
+  | 'partner'
+  | 'payout'
+  | 'message'
+  | 'escalation';
+
+export interface NotificationItem {
+  id: string;
+  kind: NotificationKind;
+  title: string;
+  message: string;
+  targetScreen: AppScreen;
+  relatedAppId?: string;
+  audience: 'all' | 'customer' | 'partner' | 'admin';
+  timestamp: string;
+  read: boolean;
+}
+
+export interface CategoryRevenuePoint {
+  category: string;
+  applications: number;
+  govtFees: number;
+  serviceRevenue: number;
+}
+
+export interface StatusDistributionPoint {
+  status: string;
+  count: number;
+}
+
+export interface PayoutLedgerRow {
+  appId: string;
+  serviceTitle: string;
+  categoryLabel: string;
+  assignedTo: string;
+  assignedTeamType: string;
+  status: ApplicationStatus;
+  govtFee: number;
+  serviceFee: number;
+  gstAmount: number;
+  commissionRatePercent: number;
+  partnerShare: number;
+  platformNet: number;
+  payoutStatus: PayoutStatus;
+  settledAt?: string;
+  submittedAt: string;
+  slaState: SlaState;
+}
+
+export interface AdminAnalyticsPayload {
+  commissionRatePercent: number;
+  totals: {
+    totalApplications: number;
+    totalGovtFees: number;
+    totalServiceRevenue: number;
+    totalGst: number;
+    totalPartnerPayouts: number;
+    settledPayouts: number;
+    pendingPayouts: number;
+    platformNetRevenue: number;
+    onTrackCount: number;
+    dueSoonCount: number;
+    overdueCount: number;
+    completedCount: number;
+  };
+  byCategory: CategoryRevenuePoint[];
+  byStatus: StatusDistributionPoint[];
+  payoutLedger: PayoutLedgerRow[];
+}
+
+export interface UserProfile {
+  fullName: string;
+  phone: string;
+  email: string;
+  city: string;
+  state: string;
+  avatarUrl: string;
+  dpdpConsentAccepted: boolean;
+  twoFactorPreview: boolean;
+}
+
+export interface PartnerOption {
+  id: string;
+  name: string;
+  type: 'Internal Ops' | 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
+  region: string;
+  activeCount: number;
+}
+
+export interface DevConfig {
+  designPreset: DesignPresetId;
+  expressColor: ExpressColorId;
+  darkMode: boolean;
+  accent: AccentTheme;
+  navStyle: NavStyle;
+  cardStyle: CardStyle;
+  viewportMode: ViewportMode;
+  motionPreset: MotionPreset;
+  role: UserRole;
+  showSecurityNotes: boolean;
+  maskSensitiveIds: boolean;
+  skipOnboardingOnReset: boolean;
+}
+
+export interface SecurityCheckItem {
+  id: string;
+  title: string;
+  detail: string;
+  state: 'Active in Dev' | 'Ready for Launch';
+}
+
+export interface BillingAlternativeItem {
+  area: string;
+  currentFreeMode: string;
+  futurePaidOption: string;
+  status: string;
+}
+
+export type AccountRole = 'customer' | 'partner_pending' | 'partner' | 'admin';
+
+export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
+
+export type AutoLockMinutes = 0 | 1 | 5 | 15;
+
+export interface ConsentRecord {
+  policyVersion: string;
+  purposes: string[];
+  acceptedAt: string;
+  deletionRequestedAt?: string;
+  deletionReason?: string;
+}
+
+export interface PartnerDetails {
+  businessName: string;
+  specialty: 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
+  city: string;
+  status: 'pending' | 'approved' | 'rejected';
+  submittedAt: string;
+  reviewedAt?: string;
+}
+
+export interface AuthUser {
+  id: string;
+  fullName: string;
+  email: string;
+  phoneMasked: string;
+  role: AccountRole;
+  status: AccountStatus;
+  hasMpin: boolean;
+  consent: ConsentRecord;
+  partnerDetails?: PartnerDetails;
+  createdAt: string;
+}
+
+export interface DeviceSession {
+  id: string;
+  deviceLabel: string;
+  regionLabel: string;
+  createdAt: string;
+  lastActiveAt: string;
+  isCurrent: boolean;
+}
+
+export type AuditActionType =
+  | 'register'
+  | 'login_success'
+  | 'login_failed'
+  | 'lockout_triggered'
+  | 'admin_claimed'
+  | 'mpin_set'
+  | 'mpin_unlocked'
+  | 'mpin_failed'
+  | 'session_revoked'
+  | 'partner_applied'
+  | 'partner_approved'
+  | 'partner_rejected'
+  | 'app_submitted'
+  | 'app_assigned'
+  | 'payment_verified'
+  | 'status_updated'
+  | 'remark_added'
+  | 'internal_note_added'
+  | 'doc_reuploaded'
+  | 'commission_updated'
+  | 'payout_settled'
+  | 'case_escalated'
+  | 'message_sent'
+  | 'ticket_created'
+  | 'ticket_updated'
+  | 'broadcast_sent'
+  | 'vault_file_uploaded'
+  | 'vault_file_deleted'
+  | 'razorpay_order_created'
+  | 'razorpay_payment_verified'
+  | 'data_exported'
+  | 'deletion_requested'
+  | 'deletion_cancelled';
+
+export interface SecurityAuditEvent {
+  id: string;
+  actorId: string;
+  actorLabel: string;
+  actorRole: AccountRole | 'anonymous';
+  action: AuditActionType;
+  targetSummary: string;
+  outcome: 'success' | 'blocked' | 'warning';
+  timestamp: string;
+}
+
+export interface AdminSetupStatus {
+  needsFirstRunClaim: boolean;
+  usingEnvPasscode: boolean;
+  adminCount: number;
+}
+

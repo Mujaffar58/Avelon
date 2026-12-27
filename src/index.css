@@ -1,0 +1,541 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Final Approved: Bharat Express + Crimson Sovereign */
+:root {
+  --avelon-canvas: #faf6f5;
+  --avelon-outer-bg: #efe7e5;
+  --avelon-surface: #ffffff;
+  --avelon-border: #e9dddb;
+  --avelon-card-radius: 22px;
+  --avelon-btn-radius: 999px;
+  --avelon-display-font: "Outfit", system-ui, sans-serif;
+
+  --avelon-accent: #7c0b23;
+  --avelon-accent-hover: #5e081a;
+  --avelon-accent-soft: #f5eceb;
+  --avelon-accent-border: #dcc3c5;
+  --avelon-accent-fg: #ffffff;
+
+  --avelon-banner-bg: #420714;
+  --avelon-banner-accent: #f4c7ce;
+  --avelon-banner-fg: #ffffff;
+  --avelon-banner-muted: #f3dce0;
+
+  --avelon-tile-1-bg: #f5e6e8;
+  --avelon-tile-1-fg: #7c0b23;
+  --avelon-tile-2-bg: #f3ece4;
+  --avelon-tile-2-fg: #7b6248;
+  --avelon-tile-3-bg: #f7ecee;
+  --avelon-tile-3-fg: #8f1d35;
+  --avelon-tile-4-bg: #efecea;
+  --avelon-tile-4-fg: #4a3f3a;
+
+  --avelon-motion-duration: 200ms;
+  --avelon-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* 01. BHARAT SAFFRON (Original Approved) */
+:root[data-color="saffron"] {
+  --avelon-canvas: #faf8f4;
+  --avelon-outer-bg: #efeae0;
+  --avelon-surface: #ffffff;
+  --avelon-border: #e8e1d5;
+  --avelon-accent: #ea580c;
+  --avelon-accent-hover: #c2410c;
+  --avelon-accent-soft: #fff2eb;
+  --avelon-accent-border: #fdba74;
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #111827;
+  --avelon-banner-accent: #fdba74;
+  --avelon-tile-1-bg: #ffedd5;
+  --avelon-tile-1-fg: #c2410c;
+  --avelon-tile-2-bg: #fef3c7;
+  --avelon-tile-2-fg: #92400e;
+  --avelon-tile-3-bg: #ffe4e6;
+  --avelon-tile-3-fg: #be123c;
+  --avelon-tile-4-bg: #e7e5e4;
+  --avelon-tile-4-fg: #292524;
+}
+.dark[data-color="saffron"] {
+  --avelon-canvas: #12100d;
+  --avelon-outer-bg: #0a0907;
+  --avelon-surface: #1b1713;
+  --avelon-border: #2e261f;
+  --avelon-accent: #fb923c;
+  --avelon-accent-hover: #f97316;
+  --avelon-accent-soft: rgba(251, 146, 60, 0.14);
+  --avelon-accent-border: rgba(251, 146, 60, 0.34);
+  --avelon-accent-fg: #1c0f06;
+  --avelon-banner-bg: #2a180c;
+  --avelon-banner-accent: #fdba74;
+  --avelon-tile-1-bg: rgba(234, 88, 12, 0.22);
+  --avelon-tile-1-fg: #fdba74;
+  --avelon-tile-2-bg: rgba(217, 119, 6, 0.2);
+  --avelon-tile-2-fg: #fcd34d;
+  --avelon-tile-3-bg: rgba(225, 29, 72, 0.2);
+  --avelon-tile-3-fg: #fda4af;
+  --avelon-tile-4-bg: rgba(120, 113, 108, 0.24);
+  --avelon-tile-4-fg: #e7e5e4;
+}
+
+/* 02. CRIMSON SOVEREIGN (Matched from attached app screenshot) */
+:root[data-color="crimson"] {
+  --avelon-canvas: #faf6f5;
+  --avelon-outer-bg: #efe7e5;
+  --avelon-surface: #ffffff;
+  --avelon-border: #e9dddb;
+  --avelon-accent: #7c0b23;
+  --avelon-accent-hover: #5e081a;
+  --avelon-accent-soft: #f5eceb;
+  --avelon-accent-border: #dcc3c5;
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #420714;
+  --avelon-banner-accent: #f4c7ce;
+  --avelon-tile-1-bg: #f5e6e8;
+  --avelon-tile-1-fg: #7c0b23;
+  --avelon-tile-2-bg: #f3ece4;
+  --avelon-tile-2-fg: #7b6248;
+  --avelon-tile-3-bg: #f7ecee;
+  --avelon-tile-3-fg: #8f1d35;
+  --avelon-tile-4-bg: #efecea;
+  --avelon-tile-4-fg: #4a3f3a;
+}
+.dark[data-color="crimson"] {
+  --avelon-canvas: #120b0d;
+  --avelon-outer-bg: #090506;
+  --avelon-surface: #1d1215;
+  --avelon-border: #332025;
+  --avelon-accent: #e14968;
+  --avelon-accent-hover: #cc3554;
+  --avelon-accent-soft: rgba(225, 73, 104, 0.16);
+  --avelon-accent-border: rgba(225, 73, 104, 0.34);
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #3b0815;
+  --avelon-banner-accent: #f9b4c1;
+  --avelon-tile-1-bg: rgba(190, 24, 60, 0.24);
+  --avelon-tile-1-fg: #fda4b6;
+  --avelon-tile-2-bg: rgba(161, 128, 95, 0.22);
+  --avelon-tile-2-fg: #e7d3be;
+  --avelon-tile-3-bg: rgba(159, 18, 57, 0.25);
+  --avelon-tile-3-fg: #fbc2cd;
+  --avelon-tile-4-bg: rgba(120, 100, 96, 0.24);
+  --avelon-tile-4-fg: #e8dedc;
+}
+
+/* 03. PEACOCK TEAL */
+:root[data-color="peacock"] {
+  --avelon-canvas: #f4f8f8;
+  --avelon-outer-bg: #e3eceb;
+  --avelon-surface: #ffffff;
+  --avelon-border: #d5e5e3;
+  --avelon-accent: #0f766e;
+  --avelon-accent-hover: #115e59;
+  --avelon-accent-soft: #e6f5f3;
+  --avelon-accent-border: #99d8d1;
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #0b2e2b;
+  --avelon-banner-accent: #99f6e4;
+  --avelon-tile-1-bg: #ccfbf1;
+  --avelon-tile-1-fg: #0f766e;
+  --avelon-tile-2-bg: #e0f2fe;
+  --avelon-tile-2-fg: #0369a1;
+  --avelon-tile-3-bg: #dcfce7;
+  --avelon-tile-3-fg: #15803d;
+  --avelon-tile-4-bg: #e2e8f0;
+  --avelon-tile-4-fg: #334155;
+}
+.dark[data-color="peacock"] {
+  --avelon-canvas: #091313;
+  --avelon-outer-bg: #040a0a;
+  --avelon-surface: #112020;
+  --avelon-border: #1e3636;
+  --avelon-accent: #2dd4bf;
+  --avelon-accent-hover: #14b8a6;
+  --avelon-accent-soft: rgba(45, 212, 191, 0.14);
+  --avelon-accent-border: rgba(45, 212, 191, 0.34);
+  --avelon-accent-fg: #042421;
+  --avelon-banner-bg: #0e3531;
+  --avelon-banner-accent: #99f6e4;
+  --avelon-tile-1-bg: rgba(20, 184, 166, 0.2);
+  --avelon-tile-1-fg: #5eead4;
+  --avelon-tile-2-bg: rgba(14, 165, 233, 0.18);
+  --avelon-tile-2-fg: #7dd3fc;
+  --avelon-tile-3-bg: rgba(34, 197, 94, 0.18);
+  --avelon-tile-3-fg: #86efac;
+  --avelon-tile-4-bg: rgba(100, 116, 139, 0.24);
+  --avelon-tile-4-fg: #cbd5e1;
+}
+
+/* 04. ROYAL INDIGO */
+:root[data-color="indigo"] {
+  --avelon-canvas: #f5f6fb;
+  --avelon-outer-bg: #e5e8f3;
+  --avelon-surface: #ffffff;
+  --avelon-border: #dce0f0;
+  --avelon-accent: #3730a3;
+  --avelon-accent-hover: #312e81;
+  --avelon-accent-soft: #eceffe;
+  --avelon-accent-border: #c7d2fe;
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #1e1b4b;
+  --avelon-banner-accent: #c7d2fe;
+  --avelon-tile-1-bg: #e0e7ff;
+  --avelon-tile-1-fg: #3730a3;
+  --avelon-tile-2-bg: #dbeafe;
+  --avelon-tile-2-fg: #1d4ed8;
+  --avelon-tile-3-bg: #f3e8ff;
+  --avelon-tile-3-fg: #6b21a8;
+  --avelon-tile-4-bg: #e2e8f0;
+  --avelon-tile-4-fg: #334155;
+}
+.dark[data-color="indigo"] {
+  --avelon-canvas: #0b0d17;
+  --avelon-outer-bg: #05070d;
+  --avelon-surface: #14172a;
+  --avelon-border: #252b47;
+  --avelon-accent: #818cf8;
+  --avelon-accent-hover: #6366f1;
+  --avelon-accent-soft: rgba(129, 140, 248, 0.16);
+  --avelon-accent-border: rgba(129, 140, 248, 0.34);
+  --avelon-accent-fg: #0b0d1f;
+  --avelon-banner-bg: #232056;
+  --avelon-banner-accent: #c7d2fe;
+  --avelon-tile-1-bg: rgba(99, 102, 241, 0.22);
+  --avelon-tile-1-fg: #a5b4fc;
+  --avelon-tile-2-bg: rgba(59, 130, 246, 0.2);
+  --avelon-tile-2-fg: #93c5fd;
+  --avelon-tile-3-bg: rgba(168, 85, 247, 0.2);
+  --avelon-tile-3-fg: #d8b4fe;
+  --avelon-tile-4-bg: rgba(100, 116, 139, 0.24);
+  --avelon-tile-4-fg: #cbd5e1;
+}
+
+/* 05. FOREST BRONZE */
+:root[data-color="forest"] {
+  --avelon-canvas: #f6f8f5;
+  --avelon-outer-bg: #e6ece3;
+  --avelon-surface: #ffffff;
+  --avelon-border: #d8e2d9;
+  --avelon-accent: #14532d;
+  --avelon-accent-hover: #0e3d21;
+  --avelon-accent-soft: #e8f3ec;
+  --avelon-accent-border: #a7d4b6;
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #0f2b1a;
+  --avelon-banner-accent: #fde68a;
+  --avelon-tile-1-bg: #dcfce7;
+  --avelon-tile-1-fg: #14532d;
+  --avelon-tile-2-bg: #fef3c7;
+  --avelon-tile-2-fg: #92400e;
+  --avelon-tile-3-bg: #ecfccb;
+  --avelon-tile-3-fg: #3f6212;
+  --avelon-tile-4-bg: #e7e5e4;
+  --avelon-tile-4-fg: #44403c;
+}
+.dark[data-color="forest"] {
+  --avelon-canvas: #09120c;
+  --avelon-outer-bg: #040906;
+  --avelon-surface: #122017;
+  --avelon-border: #203728;
+  --avelon-accent: #4ade80;
+  --avelon-accent-hover: #22c55e;
+  --avelon-accent-soft: rgba(74, 222, 128, 0.14);
+  --avelon-accent-border: rgba(74, 222, 128, 0.34);
+  --avelon-accent-fg: #052611;
+  --avelon-banner-bg: #12331f;
+  --avelon-banner-accent: #fde68a;
+  --avelon-tile-1-bg: rgba(34, 197, 94, 0.2);
+  --avelon-tile-1-fg: #86efac;
+  --avelon-tile-2-bg: rgba(217, 119, 6, 0.22);
+  --avelon-tile-2-fg: #fcd34d;
+  --avelon-tile-3-bg: rgba(132, 204, 22, 0.18);
+  --avelon-tile-3-fg: #bef264;
+  --avelon-tile-4-bg: rgba(120, 113, 108, 0.24);
+  --avelon-tile-4-fg: #e7e5e4;
+}
+
+/* 06. MIDNIGHT PLUM */
+:root[data-color="plum"] {
+  --avelon-canvas: #f7f5fa;
+  --avelon-outer-bg: #eae4f2;
+  --avelon-surface: #ffffff;
+  --avelon-border: #e2daee;
+  --avelon-accent: #6d28d9;
+  --avelon-accent-hover: #5b21b6;
+  --avelon-accent-soft: #f1ecfb;
+  --avelon-accent-border: #d8c7f7;
+  --avelon-accent-fg: #ffffff;
+  --avelon-banner-bg: #2a124d;
+  --avelon-banner-accent: #ddd6fe;
+  --avelon-tile-1-bg: #ede9fe;
+  --avelon-tile-1-fg: #6d28d9;
+  --avelon-tile-2-bg: #fce7f3;
+  --avelon-tile-2-fg: #9d174d;
+  --avelon-tile-3-bg: #e0e7ff;
+  --avelon-tile-3-fg: #4338ca;
+  --avelon-tile-4-bg: #e5e7eb;
+  --avelon-tile-4-fg: #374151;
+}
+.dark[data-color="plum"] {
+  --avelon-canvas: #0f0a17;
+  --avelon-outer-bg: #08050d;
+  --avelon-surface: #1b1229;
+  --avelon-border: #2f2046;
+  --avelon-accent: #a78bfa;
+  --avelon-accent-hover: #8b5cf6;
+  --avelon-accent-soft: rgba(167, 139, 250, 0.16);
+  --avelon-accent-border: rgba(167, 139, 250, 0.34);
+  --avelon-accent-fg: #140826;
+  --avelon-banner-bg: #32165c;
+  --avelon-banner-accent: #ddd6fe;
+  --avelon-tile-1-bg: rgba(139, 92, 246, 0.24);
+  --avelon-tile-1-fg: #c4b5fd;
+  --avelon-tile-2-bg: rgba(219, 39, 119, 0.2);
+  --avelon-tile-2-fg: #f9a8d4;
+  --avelon-tile-3-bg: rgba(99, 102, 241, 0.2);
+  --avelon-tile-3-fg: #a5b4fc;
+  --avelon-tile-4-bg: rgba(113, 113, 122, 0.24);
+  --avelon-tile-4-fg: #e4e4e7;
+}
+
+html,
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-family: var(--avelon-display-font);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Dynamic Bharat Express Design System Utilities */
+.avelon-canvas {
+  background-color: var(--avelon-canvas);
+}
+.avelon-outer-bg {
+  background-color: var(--avelon-outer-bg);
+}
+.avelon-surface {
+  background-color: var(--avelon-surface);
+  border-color: var(--avelon-border);
+  border-radius: var(--avelon-card-radius);
+}
+.avelon-radius {
+  border-radius: var(--avelon-card-radius);
+}
+.avelon-btn-radius {
+  border-radius: var(--avelon-btn-radius);
+}
+.avelon-border {
+  border-color: var(--avelon-border);
+}
+.bg-accent {
+  background-color: var(--avelon-accent);
+  color: var(--avelon-accent-fg);
+}
+.bg-accent:hover {
+  background-color: var(--avelon-accent-hover);
+}
+.bg-accent-soft {
+  background-color: var(--avelon-accent-soft);
+}
+.text-accent {
+  color: var(--avelon-accent);
+}
+.border-accent {
+  border-color: var(--avelon-accent);
+}
+.border-accent-soft {
+  border-color: var(--avelon-accent-border);
+}
+.avelon-banner {
+  background-color: var(--avelon-banner-bg);
+  color: var(--avelon-banner-fg);
+}
+.avelon-banner-accent {
+  color: var(--avelon-banner-accent);
+}
+
+/* Enforce Bharat Express Tactile Radii */
+.rounded-2xl {
+  border-radius: 22px;
+}
+
+/* Smooth compositor-only entrance transitions */
+@keyframes avelonFadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes avelonPanelIn {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes avelonShimmer {
+  0% {
+    background-position: -220% 0;
+  }
+  100% {
+    background-position: 220% 0;
+  }
+}
+
+@keyframes avelonBannerSheen {
+  0%,
+  72% {
+    transform: translateX(-140%) skewX(-18deg);
+    opacity: 0;
+  }
+  80% {
+    opacity: 0.22;
+  }
+  96%,
+  100% {
+    transform: translateX(360%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+.avelon-enter {
+  animation: avelonFadeSlide var(--avelon-motion-duration) var(--avelon-ease) both;
+}
+
+.avelon-panel-enter {
+  animation: avelonPanelIn var(--avelon-motion-duration) var(--avelon-ease) both;
+}
+
+.avelon-dock-glass {
+  background-color: color-mix(in srgb, var(--avelon-surface) 90%, transparent);
+  border-color: var(--avelon-border);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow:
+    0 12px 32px -8px color-mix(in srgb, var(--avelon-accent) 18%, rgba(15, 23, 42, 0.22)),
+    0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.avelon-crest-glow {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--avelon-accent) 22%, transparent) 0%,
+    transparent 68%
+  );
+}
+
+.avelon-shimmer {
+  background-color: color-mix(in srgb, var(--avelon-border) 55%, var(--avelon-surface));
+  background-image: linear-gradient(
+    105deg,
+    transparent 20%,
+    color-mix(in srgb, var(--avelon-surface) 82%, white) 48%,
+    transparent 76%
+  );
+  background-size: 220% 100%;
+  animation: avelonShimmer 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.dark .avelon-shimmer {
+  background-color: color-mix(in srgb, var(--avelon-surface) 85%, #000000);
+  background-image: linear-gradient(
+    105deg,
+    transparent 20%,
+    color-mix(in srgb, var(--avelon-accent) 18%, var(--avelon-surface)) 48%,
+    transparent 76%
+  );
+}
+
+.avelon-banner-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.avelon-banner-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 34%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: avelonBannerSheen 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+:root[data-motion="reduced"] .avelon-enter,
+:root[data-motion="reduced"] .avelon-panel-enter,
+:root[data-motion="reduced"] .avelon-shimmer,
+:root[data-motion="reduced"] .avelon-banner-sheen::after,
+:root[data-motion="reduced"] * {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avelon-enter,
+  .avelon-panel-enter,
+  .avelon-shimmer,
+  .avelon-banner-sheen::after,
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Crisp A4 Printing Rules for Fee Receipt & Acknowledgement */
+@media print {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .avelon-outer-bg,
+  .avelon-canvas {
+    background: #ffffff !important;
+    min-height: 0 !important;
+    height: auto !important;
+  }
+}

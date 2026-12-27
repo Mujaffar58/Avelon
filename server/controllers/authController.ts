@@ -1,0 +1,192 @@
+import type { Response } from 'express';
+import {
+  clearScopedSessionCookies,
+  findActiveSession,
+  isSameOriginMutation,
+  roleToScope,
+  setScopedSessionCookie,
+} from '../middleware/auth.js';
+import { logAudit, sessionsStore } from '../repositories/store.js';
+import {
+  applyAsPartner,
+  claimFirstRunAdmin,
+  exportUserPrivacyData,
+  getAdminSetupStatus,
+  loginAdminWithPasscode,
+  loginWithPassword,
+  registerCustomer,
+  serializeUser,
+  setupUserMpin,
+  verifyUserMpin,
+} from '../services/authService.js';
+import type { AuthedRequest, SessionScope } from '../types/index.js';
+
+export function handleAdminStatus(_req: AuthedRequest, res: Response) {
+  return res.json(getAdminSetupStatus());
+}
+
+export function handleAdminClaim(req: AuthedRequest, res: Response) {
+  const result = claimFirstRunAdmin(req.body || {}, req);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  setScopedSessionCookie(res, req, result.user.role, result.rawToken);
+  return res.status(201).json({ user: serializeUser(result.user), token: result.rawToken });
+}
+
+export function handleAdminPasscodeLogin(req: AuthedRequest, res: Response) {
+  const result = loginAdminWithPasscode(String(req.body?.passcode || ''), req);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  setScopedSessionCookie(res, req, result.user.role, result.rawToken);
+  return res.json({ user: serializeUser(result.user), token: result.rawToken });
+}
+
+export function handleRegister(req: AuthedRequest, res: Response) {
+  const result = registerCustomer(req.body || {}, req);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  setScopedSessionCookie(res, req, result.user.role, result.rawToken);
+  return res.status(201).json({ user: serializeUser(result.user), token: result.rawToken });
+}
+
+export function handlePartnerApply(req: AuthedRequest, res: Response) {
+  const result = applyAsPartner(req.body || {}, req);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  setScopedSessionCookie(res, req, result.user.role, result.rawToken);
+  return res.status(201).json({ user: serializeUser(result.user), token: result.rawToken });
+}
+
+export function handleLogin(req: AuthedRequest, res: Response) {
+  const result = loginWithPassword(
+    String(req.body?.email || ''),
+    String(req.body?.password || ''),
+    req
+  );
+  if (!result.ok) {
+    return res.status(result.status).json({
+      error: result.error,
+      attemptsRemaining: result.attemptsRemaining,
+      retryAfterSeconds: result.retryAfterSeconds,
+    });
+  }
+  setScopedSessionCookie(res, req, result.user.role, result.rawToken);
+  return res.json({ user: serializeUser(result.user), token: result.rawToken });
+}
+
+export function handleLogout(req: AuthedRequest, res: Response) {
+  const active = findActiveSession(req);
+  if (active && active.viaCookie && !isSameOriginMutation(req)) {
+    return res.status(403).json({ error: 'Cross-origin logout blocked.' });
+  }
+  let scope: SessionScope | undefined;
+  if (active) {
+    active.session.revoked = true;
+    scope = roleToScope(active.user.role);
+  }
+  clearScopedSessionCookies(res, req, scope);
+  return res.json({ ok: true });
+}
+
+export function handleMe(req: AuthedRequest, res: Response) {
+  return res.json({ user: serializeUser(req.user!) });
+}
+
+export function handleMpinSetup(req: AuthedRequest, res: Response) {
+  const result = setupUserMpin(
+    req.user!,
+    String(req.body?.mpin || '').trim(),
+    typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined
+  );
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ user: serializeUser(req.user!) });
+}
+
+export function handleMpinVerify(req: AuthedRequest, res: Response) {
+  const result = verifyUserMpin(req.user!, String(req.body?.mpin || '').trim());
+  if (!result.ok) {
+    if (result.forceLogout) {
+      clearScopedSessionCookies(res, req, roleToScope(req.user!.role));
+    }
+    return res.status(result.status).json({
+      error: result.error,
+      attemptsRemaining: result.attemptsRemaining,
+      forceLogout: result.forceLogout,
+    });
+  }
+  return res.json({ ok: true, unlocked: true, user: serializeUser(req.user!) });
+}
+
+export function handleListSessions(req: AuthedRequest, res: Response) {
+  const sessions = Array.from(sessionsStore.values())
+    .filter((s) => s.userId === req.user!.id && !s.revoked)
+    .map((s) => ({
+      id: s.id,
+      deviceLabel: s.deviceLabel,
+      regionLabel: s.regionLabel,
+      createdAt: s.createdAt,
+      lastActiveAt: s.lastActiveAt,
+      isCurrent: s.id === req.session?.id,
+    }));
+  return res.json({ sessions });
+}
+
+export function handleRevokeSession(req: AuthedRequest, res: Response) {
+  const sessionId = String(req.params.id || '');
+  const s = sessionsStore.get(sessionId);
+  if (!s || s.userId !== req.user!.id) {
+    return res.status(404).json({ error: 'Session not found.' });
+  }
+  s.revoked = true;
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'session_revoked',
+    targetSummary: `Session ${sessionId} revoked`,
+    outcome: 'success',
+  });
+  return res.json({ ok: true, revokedCurrent: s.id === req.session?.id });
+}
+
+export function handleRevokeOtherSessions(req: AuthedRequest, res: Response) {
+  let count = 0;
+  for (const s of sessionsStore.values()) {
+    if (s.userId === req.user!.id && s.id !== req.session?.id && !s.revoked) {
+      s.revoked = true;
+      count += 1;
+    }
+  }
+  return res.json({ ok: true, revokedCount: count });
+}
+
+export function handlePrivacyExport(req: AuthedRequest, res: Response) {
+  return res.json(exportUserPrivacyData(req.user!));
+}
+
+export function handlePrivacyDeleteRequest(req: AuthedRequest, res: Response) {
+  const reason = String(req.body?.reason || 'User requested DPDP deletion').slice(0, 300);
+  req.user!.status = 'deletion_requested';
+  req.user!.consent.deletionRequestedAt = new Date().toISOString();
+  req.user!.consent.deletionReason = reason;
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'deletion_requested',
+    targetSummary: 'DPDP account deletion scheduled',
+    outcome: 'warning',
+  });
+  return res.json({ user: serializeUser(req.user!) });
+}
+
+export function handlePrivacyCancelDeletion(req: AuthedRequest, res: Response) {
+  req.user!.status = 'active';
+  delete req.user!.consent.deletionRequestedAt;
+  delete req.user!.consent.deletionReason;
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'deletion_cancelled',
+    targetSummary: 'DPDP account deletion cancelled',
+    outcome: 'success',
+  });
+  return res.json({ user: serializeUser(req.user!) });
+}

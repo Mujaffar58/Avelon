@@ -1,0 +1,76 @@
+import {
+  Award,
+  Baby,
+  Banknote,
+  Briefcase,
+  Building,
+  Building2,
+  Car,
+  Coins,
+  CreditCard,
+  FileBadge2,
+  FileCheck2,
+  FileSpreadsheet,
+  FileText,
+  Fingerprint,
+  Globe,
+  GraduationCap,
+  Heart,
+  HeartHandshake,
+  HeartPulse,
+  KeyRound,
+  Landmark,
+  MapPin,
+  ReceiptText,
+  ScrollText,
+  ShieldCheck,
+  Store,
+  Truck,
+  Utensils,
+  Vote,
+  Wallet,
+  Zap,
+} from 'lucide-react';
+
+const ICON_MAP = {
+  Award,
+  Baby,
+  Banknote,
+  Briefcase,
+  Building,
+  Building2,
+  Car,
+  Coins,
+  CreditCard,
+  FileBadge2,
+  FileCheck2,
+  FileSpreadsheet,
+  FileText,
+  Fingerprint,
+  Globe,
+  GraduationCap,
+  Heart,
+  HeartHandshake,
+  HeartPulse,
+  KeyRound,
+  Landmark,
+  MapPin,
+  ReceiptText,
+  ScrollText,
+  ShieldCheck,
+  Store,
+  Truck,
+  Utensils,
+  Vote,
+  Wallet,
+  Zap,
+} as const;
+
+export const AVAILABLE_CATEGORY_ICONS = Object.keys(ICON_MAP) as (keyof typeof ICON_MAP)[];
+
+export function getCatalogueIcon(iconName?: string) {
+  if (iconName && iconName in ICON_MAP) {
+    return ICON_MAP[iconName as keyof typeof ICON_MAP];
+  }
+  return FileText;
+}

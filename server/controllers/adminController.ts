@@ -1,0 +1,279 @@
+import crypto from 'crypto';
+import type { Response } from 'express';
+import { getOptionalUser } from '../middleware/auth.js';
+import {
+  applicationsStore,
+  auditLogStore,
+  logAudit,
+  notificationsStore,
+  pushNotification,
+  runtimeState,
+  ticketsStore,
+  usersStore,
+} from '../repositories/store.js';
+import { computeAdminAnalytics } from '../services/adminOpsService.js';
+import { decidePartnerApplicant, serializeUser } from '../services/authService.js';
+import type { AuthedRequest, ServerSupportTicket } from '../types/index.js';
+import { buildPayoutRow, displayDate, formatTimeAgo } from '../utils/formatting.js';
+import { VALID_TICKET_CATEGORIES } from '../validators/index.js';
+
+export function handleAdminAudit(_req: AuthedRequest, res: Response) {
+  return res.json({ events: auditLogStore.slice(0, 120) });
+}
+
+export function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
+  const action = String(req.body?.action || 'status_updated').slice(0, 48);
+  const summary = String(req.body?.targetSummary || '').slice(0, 180);
+  if (!summary) return res.status(400).json({ error: 'targetSummary is required.' });
+  const event = logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: action as typeof auditLogStore[number]['action'],
+    targetSummary: summary,
+    outcome: 'success',
+  });
+  return res.status(201).json({ event });
+}
+
+export function handleAdminListPartners(_req: AuthedRequest, res: Response) {
+  const partners = Array.from(usersStore.values())
+    .filter((u) => u.partnerDetails || u.role === 'partner' || u.role === 'partner_pending')
+    .map(serializeUser);
+  return res.json({ partners });
+}
+
+export function handleAdminPartnerDecision(req: AuthedRequest, res: Response) {
+  const decision = req.body?.decision === 'approve' ? 'approve' : 'reject';
+  const result = decidePartnerApplicant(req.user!, String(req.params.userId || ''), decision);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  return res.json({ partner: result.partner });
+}
+
+export function handleAdminAnalytics(_req: AuthedRequest, res: Response) {
+  return res.json(computeAdminAnalytics());
+}
+
+export function handleUpdateCommissionRate(req: AuthedRequest, res: Response) {
+  const rate = Number(req.body?.commissionRatePercent);
+  if (!Number.isFinite(rate) || rate < 10 || rate > 90) {
+    return res.status(400).json({ error: 'Commission rate must be between 10% and 90%.' });
+  }
+  runtimeState.commissionRatePercent = Math.round(rate);
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: 'admin',
+    action: 'commission_updated',
+    targetSummary: `Partner share updated to ${runtimeState.commissionRatePercent}%`,
+    outcome: 'success',
+  });
+  return res.json({ commissionRatePercent: runtimeState.commissionRatePercent });
+}
+
+export function handleSettlePayout(req: AuthedRequest, res: Response) {
+  const app = applicationsStore.get(String(req.params.id || ''));
+  if (!app) return res.status(404).json({ error: 'Application not found.' });
+  if (!app.assignedPartnerUserId) {
+    return res.status(400).json({ error: 'No partner is assigned to this request.' });
+  }
+  app.payoutStatus = 'settled';
+  app.settledAt = displayDate();
+  pushNotification({
+    recipientScope: `user:${app.assignedPartnerUserId}`,
+    kind: 'payout',
+    title: `Payout settled · ${app.id}`,
+    message: `Partner commission marked settled on ${app.settledAt}.`,
+    targetScreen: 'partner',
+  });
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: 'admin',
+    action: 'payout_settled',
+    targetSummary: `${app.id} payout settled`,
+    outcome: 'success',
+  });
+  return res.json({ row: buildPayoutRow(app, runtimeState.commissionRatePercent) });
+}
+
+export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
+  const rows = Array.from(applicationsStore.values())
+    .filter(
+      (a) =>
+        req.user!.role === 'admin'
+          ? Boolean(a.assignedPartnerUserId)
+          : a.assignedPartnerUserId === req.user!.id
+    )
+    .map((a) => buildPayoutRow(a, runtimeState.commissionRatePercent));
+  const settledTotal = rows
+    .filter((r) => r.payoutStatus === 'settled')
+    .reduce((sum, r) => sum + r.partnerShare, 0);
+  const pendingTotal = rows
+    .filter((r) => r.payoutStatus !== 'settled')
+    .reduce((sum, r) => sum + r.partnerShare, 0);
+  return res.json({
+    commissionRatePercent: runtimeState.commissionRatePercent,
+    settledTotal,
+    pendingTotal,
+    rows,
+  });
+}
+
+function getNotificationViewer(req: AuthedRequest) {
+  const user = getOptionalUser(req);
+  if (!user) return { viewerKey: 'anonymous', role: 'anonymous' };
+  return { viewerKey: user.id, role: user.role };
+}
+
+export function handleListNotifications(req: AuthedRequest, res: Response) {
+  const { viewerKey, role } = getNotificationViewer(req);
+  if (viewerKey === 'anonymous') {
+    return res.json({ notifications: [], unreadCount: 0 });
+  }
+  const visible = notificationsStore
+    .filter((n) => {
+      if (n.recipientScope === 'all') return true;
+      if (n.recipientScope === 'role:admin' && role === 'admin') return true;
+      if (n.recipientScope === 'role:partner' && (role === 'partner' || role === 'admin')) return true;
+      if (n.recipientScope === `user:${viewerKey}`) return true;
+      return false;
+    })
+    .slice(0, 50)
+    .map((n) => ({
+      id: n.id,
+      kind: n.kind,
+      title: n.title,
+      message: n.message,
+      targetScreen: n.targetScreen,
+      timestamp: n.timestamp,
+      read: n.readBy.has(viewerKey),
+    }));
+  const unreadCount = visible.filter((n) => !n.read).length;
+  return res.json({ notifications: visible, unreadCount });
+}
+
+export function handleMarkNotificationRead(req: AuthedRequest, res: Response) {
+  const n = notificationsStore.find((item) => item.id === req.params.id);
+  if (n) n.readBy.add(req.user!.id);
+  return res.json({ ok: true });
+}
+
+export function handleMarkAllNotificationsRead(req: AuthedRequest, res: Response) {
+  for (const n of notificationsStore) {
+    n.readBy.add(req.user!.id);
+  }
+  return res.json({ ok: true });
+}
+
+export function handleListTickets(req: AuthedRequest, res: Response) {
+  const mine = Array.from(ticketsStore.values()).filter((t) => t.ownerId === req.user!.id);
+  return res.json({ tickets: mine });
+}
+
+export function handleCreateTicket(req: AuthedRequest, res: Response) {
+  const subject = String(req.body?.subject || '').trim().slice(0, 140);
+  const message = String(req.body?.message || '').trim().slice(0, 1500);
+  const categoryRaw = String(req.body?.category || 'Other');
+  const category = (
+    VALID_TICKET_CATEGORIES.has(categoryRaw) ? categoryRaw : 'Other'
+  ) as ServerSupportTicket['category'];
+  if (subject.length < 3 || message.length < 5) {
+    return res.status(400).json({ error: 'Please provide a clear subject and message.' });
+  }
+  const now = formatTimeAgo(new Date());
+  const ticket: ServerSupportTicket = {
+    id: `TKT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+    ownerId: req.user!.id,
+    ownerName: req.user!.fullName,
+    ownerEmail: req.user!.email,
+    subject,
+    category,
+    relatedAppId:
+      typeof req.body?.relatedAppId === 'string'
+        ? req.body.relatedAppId.trim().slice(0, 64)
+        : undefined,
+    message,
+    status: 'Open',
+    createdAt: now,
+    updatedAt: now,
+  };
+  ticketsStore.set(ticket.id, ticket);
+  pushNotification({
+    recipientScope: 'role:admin',
+    kind: 'status',
+    title: `Support ticket · ${ticket.id}`,
+    message: `${subject} (${category})`,
+    targetScreen: 'admin',
+  });
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'ticket_created',
+    targetSummary: `${ticket.id} · ${category}`,
+    outcome: 'success',
+  });
+  return res.status(201).json({ ticket });
+}
+
+export function handleAdminListTickets(_req: AuthedRequest, res: Response) {
+  return res.json({ tickets: Array.from(ticketsStore.values()) });
+}
+
+export function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response) {
+  const ticket = ticketsStore.get(String(req.params.id || ''));
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+  const status = String(req.body?.status || '') as ServerSupportTicket['status'];
+  if (status !== 'Open' && status !== 'In Progress' && status !== 'Resolved') {
+    return res.status(400).json({ error: 'Invalid ticket status.' });
+  }
+  ticket.status = status;
+  if (typeof req.body?.adminReply === 'string') {
+    ticket.adminReply = req.body.adminReply.trim().slice(0, 600);
+  }
+  ticket.updatedAt = formatTimeAgo(new Date());
+  pushNotification({
+    recipientScope: `user:${ticket.ownerId}`,
+    kind: 'status',
+    title: `Ticket ${ticket.id} · ${status}`,
+    message: ticket.adminReply || `Your support ticket status changed to ${status}.`,
+    targetScreen: 'help',
+  });
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: 'admin',
+    action: 'ticket_updated',
+    targetSummary: `${ticket.id} -> ${status}`,
+    outcome: 'success',
+  });
+  return res.json({ ticket });
+}
+
+export function handleAdminBroadcast(req: AuthedRequest, res: Response) {
+  const title = String(req.body?.title || '').trim().slice(0, 140);
+  const message = String(req.body?.message || '').trim().slice(0, 400);
+  const audience = String(req.body?.audience || 'all');
+  if (title.length < 3 || message.length < 5) {
+    return res.status(400).json({ error: 'Broadcast title and message are required.' });
+  }
+  const recipientScope =
+    audience === 'partner' ? 'role:partner' : audience === 'admin' ? 'role:admin' : 'all';
+  const item = pushNotification({
+    recipientScope,
+    kind: 'status',
+    title,
+    message,
+    targetScreen: audience === 'partner' ? 'partner' : 'home',
+  });
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: 'admin',
+    action: 'broadcast_sent',
+    targetSummary: `${audience}: ${title}`,
+    outcome: 'success',
+  });
+  return res.status(201).json({ notificationId: item.id });
+}

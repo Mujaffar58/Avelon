@@ -1,0 +1,46 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Default deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn()
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        ('email' in request.auth.token && request.auth.token.email.lower() == 'mustufasumrah@gmail.com') ||
+        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isAllowedFile() {
+      return request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType in ['application/pdf', 'image/jpeg', 'image/png'];
+    }
+
+    // Strictly private per-user vault files (PDF/JPEG/PNG, max 5MB)
+    match /users/{userId}/vault/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow create, update: if isVerified() && request.auth.uid == userId && isAllowedFile();
+      allow delete: if isVerified() && (request.auth.uid == userId || isAdmin());
+    }
+
+    // Request supporting documents (owner, admin, or assigned partner via Firestore gate)
+    match /applications/{appId}/documents/{userId}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow create: if isVerified() && request.auth.uid == userId && isAllowedFile();
+      allow delete: if isAdmin();
+    }
+  }
+}

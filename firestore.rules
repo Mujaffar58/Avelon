@@ -1,0 +1,691 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isShortId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn()
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        ('email' in request.auth.token && request.auth.token.email.lower() == 'mustufasumrah@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isPartner() {
+      return isVerified() && exists(/databases/$(database)/documents/partners/$(request.auth.uid));
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptNumber(data, key, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= 0 && data[key] <= maxVal);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'fullName', 'email', 'language', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'email', 'phoneMasked', 'city', 'state', 'avatarUrl', 'language', 'role', 'hasPassword', 'passwordLinkedAt', 'hasMpin', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
+        && isOptString(data, 'phoneMasked', 32)
+        && isOptString(data, 'city', 80)
+        && isOptString(data, 'state', 80)
+        && isOptString(data, 'avatarUrl', 65000)
+        && data.language in ['en', 'hi']
+        && data.role in ['customer', 'partner', 'admin']
+        && isOptBool(data, 'hasPassword')
+        && isOptString(data, 'passwordLinkedAt', 64)
+        && isOptBool(data, 'hasMpin')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSecurityLock(data, uid) {
+      return data.keys().hasAll(['uid', 'mpinHash', 'failedAttempts', 'lockedUntilMs', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'mpinHash', 'failedAttempts', 'lockedUntilMs', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.mpinHash is string && data.mpinHash.size() >= 20 && data.mpinHash.size() <= 220
+        && data.mpinHash.matches('^pbkdf2\\$[0-9]+\\$[A-Za-z0-9+/=]+\\$[A-Za-z0-9+/=]+$')
+        && data.failedAttempts is number && data.failedAttempts >= 0 && data.failedAttempts <= 10
+        && data.lockedUntilMs is number && data.lockedUntilMs >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPanDraft(data, draftId, ownerUid) {
+      return data.keys().hasAll(['id', 'ownerId', 'serviceType', 'formType', 'applicantType', 'category', 'step', 'draftJson', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'serviceType', 'formType', 'applicantType', 'category', 'step', 'draftJson', 'updatedAt'])
+        && data.id is string && data.id == draftId && isShortId(data.id)
+        && data.ownerId is string && data.ownerId == ownerUid && isValidId(data.ownerId)
+        && data.serviceType in ['new', 'correction', 'reprint']
+        && data.formType in ['49A', '49AA', 'CSF', 'REPRINT']
+        && data.applicantType in ['indian_citizen', 'indian_entity', 'foreign_citizen', 'foreign_entity']
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 64
+        && data.step is number && data.step >= 0 && data.step <= 6
+        && data.draftJson is string && data.draftJson.size() <= 12000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidServiceDraft(data, draftId, ownerUid) {
+      return data.keys().hasAll(['id', 'ownerId', 'serviceModule', 'serviceId', 'optionId', 'step', 'draftJson', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'serviceModule', 'serviceId', 'optionId', 'optionLabel', 'step', 'draftJson', 'updatedAt'])
+        && data.id is string && data.id == draftId && isShortId(data.id)
+        && data.ownerId is string && data.ownerId == ownerUid && isValidId(data.ownerId)
+        && data.serviceModule is string && isShortId(data.serviceModule)
+        && data.serviceId is string && isShortId(data.serviceId)
+        && data.optionId is string && data.optionId.size() >= 1 && data.optionId.size() <= 80
+        && isOptString(data, 'optionLabel', 120)
+        && data.step is number && data.step >= 0 && data.step <= 7
+        && data.draftJson is string && data.draftJson.size() <= 16000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultDoc(data, docId, ownerUid) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'category', 'maskedValue', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'issuer', 'category', 'maskedValue', 'fileName', 'fileSizeBytes', 'mimeType', 'expiresAt', 'status', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == docId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == ownerUid && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && isOptString(data, 'issuer', 120)
+        && data.category in ['Identity', 'Tax', 'Vehicle', 'Business', 'Address']
+        && data.maskedValue is string && data.maskedValue.size() >= 1 && data.maskedValue.size() <= 64
+        && isOptString(data, 'fileName', 180)
+        && isOptNumber(data, 'fileSizeBytes', 10000000)
+        && isOptString(data, 'mimeType', 100)
+        && isOptString(data, 'expiresAt', 32)
+        && data.status in ['Verified', 'Pending Sync', 'Sample Preview']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppCore(data, appId) {
+      let keys = data.keys();
+      return keys.hasAll(['id', 'ownerId', 'serviceId', 'serviceTitle', 'categoryLabel', 'applicantName', 'govtFee', 'serviceFee', 'gstAmount', 'totalAmount', 'status', 'paymentStatus', 'escalated', 'createdAt', 'updatedAt'])
+        && keys.hasOnly([
+          'id', 'ownerId', 'serviceId', 'serviceTitle', 'categoryLabel', 'applicantName',
+          'mobileMasked', 'email', 'stateCity', 'idReferenceMasked',
+          'govtFee', 'serviceFee', 'gstAmount', 'totalAmount',
+          'status', 'paymentStatus', 'paymentMode', 'upiRefMasked',
+          'assignedTo', 'assignedTeamType', 'assignedPartnerUserId',
+          'actionRequiredDocLabel', 'notes', 'submittedAt', 'documents',
+          'payoutStatus', 'settledAt', 'escalated', 'escalationReason',
+          'panServiceType', 'panFormType', 'panApplicantType', 'panCategory',
+          'panProcessingMethod', 'panDispatchMode', 'panAckNumber',
+          'adminRemarks', 'correctionRequestNote', 'ackDocName', 'finalPanDocName',
+          'panDetailsJson',
+          'serviceModule', 'serviceOption', 'serviceRoute',
+          'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == appId && isShortId(data.id)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.serviceId is string && isValidId(data.serviceId) && data.serviceId.size() <= 80
+        && data.serviceTitle is string && data.serviceTitle.size() >= 1 && data.serviceTitle.size() <= 140
+        && data.categoryLabel is string && data.categoryLabel.size() >= 1 && data.categoryLabel.size() <= 80
+        && data.applicantName is string && data.applicantName.size() >= 1 && data.applicantName.size() <= 120
+        && data.govtFee is number && data.govtFee >= 0 && data.govtFee <= 500000
+        && data.serviceFee is number && data.serviceFee >= 0 && data.serviceFee <= 500000
+        && data.gstAmount is number && data.gstAmount >= 0 && data.gstAmount <= 100000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 1100000
+        && data.totalAmount >= data.govtFee + data.serviceFee + data.gstAmount - 1
+        && data.totalAmount <= data.govtFee + data.serviceFee + data.gstAmount + 1
+        && data.status in [
+          'Draft', 'Eligibility Review', 'Payment Pending',
+          'Submitted', 'Submitted to AVELON', 'Under Review',
+          'Documents Required', 'Correction Required',
+          'Ready for Official Submission', 'Approved for Processing', 'Processing',
+          'Submitted to Protean / Authorized Provider', 'Submitted to Authority / Partner',
+          'Appointment / Visit Required', 'Authority Processing',
+          'PAN Allotted', 'Approved / Issued / Updated', 'Completed',
+          'Rejected', 'Cancelled', 'Refund Pending', 'Refunded',
+          'Admin Verified', 'Assigned', 'In Review', 'Action Required'
+        ]
+        && data.paymentStatus in ['sandbox_confirmed', 'upi_pending_verify', 'verified', 'initiated', 'pending', 'successful', 'failed', 'cancelled', 'refund_initiated', 'refund_completed']
+        && data.escalated is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppOptionals(data) {
+      return isOptString(data, 'mobileMasked', 32)
+        && isOptString(data, 'email', 180)
+        && isOptString(data, 'stateCity', 120)
+        && isOptString(data, 'idReferenceMasked', 64)
+        && isOptString(data, 'paymentMode', 120)
+        && isOptString(data, 'upiRefMasked', 64)
+        && isOptString(data, 'assignedTo', 120)
+        && isOptString(data, 'assignedTeamType', 80)
+        && isOptString(data, 'assignedPartnerUserId', 128)
+        && isOptString(data, 'actionRequiredDocLabel', 140)
+        && isOptString(data, 'notes', 600)
+        && isOptString(data, 'submittedAt', 64)
+        && (!('documents' in data) || (data.documents is list && data.documents.size() <= 15))
+        && (!('payoutStatus' in data) || data.payoutStatus in ['not_applicable', 'pending', 'on_hold', 'settled'])
+        && isOptString(data, 'settledAt', 64)
+        && isOptString(data, 'escalationReason', 300)
+        && (!('panServiceType' in data) || data.panServiceType in ['new', 'correction', 'reprint'])
+        && (!('panFormType' in data) || data.panFormType in ['49A', '49AA', 'CSF', 'REPRINT'])
+        && (!('panApplicantType' in data) || data.panApplicantType in ['indian_citizen', 'indian_entity', 'foreign_citizen', 'foreign_entity'])
+        && isOptString(data, 'panCategory', 64)
+        && (!('panProcessingMethod' in data) || data.panProcessingMethod in ['basic', 'integrated'])
+        && (!('panDispatchMode' in data) || data.panDispatchMode in ['india', 'foreign', 'epan'])
+        && isOptString(data, 'panAckNumber', 64)
+        && isOptString(data, 'adminRemarks', 1000)
+        && isOptString(data, 'correctionRequestNote', 500)
+        && isOptString(data, 'ackDocName', 200)
+        && isOptString(data, 'finalPanDocName', 200)
+        && isOptString(data, 'panDetailsJson', 8000)
+        && (!('serviceModule' in data) || (data.serviceModule is string && isShortId(data.serviceModule)))
+        && isOptString(data, 'serviceOption', 80)
+        && (!('serviceRoute' in data) || data.serviceRoute in ['self_service', 'assisted', 'centre_visit', 'partner'])
+        && isOptString(data, 'officialRefNumber', 80)
+        && isOptString(data, 'appointmentDetails', 300)
+        && isOptString(data, 'serviceDetailsJson', 10000);
+    }
+
+    function isValidApplication(data, appId) {
+      return isValidAppCore(data, appId) && isValidAppOptionals(data);
+    }
+
+    function canCreateApplication(data, appId) {
+      return isSignedIn()
+        && isShortId(appId)
+        && data.keys().hasAll(['id', 'ownerId', 'serviceId', 'serviceTitle', 'categoryLabel', 'applicantName', 'govtFee', 'serviceFee', 'gstAmount', 'totalAmount', 'status', 'paymentStatus', 'escalated', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'serviceId', 'serviceTitle', 'categoryLabel', 'applicantName',
+          'mobileMasked', 'email', 'stateCity', 'idReferenceMasked',
+          'govtFee', 'serviceFee', 'gstAmount', 'totalAmount',
+          'status', 'paymentStatus', 'paymentMode', 'upiRefMasked',
+          'assignedTo', 'assignedTeamType', 'assignedPartnerUserId',
+          'actionRequiredDocLabel', 'notes', 'submittedAt', 'documents',
+          'payoutStatus', 'settledAt', 'escalated', 'escalationReason',
+          'panServiceType', 'panFormType', 'panApplicantType', 'panCategory',
+          'panProcessingMethod', 'panDispatchMode', 'panAckNumber',
+          'adminRemarks', 'correctionRequestNote', 'ackDocName', 'finalPanDocName',
+          'panDetailsJson',
+          'serviceModule', 'serviceOption', 'serviceRoute',
+          'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == appId
+        && data.ownerId == request.auth.uid
+        && data.status == 'Submitted'
+        && data.escalated == false
+        && !('assignedPartnerUserId' in data)
+        && !('adminRemarks' in data)
+        && (!('payoutStatus' in data) || data.payoutStatus == 'not_applicable')
+        && data.paymentStatus in ['sandbox_confirmed', 'upi_pending_verify', 'verified', 'initiated', 'pending', 'successful', 'failed', 'cancelled', 'refund_initiated', 'refund_completed']
+        && (!(data.paymentStatus in ['verified', 'successful', 'refund_completed']) || isAdmin())
+        && data.serviceId is string && isValidId(data.serviceId) && data.serviceId.size() <= 80
+        && data.serviceTitle is string && data.serviceTitle.size() >= 1 && data.serviceTitle.size() <= 140
+        && data.categoryLabel is string && data.categoryLabel.size() >= 1 && data.categoryLabel.size() <= 80
+        && data.applicantName is string && data.applicantName.size() >= 1 && data.applicantName.size() <= 120
+        && data.govtFee is number && data.govtFee >= 0 && data.govtFee <= 500000
+        && data.serviceFee is number && data.serviceFee >= 0 && data.serviceFee <= 500000
+        && data.gstAmount is number && data.gstAmount >= 0 && data.gstAmount <= 100000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 1100000
+        && data.totalAmount >= data.govtFee + data.serviceFee + data.gstAmount - 1
+        && data.totalAmount <= data.govtFee + data.serviceFee + data.gstAmount + 1
+        && (!('documents' in data) || (data.documents is list && data.documents.size() <= 15))
+        && (!('serviceModule' in data) || (data.serviceModule is string && isShortId(data.serviceModule)))
+        && (!('serviceRoute' in data) || data.serviceRoute in ['self_service', 'assisted', 'centre_visit', 'partner'])
+        && isOptString(data, 'notes', 600)
+        && isOptString(data, 'serviceDetailsJson', 10000)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAppMessage(data, appId, msgId) {
+      return data.keys().hasAll(['id', 'applicationId', 'senderId', 'senderName', 'senderRole', 'body', 'createdAt'])
+        && data.keys().hasOnly(['id', 'applicationId', 'senderId', 'senderName', 'senderRole', 'body', 'createdAt'])
+        && data.id is string && data.id == msgId && isValidId(data.id)
+        && data.applicationId is string && data.applicationId == appId && isShortId(data.applicationId)
+        && data.senderId is string && data.senderId == request.auth.uid && isValidId(data.senderId)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && data.senderRole in ['customer', 'partner', 'admin']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data, notifId, ownerUid) {
+      return data.keys().hasAll(['id', 'ownerId', 'kind', 'title', 'message', 'targetScreen', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'kind', 'title', 'message', 'targetScreen', 'read', 'createdAt'])
+        && data.id is string && data.id == notifId && isValidId(data.id)
+        && data.ownerId is string && data.ownerId == ownerUid && isValidId(data.ownerId)
+        && data.kind in ['status', 'action_required', 'payment', 'assignment', 'partner', 'payout', 'message', 'escalation']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 400
+        && data.targetScreen in ['home', 'services', 'applications', 'profile', 'admin', 'partner', 'help']
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSupportTicket(data, ticketId) {
+      return data.keys().hasAll(['id', 'ownerId', 'subject', 'category', 'message', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'subject', 'category', 'relatedAppId', 'message', 'status', 'adminReply', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == ticketId && isShortId(data.id)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 140
+        && data.category in ['Application', 'Payment', 'Document Vault', 'Account', 'Other']
+        && isOptString(data, 'relatedAppId', 64)
+        && data.message is string && data.message.size() >= 5 && data.message.size() <= 1500
+        && data.status in ['Open', 'In Progress', 'Resolved']
+        && isOptString(data, 'adminReply', 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogueDoc(data, docId) {
+      return data.keys().hasAll(['id', 'version', 'catalogueJson', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'version', 'catalogueJson', 'updatedBy', 'updatedAt'])
+        && data.id is string && data.id == docId && isShortId(data.id)
+        && data.version is number && data.version == 2
+        && data.catalogueJson is string && data.catalogueJson.size() >= 2 && data.catalogueJson.size() <= 900000
+        && isOptString(data, 'updatedBy', 180)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentLedger(data, paymentId) {
+      return data.keys().hasAll(['id', 'ownerId', 'applicationId', 'mode', 'status', 'amountPaise', 'currency', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'applicationId', 'orderId', 'paymentId', 'mode', 'status', 'amountPaise', 'currency', 'receipt', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == paymentId && isShortId(data.id)
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.applicationId is string && isShortId(data.applicationId)
+        && isOptString(data, 'orderId', 80)
+        && isOptString(data, 'paymentId', 80)
+        && data.mode in ['test', 'live', 'manual_upi']
+        && data.status in ['initiated', 'pending', 'successful', 'failed', 'cancelled', 'refund_initiated', 'refund_completed']
+        && data.amountPaise is number && data.amountPaise >= 0 && data.amountPaise <= 110000000
+        && data.currency == 'INR'
+        && isOptString(data, 'receipt', 80)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayoutLedger(data, payoutId) {
+      return data.keys().hasAll(['id', 'applicationId', 'partnerId', 'partnerShare', 'commissionRatePercent', 'status', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'applicationId', 'partnerId', 'partnerShare', 'commissionRatePercent', 'status', 'referenceNote', 'settledAt', 'updatedAt'])
+        && data.id is string && data.id == payoutId && isShortId(data.id)
+        && data.applicationId is string && isShortId(data.applicationId)
+        && data.partnerId is string && isValidId(data.partnerId)
+        && data.partnerShare is number && data.partnerShare >= 0 && data.partnerShare <= 500000
+        && data.commissionRatePercent is number && data.commissionRatePercent >= 10 && data.commissionRatePercent <= 90
+        && data.status in ['on_hold', 'pending', 'settled']
+        && isOptString(data, 'referenceNote', 200)
+        && isOptString(data, 'settledAt', 64)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'actorId', 'actorLabel', 'action', 'targetSummary', 'outcome', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorLabel', 'action', 'targetSummary', 'outcome', 'createdAt'])
+        && data.id is string && data.id == logId && isShortId(data.id)
+        && data.actorId is string && isValidId(data.actorId)
+        && data.actorLabel is string && data.actorLabel.size() <= 120
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && data.targetSummary is string && data.targetSummary.size() >= 1 && data.targetSummary.size() <= 240
+        && data.outcome in ['success', 'blocked', 'warning']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRoleMarker(data, uid) {
+      return data.keys().hasAll(['uid', 'active'])
+        && data.keys().hasOnly(['uid', 'active'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.active is bool;
+    }
+
+    // ---- Role marker collections ----
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list, write: if false;
+    }
+
+    match /partners/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(userId) && isValidRoleMarker(incoming(), userId);
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // ---- Permanent Dynamic Service Catalogue ----
+    match /catalogue/{docId} {
+      allow get: if docId == 'current';
+      allow list: if false;
+      allow create, update: if isAdmin() && docId == 'current'
+        && isValidCatalogueDoc(incoming(), docId)
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && docId == 'current';
+    }
+
+    // ---- Verified Payment Ledger (Customers can never mark payment verified) ----
+    match /payments/{paymentId} {
+      allow get: if isShortId(paymentId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() && isShortId(paymentId)
+        && isValidPaymentLedger(incoming(), paymentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isShortId(paymentId)
+        && isValidPaymentLedger(incoming(), paymentId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // ---- Partner Payout Settlement Ledger ----
+    match /payouts/{payoutId} {
+      allow get: if isShortId(payoutId) && isSignedIn() && (existing().partnerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().partnerId == request.auth.uid || isAdmin());
+      allow create, update: if isAdmin() && isShortId(payoutId)
+        && isValidPayoutLedger(incoming(), payoutId)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // ---- Immutable Admin Audit Logs ----
+    match /auditLogs/{logId} {
+      allow get: if isShortId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isShortId(logId)
+        && isValidAuditLog(incoming(), logId)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---- Connection test doc ----
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // ---- User Profiles (PII strictly isolated) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && isOwner(userId)
+        && incoming().role == 'customer'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phoneMasked', 'city', 'state', 'avatarUrl', 'language', 'hasPassword', 'passwordLinkedAt', 'hasMpin', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin();
+
+      // ---- Strictly Owner-Only MPIN Lock Record (Admins cannot read) ----
+      match /security/{lockId} {
+        allow get: if isSignedIn() && isValidId(userId) && lockId == 'lock' && isOwner(userId);
+        allow list, delete: if false;
+
+        allow create: if isSignedIn()
+          && isValidId(userId) && lockId == 'lock'
+          && isOwner(userId)
+          && isValidSecurityLock(incoming(), userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn()
+          && isValidId(userId) && lockId == 'lock'
+          && isOwner(userId)
+          && isValidSecurityLock(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time;
+      }
+
+      // ---- Strictly Owner-Only PAN Application Drafts ----
+      match /drafts/{draftId} {
+        allow get: if isSignedIn() && isValidId(userId) && isShortId(draftId) && isOwner(userId);
+        allow list: if isSignedIn() && isOwner(userId);
+
+        allow create: if isSignedIn()
+          && isValidId(userId) && isShortId(draftId)
+          && isOwner(userId)
+          && isValidPanDraft(incoming(), draftId, userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn()
+          && isValidId(userId) && isShortId(draftId)
+          && isOwner(userId)
+          && isValidPanDraft(incoming(), draftId, userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isSignedIn() && isValidId(userId) && isShortId(draftId) && isOwner(userId);
+      }
+
+      // ---- Strictly Owner-Only Service Workflow Drafts (7 Independent Modules) ----
+      match /serviceDrafts/{draftId} {
+        allow get: if isSignedIn() && isValidId(userId) && isShortId(draftId) && isOwner(userId);
+        allow list: if isSignedIn() && isOwner(userId);
+
+        allow create: if isSignedIn()
+          && isValidId(userId) && isShortId(draftId)
+          && isOwner(userId)
+          && isValidServiceDraft(incoming(), draftId, userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn()
+          && isValidId(userId) && isShortId(draftId)
+          && isOwner(userId)
+          && isValidServiceDraft(incoming(), draftId, userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isSignedIn() && isValidId(userId) && isShortId(draftId) && isOwner(userId);
+      }
+
+      // ---- Smart Document Vault Metadata ----
+      match /vault/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+
+        allow create: if isVerified()
+          && isValidId(userId) && isValidId(docId)
+          && isValidVaultDoc(incoming(), docId, userId)
+          && isOwner(userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(userId) && isValidId(docId)
+          && isValidVaultDoc(incoming(), docId, userId)
+          && isOwner(userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'issuer', 'category', 'maskedValue', 'fileName', 'fileSizeBytes', 'mimeType', 'expiresAt', 'status', 'updatedAt']);
+
+        allow delete: if isVerified() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      }
+
+      // ---- User-scoped Notifications ----
+      match /notifications/{notifId} {
+        allow get: if isValidId(userId) && isValidId(notifId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+
+        allow create: if isSignedIn()
+          && isValidId(userId) && isValidId(notifId)
+          && isValidNotification(incoming(), notifId, userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().createdAt == request.time;
+
+        allow update: if isSignedIn()
+          && isValidId(userId) && isValidId(notifId)
+          && isValidNotification(incoming(), notifId, userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && (isOwner(userId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+
+        allow delete: if isVerified() && isValidId(userId) && isValidId(notifId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // ---- Service Applications ----
+    match /applications/{appId} {
+      allow get: if isShortId(appId) && isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        ('assignedPartnerUserId' in existing() && existing().assignedPartnerUserId == request.auth.uid) ||
+        isAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid ||
+        ('assignedPartnerUserId' in existing() && existing().assignedPartnerUserId == request.auth.uid) ||
+        isAdmin()
+      );
+
+      allow create: if canCreateApplication(request.resource.data, appId);
+
+      allow update: if isSignedIn()
+        && isShortId(appId)
+        && isValidApplication(incoming(), appId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (!(existing().status in ['Completed', 'Rejected', 'Cancelled']) && (
+            // Customer action: escalate overdue request
+            (existing().ownerId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['escalated', 'escalationReason', 'updatedAt'])
+              && incoming().escalated == true) ||
+            // Customer action: re-upload documents or submit corrections requested by admin
+            (existing().ownerId == request.auth.uid
+              && existing().status in ['Documents Required', 'Correction Required', 'Action Required']
+              && incoming().status == 'Under Review'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['documents', 'panDetailsJson', 'serviceDetailsJson', 'notes', 'status', 'updatedAt'])) ||
+            // Assigned partner action: update workflow status
+            (isPartner() && ('assignedPartnerUserId' in existing()) && existing().assignedPartnerUserId == request.auth.uid
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              && incoming().status in ['In Review', 'Action Required', 'Under Review', 'Documents Required', 'Correction Required', 'Ready for Official Submission', 'Appointment / Visit Required', 'Authority Processing', 'Processing', 'Completed'])
+          ))
+        );
+
+      allow delete: if isAdmin();
+
+      // ---- Per-Application Messaging Thread (Master Gate) ----
+      match /messages/{messageId} {
+        allow get: if isShortId(appId) && isValidId(messageId) && isSignedIn() && (
+          get(/databases/$(database)/documents/applications/$(appId)).data.ownerId == request.auth.uid ||
+          ('assignedPartnerUserId' in get(/databases/$(database)/documents/applications/$(appId)).data && get(/databases/$(database)/documents/applications/$(appId)).data.assignedPartnerUserId == request.auth.uid) ||
+          isAdmin()
+        );
+
+        allow list: if isSignedIn() && (
+          get(/databases/$(database)/documents/applications/$(appId)).data.ownerId == request.auth.uid ||
+          ('assignedPartnerUserId' in get(/databases/$(database)/documents/applications/$(appId)).data && get(/databases/$(database)/documents/applications/$(appId)).data.assignedPartnerUserId == request.auth.uid) ||
+          isAdmin()
+        );
+
+        allow create: if isVerified()
+          && isShortId(appId) && isValidId(messageId)
+          && isValidAppMessage(incoming(), appId, messageId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/applications/$(appId))
+          && (
+            (get(/databases/$(database)/documents/applications/$(appId)).data.ownerId == request.auth.uid && incoming().senderRole == 'customer') ||
+            (isPartner() && ('assignedPartnerUserId' in get(/databases/$(database)/documents/applications/$(appId)).data) && get(/databases/$(database)/documents/applications/$(appId)).data.assignedPartnerUserId == request.auth.uid && incoming().senderRole == 'partner') ||
+            (isAdmin() && incoming().senderRole == 'admin')
+          );
+
+        allow update, delete: if false;
+      }
+    }
+
+    // ---- Help Center Support Tickets ----
+    match /tickets/{ticketId} {
+      allow get: if isShortId(ticketId) && isSignedIn() && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isSignedIn() && (
+        existing().ownerId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerified()
+        && isShortId(ticketId)
+        && isValidSupportTicket(incoming(), ticketId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'Open'
+        && !('adminReply' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isShortId(ticketId)
+        && isValidSupportTicket(incoming(), ticketId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().status != 'Resolved'
+            && existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['message', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin();
+    }
+  }
+}

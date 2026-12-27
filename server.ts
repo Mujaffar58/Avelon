@@ -1,0 +1,125 @@
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import {
+  IS_PRODUCTION,
+  PORT,
+  ROOT_DIR,
+  getAllowedOrigins,
+} from './server/config/env.js';
+import { errorHandler } from './server/middleware/errorHandler.js';
+import { apiRouter } from './server/routes/index.js';
+import type { AuthedRequest } from './server/types/index.js';
+import { logger } from './server/utils/logger.js';
+
+const app = express();
+app.set('trust proxy', 1);
+
+// Basic security headers (omit X-Frame-Options so AI Studio preview iframe works cleanly)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Restricted CORS for API routes (never wildcard on authenticated endpoints)
+const allowedOrigins = new Set(getAllowedOrigins());
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    const host = (req.headers['x-forwarded-host'] || req.headers.host || '')
+      .toString()
+      .split(',')[0]
+      .trim();
+    let isSameHost = false;
+    try {
+      isSameHost = Boolean(host && new URL(origin).host === host);
+    } catch {
+      isSameHost = false;
+    }
+    if (isSameHost || allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Avelon-Scope, X-Avelon-Auth-Type, X-Avelon-Expected-User, X-Avelon-Expected-Role, X-Razorpay-Signature'
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    }
+  }
+  return next();
+});
+
+// Capture raw body strictly for Razorpay webhook HMAC verification
+app.use(
+  express.json({
+    limit: '8mb',
+    verify: (req, _res, buf) => {
+      if ((req as AuthedRequest).path === '/api/payments/webhook') {
+        (req as AuthedRequest).rawBody = Buffer.from(buf);
+      }
+    },
+  })
+);
+
+// Mount modular API routes
+app.use('/api', apiRouter);
+
+// Centralized API error handler
+app.use('/api', errorHandler);
+
+async function startServer() {
+  if (!IS_PRODUCTION) {
+    process.env.DISABLE_HMR = 'true';
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+
+    // Keep Vite 8 @vite/client exports intact while preventing failing WebSocket HMR retries
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patched = result.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled in preview */'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("invoke was called before connect");',
+            'else return;'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.send(patched);
+      } catch (err) {
+        return next(err);
+      }
+    });
+
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    logger.info('avelon_server_started', { port: PORT, prod: IS_PRODUCTION });
+  });
+}
+
+void startServer();

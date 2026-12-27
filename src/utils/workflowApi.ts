@@ -1,0 +1,541 @@
+import {
+  AdminAnalyticsPayload,
+  ApplicationRecord,
+  ApplicationStatus,
+  NotificationItem,
+  PayoutLedgerRow,
+  PayoutStatus,
+  UploadedDocMeta,
+} from '../types/avelon';
+import { ApiResult, getIdentityHeaders, notifySessionMismatch } from './authApi';
+
+async function workflowRequest<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<ApiResult<T>> {
+  const scopeHeaders: Record<string, string> = path.startsWith('/api/admin/')
+    ? { 'X-Avelon-Scope': 'admin' }
+    : {};
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...getIdentityHeaders(),
+    ...scopeHeaders,
+    ...((options.headers as Record<string, string>) || {}),
+  };
+
+  try {
+    const res = await fetch(path, { ...options, headers, credentials: 'include' });
+    const text = await res.text();
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      payload = {};
+    }
+
+    if (!res.ok) {
+      const mismatch = res.status === 409 && payload.sessionMismatch === true;
+      if (mismatch) {
+        notifySessionMismatch();
+      }
+      return {
+        ok: false,
+        err: {
+          status: res.status,
+          error:
+            typeof payload.error === 'string'
+              ? payload.error
+              : 'Request failed. Please try again.',
+          sessionMismatch: mismatch,
+        },
+      };
+    }
+
+    return { ok: true, data: payload as T };
+  } catch {
+    return {
+      ok: false,
+      err: {
+        status: 0,
+        error: 'Unable to reach Avelon workflow server.',
+      },
+    };
+  }
+}
+
+export async function fetchPreviewApplications() {
+  return workflowRequest<{ applications: ApplicationRecord[] }>(
+    '/api/applications/preview'
+  );
+}
+
+export async function fetchMyApplications(options?: { firebaseIdToken?: string }) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
+  return workflowRequest<{ applications: ApplicationRecord[] }>(
+    '/api/applications/mine',
+    { headers: extraHeaders }
+  );
+}
+
+export async function syncApplicationsToServer(
+  applications: ApplicationRecord[],
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
+  return workflowRequest<{ syncedCount: number; applications: ApplicationRecord[] }>(
+    '/api/applications/sync',
+    {
+      method: 'POST',
+      headers: extraHeaders,
+      body: JSON.stringify({ applications }),
+    }
+  );
+}
+
+export async function fetchAdminApplications() {
+  return workflowRequest<{
+    applications: ApplicationRecord[];
+    approvedPartners: { id: string; fullName: string; businessName: string; specialty: string }[];
+  }>('/api/admin/applications');
+}
+
+export async function fetchPartnerApplications() {
+  return workflowRequest<{ applications: ApplicationRecord[] }>(
+    '/api/partner/applications'
+  );
+}
+
+export interface SubmitApplicationPayload {
+  applicationId?: string;
+  serviceId: string;
+  serviceTitle?: string;
+  applicantName: string;
+  phone: string;
+  email: string;
+  stateCity: string;
+  idRef: string;
+  notes?: string;
+  upiRef?: string;
+  consentAccepted: boolean;
+  documents: UploadedDocMeta[];
+  panServiceType?: string;
+  panFormType?: string;
+  panApplicantType?: string;
+  panCategory?: string;
+  panProcessingMethod?: string;
+  panDispatchMode?: string;
+  panAckNumber?: string;
+  panDetails?: Record<string, unknown>;
+  serviceModule?: string;
+  serviceOption?: string;
+  serviceRoute?: string;
+  officialRefNumber?: string;
+  appointmentDetails?: string;
+  serviceDetails?: Record<string, unknown>;
+}
+
+export async function submitServerApplication(
+  payload: SubmitApplicationPayload,
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
+  return workflowRequest<{ application: ApplicationRecord }>('/api/applications', {
+    method: 'POST',
+    headers: extraHeaders,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function resubmitApplicationDocument(
+  appId: string,
+  input: {
+    docLabel: string;
+    fileName: string;
+    fileSizeBytes: number;
+    mimeType: string;
+    note: string;
+    vaultFileId?: string;
+  }
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/applications/${encodeURIComponent(appId)}/resubmit`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function assignApplicationHandler(
+  appId: string,
+  input: {
+    assignedTo: string;
+    assignedTeamType: string;
+    assignedPartnerUserId?: string;
+  }
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/admin/applications/${encodeURIComponent(appId)}/assign`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function verifyApplicationPayment(
+  appId: string,
+  decision: 'verified' | 'pending'
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/admin/applications/${encodeURIComponent(appId)}/verify-payment`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }
+  );
+}
+
+export async function updateWorkflowStatus(
+  roleScope: 'admin' | 'partner',
+  appId: string,
+  input: {
+    status: ApplicationStatus;
+    remark?: string;
+    actionRequiredDocLabel?: string;
+    panAckNumber?: string;
+    adminRemarks?: string;
+    correctionRequestNote?: string;
+    ackDocName?: string;
+    finalPanDocName?: string;
+    officialRefNumber?: string;
+    appointmentDetails?: string;
+  }
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/${roleScope}/applications/${encodeURIComponent(appId)}/status`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function saveAdminPanDetails(
+  appId: string,
+  input: {
+    panAckNumber?: string;
+    adminRemarks?: string;
+    correctionRequestNote?: string;
+    actionRequiredDocLabel?: string;
+    ackDocName?: string;
+    finalPanDocName?: string;
+    officialRefNumber?: string;
+    appointmentDetails?: string;
+  }
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/admin/applications/${encodeURIComponent(appId)}/pan-details`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function postPublicRemark(
+  roleScope: 'admin' | 'partner',
+  appId: string,
+  message: string
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/${roleScope}/applications/${encodeURIComponent(appId)}/remarks`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }
+  );
+}
+
+export async function postInternalNote(
+  roleScope: 'admin' | 'partner',
+  appId: string,
+  message: string
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/${roleScope}/applications/${encodeURIComponent(appId)}/internal-notes`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }
+  );
+}
+
+export async function fetchNotifications() {
+  return workflowRequest<{ notifications: NotificationItem[]; unreadCount: number }>(
+    '/api/notifications'
+  );
+}
+
+export async function markNotificationRead(id: string) {
+  return workflowRequest<{ ok: boolean }>(
+    `/api/notifications/${encodeURIComponent(id)}/read`,
+    { method: 'POST' }
+  );
+}
+
+export async function markAllNotificationsRead() {
+  return workflowRequest<{ ok: boolean }>('/api/notifications/read-all', {
+    method: 'POST',
+  });
+}
+
+export async function fetchAdminAnalytics() {
+  return workflowRequest<AdminAnalyticsPayload>('/api/admin/analytics');
+}
+
+export async function updateCommissionRate(commissionRatePercent: number) {
+  return workflowRequest<{ commissionRatePercent: number }>(
+    '/api/admin/commission-rate',
+    {
+      method: 'POST',
+      body: JSON.stringify({ commissionRatePercent }),
+    }
+  );
+}
+
+export async function settlePartnerPayout(
+  appId: string,
+  payoutStatus: Exclude<PayoutStatus, 'not_applicable'>
+) {
+  return workflowRequest<{ row: PayoutLedgerRow }>(
+    `/api/admin/payouts/${encodeURIComponent(appId)}/settle`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ payoutStatus }),
+    }
+  );
+}
+
+export async function fetchPartnerPayouts() {
+  return workflowRequest<{
+    commissionRatePercent: number;
+    totalEarned: number;
+    settledAmount: number;
+    pendingAmount: number;
+    rows: PayoutLedgerRow[];
+  }>('/api/partner/payouts');
+}
+
+export async function fetchCaseMessages(appId: string) {
+  return workflowRequest<{ messages: import('../types/avelon').AppMessage[] }>(
+    `/api/applications/${encodeURIComponent(appId)}/messages`
+  );
+}
+
+export async function postCaseMessage(appId: string, body: string) {
+  return workflowRequest<{
+    message: import('../types/avelon').AppMessage;
+    messages: import('../types/avelon').AppMessage[];
+  }>(`/api/applications/${encodeURIComponent(appId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ body }),
+  });
+}
+
+export async function escalateApplication(appId: string, reason?: string) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/applications/${encodeURIComponent(appId)}/escalate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  );
+}
+
+export async function fetchTickets() {
+  return workflowRequest<{ tickets: import('../types/avelon').SupportTicket[] }>(
+    '/api/tickets'
+  );
+}
+
+export async function createSupportTicket(input: {
+  subject: string;
+  category: import('../types/avelon').SupportTicketCategory;
+  relatedAppId?: string;
+  message: string;
+}) {
+  return workflowRequest<{ ticket: import('../types/avelon').SupportTicket }>(
+    '/api/tickets',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function updateAdminTicketStatus(
+  ticketId: string,
+  status: import('../types/avelon').SupportTicketStatus,
+  adminReply?: string
+) {
+  return workflowRequest<{ ticket: import('../types/avelon').SupportTicket }>(
+    `/api/admin/tickets/${encodeURIComponent(ticketId)}/status`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ status, adminReply }),
+    }
+  );
+}
+
+export async function fetchAdminTickets() {
+  return workflowRequest<{
+    tickets: import('../types/avelon').SupportTicket[];
+    counts: { open: number; inProgress: number; resolved: number };
+  }>('/api/admin/tickets');
+}
+
+export async function sendAdminBroadcast(input: {
+  title: string;
+  message: string;
+  audience: 'all' | 'customer' | 'partner';
+  targetScreen: 'applications' | 'profile' | 'help' | 'admin' | 'partner';
+}) {
+  return workflowRequest<{
+    notification: {
+      id: string;
+      title: string;
+      message: string;
+      audience: 'all' | 'customer' | 'partner';
+      targetScreen: string;
+      timestamp: string;
+    };
+  }>('/api/admin/broadcast', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function uploadEncryptedVaultFile(input: {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+  title?: string;
+  linkedAppId?: string;
+}) {
+  return workflowRequest<{
+    fileId: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    sha256Short: string;
+    encrypted: boolean;
+  }>('/api/vault/files', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function fetchEncryptedVaultBlob(
+  fileId: string
+): Promise<{ ok: true; blob: Blob; mimeType: string; fileName: string } | { ok: false; error: string }> {
+  const headers: Record<string, string> = {
+    ...getIdentityHeaders(),
+  };
+  try {
+    const res = await fetch(`/api/vault/files/${encodeURIComponent(fileId)}`, {
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      let message = 'Unable to decrypt or access this file.';
+      try {
+        const json = (await res.json()) as { error?: string; sessionMismatch?: boolean };
+        if (res.status === 409 && json.sessionMismatch) {
+          notifySessionMismatch();
+        }
+        if (json.error) message = json.error;
+      } catch {
+        // ignore JSON parse error
+      }
+      return { ok: false, error: message };
+    }
+    const blob = await res.blob();
+    const mimeType = res.headers.get('Content-Type') || blob.type || 'application/octet-stream';
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = /filename="([^"]+)"/i.exec(disposition);
+    return {
+      ok: true,
+      blob,
+      mimeType,
+      fileName: match?.[1] || `vault-${fileId}`,
+    };
+  } catch {
+    return { ok: false, error: 'Network error while downloading encrypted file.' };
+  }
+}
+
+export async function deleteEncryptedVaultFile(fileId: string) {
+  return workflowRequest<{ deleted: boolean; fileId: string }>(
+    `/api/vault/files/${encodeURIComponent(fileId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function linkVaultFileToApplication(
+  appId: string,
+  docLabel: string,
+  fileId: string
+) {
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/applications/${encodeURIComponent(appId)}/link-vault-file`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ docLabel, fileId }),
+    }
+  );
+}
+
+export async function fetchPaymentConfig() {
+  return workflowRequest<import('../types/avelon').PaymentGatewayConfig>(
+    '/api/payments/config'
+  );
+}
+
+export async function createRazorpayOrder(serviceId: string) {
+  return workflowRequest<import('../types/avelon').RazorpayOrderPayload>(
+    '/api/payments/create-order',
+    {
+      method: 'POST',
+      body: JSON.stringify({ serviceId }),
+    }
+  );
+}
+
+export async function verifyRazorpayPayment(input: {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+  applicationId?: string;
+}) {
+  return workflowRequest<{ verified: boolean; orderId: string; paymentId: string }>(
+    '/api/payments/verify',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+}
+

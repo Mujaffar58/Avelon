@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="avelonBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#91112C" />
+      <stop offset="55%" stop-color="#7C0B23" />
+      <stop offset="100%" stop-color="#420714" />
+    </linearGradient>
+    <linearGradient id="goldAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F6DEC0" />
+      <stop offset="100%" stop-color="#DFB27D" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#avelonBg)" />
+  <rect x="26" y="26" width="460" height="460" rx="90" fill="none" stroke="#FAF6F5" stroke-opacity="0.16" stroke-width="3" />
+  <!-- Sovereign Shield Frame -->
+  <path
+    d="M256 88 L382 136 V258 C382 341 328 401 256 428 C184 401 130 341 130 258 V136 Z"
+    fill="#FFFFFF"
+    fill-opacity="0.08"
+    stroke="#FAF6F5"
+    stroke-opacity="0.34"
+    stroke-width="8"
+    stroke-linejoin="round"
+  />
+  <!-- Stylized Geometric 'A' Monogram -->
+  <path
+    d="M256 146 L338 342 H292 L256 248 L220 342 H174 Z"
+    fill="#FAF6F5"
+  />
+  <!-- Warm Sovereign Gold Crossbar -->
+  <path
+    d="M225 278 H287 L299 306 H213 Z"
+    fill="url(#goldAccent)"
+  />
+</svg>
