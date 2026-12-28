@@ -311,12 +311,17 @@ export function PartnerDeskView({
                   <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                     Applicant: {app.applicantName} ({app.stateCity}) · Masked ID {app.idReferenceMasked}
                   </p>
-                  {app.status === 'Action Required' && app.actionRequiredDocLabel && (
-                    <p className="mt-1 inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      Awaiting customer re-upload: {app.actionRequiredDocLabel}
-                    </p>
-                  )}
+                  {(app.status === 'Action Required' ||
+                    app.status === 'Documents Required' ||
+                    app.status === 'Correction Required') &&
+                    (app.actionRequiredDocLabel || app.correctionRequestNote) && (
+                      <p className="mt-1 inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        {app.status === 'Correction Required'
+                          ? `Awaiting customer correction: ${app.correctionRequestNote || app.actionRequiredDocLabel}`
+                          : `Awaiting customer re-upload: ${app.actionRequiredDocLabel}`}
+                      </p>
+                    )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">

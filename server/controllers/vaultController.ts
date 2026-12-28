@@ -1,6 +1,10 @@
 import type { Response } from 'express';
 import { ALLOWED_DOC_MIMES, MAX_UPLOAD_BYTES, getPersistenceBackendMode } from '../config/env.js';
-import { canAccessVaultFile, canDeleteVaultFile } from '../middleware/authorization.js';
+import {
+  TERMINAL_APPLICATION_STATUSES,
+  canAccessVaultFile,
+  canDeleteVaultFile,
+} from '../middleware/authorization.js';
 import {
   applicationsStore,
   flushOperationalStateAsync,
@@ -131,6 +135,20 @@ export async function handleDeleteVaultFile(req: AuthedRequest, res: Response) {
     return res.status(403).json({ error: 'Not authorized to delete this document.' });
   }
   await deleteEncryptedVaultFileAsync(fileId, req.user!.id);
+  for (const app of applicationsStore.values()) {
+    let touched = false;
+    for (const doc of app.documents) {
+      if (doc.vaultFileId === fileId) {
+        doc.vaultFileId = undefined;
+        doc.encrypted = false;
+        doc.reuploadNote = 'Document removed from Smart Vault by owner.';
+        touched = true;
+      }
+    }
+    if (touched) {
+      markApplicationDirty(app);
+    }
+  }
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
@@ -157,8 +175,18 @@ export async function handleLinkVaultFile(req: AuthedRequest, res: Response) {
   if (!canDeleteVaultFile(req.user!, entry)) {
     return res.status(403).json({ error: 'Not authorized to link this vault file.' });
   }
-  await updateEncryptedVaultFileLinkAsync(entry.fileId, app.id);
+  if (TERMINAL_APPLICATION_STATUSES.has(app.status)) {
+    return res.status(409).json({
+      error: 'Documents cannot be linked to closed or terminal applications.',
+    });
+  }
   const matched = app.documents.find((d) => d.label === docLabel);
+  if (!matched && app.documents.length >= 15) {
+    return res.status(400).json({
+      error: 'Maximum of 15 documents per application reached.',
+    });
+  }
+  await updateEncryptedVaultFileLinkAsync(entry.fileId, app.id);
   if (matched) {
     matched.vaultFileId = entry.fileId;
     matched.encrypted = true;
@@ -179,6 +207,14 @@ export async function handleLinkVaultFile(req: AuthedRequest, res: Response) {
     });
   }
   markApplicationDirty(app);
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'vault_file_linked',
+    targetSummary: `${entry.fileId} -> ${app.id} (${docLabel})`,
+    outcome: 'success',
+  });
   await flushOperationalStateAsync();
   const { internalNotes: _hidden, ...customerSafe } = app;
   return res.json({

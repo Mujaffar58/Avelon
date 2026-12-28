@@ -166,6 +166,7 @@ export function CaseInspectorDrawer({
     };
 
     let saved = false;
+    let serverErrText = '';
     if (isServerAuthed) {
       const res = await updateWorkflowStatus(roleScope, application.id, {
         status: statusDraft,
@@ -186,6 +187,8 @@ export function CaseInspectorDrawer({
       if (res.ok) {
         updated = { ...updated, ...res.data.application, status: statusDraft };
         saved = true;
+      } else {
+        serverErrText = res.err.error;
       }
     }
 
@@ -234,7 +237,10 @@ export function CaseInspectorDrawer({
 
     setBusy(false);
     if (!saved) {
-      setFeedback({ kind: 'err', text: 'Could not save status update. Please retry.' });
+      setFeedback({
+        kind: 'err',
+        text: serverErrText || 'Could not save status update. Please retry.',
+      });
       return;
     }
     setStatusRemark('');
@@ -263,6 +269,7 @@ export function CaseInspectorDrawer({
       updatedAt: 'Today',
     };
     let savedServer = false;
+    let panErrText = '';
     if (isServerAuthed) {
       const res = await saveAdminPanDetails(application.id, {
         panAckNumber: panAckDraft.trim(),
@@ -276,6 +283,8 @@ export function CaseInspectorDrawer({
       });
       if (res.ok) {
         savedServer = true;
+      } else {
+        panErrText = res.err.error;
       }
     }
     if (isFirebaseAdmin) {
@@ -311,7 +320,10 @@ export function CaseInspectorDrawer({
     }
     setBusy(false);
     if (!savedServer && !isFirebaseAdmin) {
-      setFeedback({ kind: 'err', text: 'Could not save PAN processing details. Please retry.' });
+      setFeedback({
+        kind: 'err',
+        text: panErrText || 'Could not save PAN processing details. Please retry.',
+      });
       return;
     }
     onApplicationUpdated(updated);
@@ -538,11 +550,22 @@ export function CaseInspectorDrawer({
                   <div className="space-y-0.5">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
                       <ShieldCheck className="w-3.5 h-3.5 text-accent" />
-                      {application.paymentStatus === 'verified'
-                        ? 'Verified'
+                      {application.paymentStatus === 'verified' ||
+                      application.paymentStatus === 'successful'
+                        ? 'Payment Verified'
                         : application.paymentStatus === 'upi_pending_verify'
                           ? 'UPI Pending Verify'
-                          : 'Sandbox Confirmed'}
+                          : application.paymentStatus === 'failed'
+                            ? 'Payment Failed'
+                            : application.paymentStatus === 'cancelled'
+                              ? 'Payment Cancelled'
+                              : application.paymentStatus === 'refund_initiated'
+                                ? 'Refund Pending'
+                                : application.paymentStatus === 'refund_completed'
+                                  ? 'Refunded'
+                                  : application.paymentStatus === 'sandbox_confirmed'
+                                    ? 'Sandbox Confirmed'
+                                    : 'Payment Pending'}
                     </span>
                     {application.upiRefMasked && (
                       <p className="font-mono text-[11px] text-slate-500">
@@ -553,7 +576,13 @@ export function CaseInspectorDrawer({
 
                   {roleScope === 'admin' && (
                     <div className="flex items-center gap-2">
-                      {application.paymentStatus !== 'verified' ? (
+                      {application.paymentStatus === 'verified' ||
+                      application.paymentStatus === 'successful' ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Verified
+                        </span>
+                      ) : !application.razorpayOrderId ? (
                         <button
                           type="button"
                           disabled={busy}
@@ -564,14 +593,9 @@ export function CaseInspectorDrawer({
                           Verify Payment
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handlePaymentToggle('pending')}
-                          className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-medium cursor-pointer disabled:opacity-60"
-                        >
-                          Mark Pending
-                        </button>
+                        <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          Razorpay Order — Reconcile via Webhook
+                        </span>
                       )}
                     </div>
                   )}

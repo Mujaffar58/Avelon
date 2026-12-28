@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Download, Loader2, Lock, ShieldCheck, X } from 'lucide-react';
+import { useFirebase } from '../context/FirebaseProvider';
 import { fetchEncryptedVaultBlob } from '../utils/workflowApi';
 import { AVELON_EASE } from './motion/AvelonMotion';
 
@@ -17,6 +18,7 @@ export function VaultScanPreviewModal({
   sha256Short,
   onClose,
 }: VaultScanPreviewModalProps) {
+  const { firebaseUser } = useFirebase();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
@@ -35,7 +37,11 @@ export function VaultScanPreviewModal({
     setFileName('');
 
     void (async () => {
-      const res = await fetchEncryptedVaultBlob(fileId);
+      const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
+      const res = await fetchEncryptedVaultBlob(
+        fileId,
+        idToken ? { firebaseIdToken: idToken } : undefined
+      );
       if (!active) return;
       setLoading(false);
       if (!res.ok) {
@@ -52,7 +58,7 @@ export function VaultScanPreviewModal({
       active = false;
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
-  }, [fileId]);
+  }, [fileId, firebaseUser]);
 
   const handleDownload = () => {
     if (!objectUrl) return;

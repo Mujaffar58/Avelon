@@ -30,7 +30,11 @@ import {
   VaultDocument,
 } from '../types/avelon';
 import { formatFileSize, formatINR, validateUploadFile } from '../utils/security';
-import { escalateApplication, resubmitApplicationDocument } from '../utils/workflowApi';
+import {
+  escalateApplication,
+  resubmitApplicationDocument,
+  uploadEncryptedVaultFile,
+} from '../utils/workflowApi';
 import { downloadAcknowledgementPdf } from '../utils/receiptPdf';
 import { CaseThreadPanel } from './CaseThreadPanel';
 import { AVELON_EASE, AVELON_SPRING } from './motion/AvelonMotion';
@@ -83,10 +87,12 @@ export function ApplicationsView({
   const [reuploadOpenId, setReuploadOpenId] = useState<string | null>(null);
   const [reuploadNote, setReuploadNote] = useState('');
   const [reuploadFileMeta, setReuploadFileMeta] = useState<{
+    file?: File;
     fileName: string;
     fileSizeBytes: number;
     mimeType: string;
     vaultFileId?: string;
+    sha256Short?: string;
   } | null>(null);
   const [reuploadError, setReuploadError] = useState('');
   const [reuploadSuccess, setReuploadSuccess] = useState('');
@@ -137,6 +143,7 @@ export function ApplicationsView({
       return;
     }
     setReuploadFileMeta({
+      file,
       fileName: file.name,
       fileSizeBytes: file.size,
       mimeType: file.type,
@@ -171,14 +178,63 @@ export function ApplicationsView({
       'Supporting Document';
 
     setBusyId(app.id);
-    const res = await resubmitApplicationDocument(app.id, {
-      docLabel,
-      fileName: reuploadFileMeta.fileName,
-      fileSizeBytes: reuploadFileMeta.fileSizeBytes,
-      mimeType: reuploadFileMeta.mimeType,
-      note: reuploadNote.trim() || 'Re-uploaded clearer scan as requested.',
-      vaultFileId: reuploadFileMeta.vaultFileId,
-    });
+    const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
+    let vaultFileId = reuploadFileMeta.vaultFileId;
+    let uploadedSha256Short = reuploadFileMeta.sha256Short;
+    let uploadedFileName = reuploadFileMeta.fileName;
+    let uploadedSizeBytes = reuploadFileMeta.fileSizeBytes;
+    let uploadedMimeType = reuploadFileMeta.mimeType;
+
+    if (reuploadFileMeta.file && !vaultFileId) {
+      try {
+        const dataBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const raw = String(reader.result || '');
+            resolve(raw.includes(',') ? raw.split(',')[1] : raw);
+          };
+          reader.onerror = () => reject(new Error('Could not read selected file.'));
+          reader.readAsDataURL(reuploadFileMeta.file!);
+        });
+        const upRes = await uploadEncryptedVaultFile(
+          {
+            title: docLabel,
+            fileName: reuploadFileMeta.fileName,
+            mimeType: reuploadFileMeta.mimeType,
+            dataBase64,
+            linkedAppId: app.id,
+          },
+          idToken ? { firebaseIdToken: idToken } : undefined
+        );
+        if (!upRes.ok) {
+          setBusyId(null);
+          setReuploadError(upRes.err.error || 'Encrypted upload failed. Please try again.');
+          return;
+        }
+        vaultFileId = upRes.data.fileId;
+        uploadedSha256Short = upRes.data.sha256Short;
+        uploadedFileName = upRes.data.fileName;
+        uploadedSizeBytes = upRes.data.sizeBytes;
+        uploadedMimeType = upRes.data.mimeType;
+      } catch (err) {
+        setBusyId(null);
+        setReuploadError(err instanceof Error ? err.message : 'Failed to upload replacement document.');
+        return;
+      }
+    }
+
+    const res = await resubmitApplicationDocument(
+      app.id,
+      {
+        docLabel,
+        fileName: uploadedFileName,
+        fileSizeBytes: uploadedSizeBytes,
+        mimeType: uploadedMimeType,
+        note: reuploadNote.trim() || 'Re-uploaded clearer scan as requested.',
+        vaultFileId,
+      },
+      idToken ? { firebaseIdToken: idToken } : undefined
+    );
 
     if (res.ok) {
       setBusyId(null);
@@ -198,14 +254,16 @@ export function ApplicationsView({
           {
             id: `reup-${Date.now()}`,
             label: docLabel,
-            fileName: reuploadFileMeta.fileName,
-            fileSizeBytes: reuploadFileMeta.fileSizeBytes,
-            mimeType: reuploadFileMeta.mimeType,
+            fileName: uploadedFileName,
+            fileSizeBytes: uploadedSizeBytes,
+            mimeType: uploadedMimeType,
             verifiedLocal: true,
             uploadedAt: 'Today',
             status: 'Replaced' as const,
             reuploadNote: reuploadNote.trim() || 'Customer resubmitted requested document.',
-            vaultFileId: reuploadFileMeta.vaultFileId,
+            ...(vaultFileId
+              ? { vaultFileId, encrypted: true, sha256Short: uploadedSha256Short }
+              : {}),
           },
         ];
         await resubmitPanApplicationInFirestore(app.id, {
@@ -598,7 +656,7 @@ export function ApplicationsView({
                             <Printer className="w-3.5 h-3.5" />
                             Print Fee Receipt
                           </button>
-                          {app.status !== 'Completed' && !app.escalated && (
+                          {!['Completed', 'Rejected', 'Cancelled', 'Refunded', 'PAN Allotted', 'Approved / Issued / Updated'].includes(app.status) && !app.escalated && (
                             <button
                               type="button"
                               disabled={busyId === app.id}

@@ -168,12 +168,19 @@ export async function resubmitApplicationDocument(
     mimeType: string;
     note: string;
     vaultFileId?: string;
-  }
+  },
+  options?: { firebaseIdToken?: string }
 ) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{ application: ApplicationRecord }>(
     `/api/applications/${encodeURIComponent(appId)}/resubmit`,
     {
       method: 'POST',
+      headers: extraHeaders,
       body: JSON.stringify(input),
     }
   );
@@ -442,13 +449,21 @@ export async function sendAdminBroadcast(input: {
   });
 }
 
-export async function uploadEncryptedVaultFile(input: {
-  fileName: string;
-  mimeType: string;
-  dataBase64: string;
-  title?: string;
-  linkedAppId?: string;
-}) {
+export async function uploadEncryptedVaultFile(
+  input: {
+    fileName: string;
+    mimeType: string;
+    dataBase64: string;
+    title?: string;
+    linkedAppId?: string;
+  },
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{
     fileId: string;
     fileName: string;
@@ -458,16 +473,22 @@ export async function uploadEncryptedVaultFile(input: {
     encrypted: boolean;
   }>('/api/vault/files', {
     method: 'POST',
+    headers: extraHeaders,
     body: JSON.stringify(input),
   });
 }
 
 export async function fetchEncryptedVaultBlob(
-  fileId: string
+  fileId: string,
+  options?: { firebaseIdToken?: string }
 ): Promise<{ ok: true; blob: Blob; mimeType: string; fileName: string } | { ok: false; error: string }> {
   const headers: Record<string, string> = {
     ...getIdentityHeaders(),
   };
+  if (options?.firebaseIdToken) {
+    headers.Authorization = `Bearer ${options.firebaseIdToken}`;
+    headers['X-Avelon-Auth-Type'] = 'firebase';
+  }
   try {
     const res = await fetch(`/api/vault/files/${encodeURIComponent(fileId)}`, {
       headers,
@@ -501,10 +522,18 @@ export async function fetchEncryptedVaultBlob(
   }
 }
 
-export async function deleteEncryptedVaultFile(fileId: string) {
+export async function deleteEncryptedVaultFile(
+  fileId: string,
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{ deleted: boolean; fileId: string }>(
     `/api/vault/files/${encodeURIComponent(fileId)}`,
-    { method: 'DELETE' }
+    { method: 'DELETE', headers: extraHeaders }
   );
 }
 
@@ -536,28 +565,44 @@ export async function createRazorpayOrder(
         serviceOption?: string;
         applicationId?: string;
         requestMode?: 'pay_now' | 'consult_first';
-      }
+      },
+  options?: { firebaseIdToken?: string }
 ) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   const payload = typeof input === 'string' ? { serviceId: input } : input;
   return workflowRequest<import('../types/avelon').RazorpayOrderPayload>(
     '/api/payments/create-order',
     {
       method: 'POST',
+      headers: extraHeaders,
       body: JSON.stringify(payload),
     }
   );
 }
 
-export async function verifyRazorpayPayment(input: {
-  razorpay_order_id: string;
-  razorpay_payment_id: string;
-  razorpay_signature: string;
-  applicationId?: string;
-}) {
+export async function verifyRazorpayPayment(
+  input: {
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+    applicationId?: string;
+  },
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{ verified: boolean; orderId: string; paymentId: string }>(
     '/api/payments/verify',
     {
       method: 'POST',
+      headers: extraHeaders,
       body: JSON.stringify(input),
     }
   );

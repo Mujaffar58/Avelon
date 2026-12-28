@@ -147,13 +147,17 @@ export function SmartVaultManager({
     if (pickedFile) {
       setUploading(true);
       try {
+        const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
         const dataBase64 = await readFileAsBase64(pickedFile.file);
-        const res = await uploadEncryptedVaultFile({
-          fileName: pickedFile.fileName,
-          mimeType: pickedFile.mimeType,
-          dataBase64,
-          title: title.trim(),
-        });
+        const res = await uploadEncryptedVaultFile(
+          {
+            fileName: pickedFile.fileName,
+            mimeType: pickedFile.mimeType,
+            dataBase64,
+            title: title.trim(),
+          },
+          idToken ? { firebaseIdToken: idToken } : undefined
+        );
         if (res.ok) {
           uploadedMeta = {
             vaultFileId: res.data.fileId,
@@ -227,10 +231,19 @@ export function SmartVaultManager({
     setRenameDraft('');
   };
 
-  const handleDelete = (id: string) => {
+  const handleDelete = async (id: string) => {
+    setError('');
     const target = docs.find((d) => d.id === id);
     if (target?.vaultFileId) {
-      void deleteEncryptedVaultFile(target.vaultFileId);
+      const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
+      const res = await deleteEncryptedVaultFile(
+        target.vaultFileId,
+        idToken ? { firebaseIdToken: idToken } : undefined
+      );
+      if (!res.ok && res.err.status !== 404) {
+        setError(res.err.error || 'Could not delete encrypted vault file. Please try again.');
+        return;
+      }
     }
     if (firebaseUser?.emailVerified) {
       void deleteVaultDocFromFirestore(id).catch(() => undefined);

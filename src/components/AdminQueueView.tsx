@@ -826,9 +826,29 @@ export function AdminQueueView({
                               <CheckCircle2 className="w-3 h-3" />
                               Verify UPI {app.upiRefMasked ? `(${app.upiRefMasked})` : ''}
                             </button>
+                          ) : app.paymentStatus === 'verified' || app.paymentStatus === 'successful' ? (
+                            <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-0.5">
+                              Verified
+                            </p>
+                          ) : app.paymentStatus === 'failed' || app.paymentStatus === 'cancelled' ? (
+                            <p className="text-[11px] font-medium text-rose-700 dark:text-rose-400 mt-0.5">
+                              {app.paymentStatus === 'cancelled' ? 'Cancelled' : 'Failed'}
+                            </p>
+                          ) : app.paymentStatus === 'refund_initiated' ? (
+                            <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
+                              Refund Pending
+                            </p>
+                          ) : app.paymentStatus === 'refund_completed' ? (
+                            <p className="text-[11px] font-medium text-slate-600 dark:text-slate-300 mt-0.5">
+                              Refunded
+                            </p>
+                          ) : app.paymentStatus === 'sandbox_confirmed' ? (
+                            <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-0.5">
+                              Sandbox OK
+                            </p>
                           ) : (
-                            <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
-                              {app.paymentStatus === 'verified' ? 'Verified' : 'Sandbox OK'}
+                            <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
+                              Pending
                             </p>
                           )}
                         </td>
@@ -837,9 +857,7 @@ export function AdminQueueView({
                             aria-label={`Assign handler for ${app.id}`}
                             value={app.assignedTo}
                             onChange={(e) => {
-                              if (e.target.value !== 'Unassigned') {
-                                void handleAssignSelect(app.id, e.target.value);
-                              }
+                              void handleAssignSelect(app.id, e.target.value);
                             }}
                             className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
                           >

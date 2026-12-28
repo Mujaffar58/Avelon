@@ -109,6 +109,11 @@ export async function handleResubmitDocument(req: AuthedRequest, res: Response) 
     const status = app.ownerId !== req.user!.id && req.user!.role !== 'admin' ? 403 : 409;
     return res.status(status).json({ error: decision.reason || 'Not authorized to update this application.' });
   }
+  if (app.documents.length >= 15) {
+    return res.status(400).json({
+      error: 'Maximum of 15 documents per application reached. Please contact support to replace older files.',
+    });
+  }
 
   const label = String(req.body?.docLabel || req.body?.label || 'Updated Document').trim().slice(0, 120);
   const fileName = String(req.body?.fileName || 'reupload.pdf').trim().slice(0, 160);
@@ -276,6 +281,11 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
       error: 'Invalid payment verification decision. Allowed values: "verify" or "reject".',
     });
   }
+  if (TERMINAL_APPLICATION_STATUSES.has(app.status)) {
+    return res.status(409).json({
+      error: 'Payment verification cannot be changed on closed or terminal applications.',
+    });
+  }
   if (isReject) {
     if (app.paymentStatus === 'verified' || app.paymentStatus === 'successful') {
       return res.status(409).json({
@@ -304,8 +314,13 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
     await flushOperationalStateAsync();
     return res.json({ application: sanitizeForTeam(app) });
   }
-  if (app.paymentStatus === 'verified') {
+  if (app.paymentStatus === 'verified' || app.paymentStatus === 'successful') {
     return res.json({ application: sanitizeForTeam(app), duplicate: true });
+  }
+  if (app.razorpayOrderId) {
+    return res.status(409).json({
+      error: 'Razorpay-bound orders cannot be manually verified. Reconcile via Razorpay signature verification or webhook.',
+    });
   }
   app.paymentStatus = 'verified';
   app.updatedAt = displayDate();

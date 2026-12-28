@@ -59,7 +59,6 @@ import {
   verifyRazorpayPayment,
 } from '../utils/workflowApi';
 import { classifySubmissionOutcome } from '../utils/applicationMerge';
-import { getAuthToken } from '../utils/authApi';
 import {
   applyInputFormat,
   buildAcceptAttr,
@@ -507,15 +506,19 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
         required,
       };
 
-      if (!previewMode && getAuthToken()) {
+      if (!previewMode) {
         try {
+          const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
           const base64 = await fileToBase64(file);
-          const upRes = await uploadEncryptedVaultFile({
-            title: docLabel,
-            fileName: file.name,
-            mimeType: file.type,
-            dataBase64: base64,
-          });
+          const upRes = await uploadEncryptedVaultFile(
+            {
+              title: docLabel,
+              fileName: file.name,
+              mimeType: file.type,
+              dataBase64: base64,
+            },
+            idToken ? { firebaseIdToken: idToken } : undefined
+          );
           if (!upRes.ok) {
             const msg = upRes.err.error || 'Encrypted upload failed. Please try again.';
             setUploadError(msg);
@@ -720,12 +723,15 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
           cfgRes.data.mode === 'test' &&
           !cfgRes.data.liveBlocked
         ) {
-          const orderRes = await createRazorpayOrder({
-            serviceId: persisted.serviceId,
-            serviceOption: persisted.serviceOption || selectedOption?.id || 'default',
-            applicationId: persisted.id,
-            requestMode: persisted.requestMode || chosenMode,
-          });
+          const orderRes = await createRazorpayOrder(
+            {
+              serviceId: persisted.serviceId,
+              serviceOption: persisted.serviceOption || selectedOption?.id || 'default',
+              applicationId: persisted.id,
+              requestMode: persisted.requestMode || chosenMode,
+            },
+            idToken ? { firebaseIdToken: idToken } : undefined
+          );
           if (orderRes.ok) {
             const loaded = await loadRazorpayCheckoutScript();
             const RzpCtor = (window as unknown as { Razorpay?: RazorpayConstructor }).Razorpay;
@@ -748,12 +754,15 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
                     ondismiss: () => resolve('cancelled'),
                   },
                   handler: async (resp: RazorpayCheckoutResponse) => {
-                    const verifyRes = await verifyRazorpayPayment({
-                      razorpay_order_id: resp.razorpay_order_id,
-                      razorpay_payment_id: resp.razorpay_payment_id,
-                      razorpay_signature: resp.razorpay_signature,
-                      applicationId: persisted.id,
-                    });
+                    const verifyRes = await verifyRazorpayPayment(
+                      {
+                        razorpay_order_id: resp.razorpay_order_id,
+                        razorpay_payment_id: resp.razorpay_payment_id,
+                        razorpay_signature: resp.razorpay_signature,
+                        applicationId: persisted.id,
+                      },
+                      idToken ? { firebaseIdToken: idToken } : undefined
+                    );
                     if (verifyRes.ok && verifyRes.data.verified) {
                       persisted = {
                         ...persisted,

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { CheckCircle2, Download, Printer, ShieldCheck, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Download, Printer, ShieldCheck, X } from 'lucide-react';
 import { ApplicationRecord } from '../types/avelon';
 import { formatFileSize, formatINR } from '../utils/security';
 import { downloadAcknowledgementPdf } from '../utils/receiptPdf';
@@ -31,12 +31,68 @@ export function PrintableReceiptModal({
     window.print();
   };
 
-  const paymentLabel =
-    application?.paymentStatus === 'verified'
-      ? 'Payment Verified'
-      : application?.paymentStatus === 'upi_pending_verify'
-        ? 'UPI Pending Verification'
-        : 'Sandbox Confirmed (₹0 Charged)';
+  const pStatus = application?.paymentStatus;
+  const paymentMeta = (() => {
+    switch (pStatus) {
+      case 'verified':
+      case 'successful':
+        return {
+          label: 'Payment Verified',
+          tone: 'text-emerald-700 dark:text-emerald-400 print:text-emerald-800',
+          icon: 'ok' as const,
+        };
+      case 'upi_pending_verify':
+        return {
+          label: 'UPI Pending Verification',
+          tone: 'text-amber-700 dark:text-amber-400 print:text-amber-800',
+          icon: 'pending' as const,
+        };
+      case 'pending':
+      case 'initiated':
+        return {
+          label: 'Payment Pending',
+          tone: 'text-amber-700 dark:text-amber-400 print:text-amber-800',
+          icon: 'pending' as const,
+        };
+      case 'failed':
+      case 'cancelled':
+        return {
+          label: pStatus === 'cancelled' ? 'Payment Cancelled' : 'Payment Failed',
+          tone: 'text-rose-700 dark:text-rose-400 print:text-rose-800',
+          icon: 'err' as const,
+        };
+      case 'refund_initiated':
+        return {
+          label: 'Refund Pending',
+          tone: 'text-amber-700 dark:text-amber-400 print:text-amber-800',
+          icon: 'pending' as const,
+        };
+      case 'refund_completed':
+        return {
+          label: 'Refunded',
+          tone: 'text-slate-700 dark:text-slate-300 print:text-slate-700',
+          icon: 'ok' as const,
+        };
+      case 'sandbox_confirmed':
+        return {
+          label: 'Sandbox Confirmed (₹0 Charged)',
+          tone: 'text-emerald-700 dark:text-emerald-400 print:text-emerald-800',
+          icon: 'ok' as const,
+        };
+      default:
+        return (Number(application?.totalAmount) || 0) === 0
+          ? {
+              label: 'Free / ₹0 Payable',
+              tone: 'text-emerald-700 dark:text-emerald-400 print:text-emerald-800',
+              icon: 'ok' as const,
+            }
+          : {
+              label: 'Payment Pending',
+              tone: 'text-amber-700 dark:text-amber-400 print:text-amber-800',
+              icon: 'pending' as const,
+            };
+    }
+  })();
 
   const docs = Array.isArray(application?.documents) ? application.documents : [];
 
@@ -249,14 +305,23 @@ export function PrintableReceiptModal({
 
               {/* Payment Status */}
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs rounded-xl border border-slate-200 dark:border-slate-800 print:border-slate-300 px-4 py-3">
-                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 print:text-emerald-800 font-semibold">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>{paymentLabel}</span>
+                <div className={`flex items-center gap-2 font-semibold ${paymentMeta.tone}`}>
+                  {paymentMeta.icon === 'ok' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : paymentMeta.icon === 'err' ? (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Clock className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{paymentMeta.label}</span>
                 </div>
                 <div className="text-slate-500 dark:text-slate-400 print:text-slate-600 font-mono tabular-nums break-all">
                   {application.upiRefMasked
                     ? `UPI Ref: ${application.upiRefMasked}`
-                    : application.paymentMode || 'Sandbox (₹0 Charged)'}
+                    : application.paymentMode ||
+                      ((Number(application.totalAmount) || 0) === 0
+                        ? '₹0 Fee / Callback'
+                        : 'Awaiting payment confirmation')}
                 </div>
               </div>
 

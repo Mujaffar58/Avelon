@@ -86,6 +86,7 @@ export type AuditAction =
   | 'broadcast_sent'
   | 'vault_file_uploaded'
   | 'vault_file_deleted'
+  | 'vault_file_linked'
   | 'razorpay_order_created'
   | 'razorpay_payment_verified'
   | 'catalogue_updated'
