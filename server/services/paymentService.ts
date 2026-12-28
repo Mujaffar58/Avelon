@@ -22,6 +22,7 @@ import {
 } from '../repositories/store.js';
 import type {
   PaymentTransaction,
+  RecordedRefundEvent,
   RequestMode,
   ServerApplication,
   ServerUser,
@@ -83,6 +84,55 @@ function validateWebhookCurrency(
   return { ok: true, currency: SUPPORTED_PAYMENT_CURRENCY };
 }
 
+const WEBHOOK_EVENT_PATTERN = /^[a-z][a-z0-9_.]{1,63}$/i;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readTrimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function validatePositiveIntegerPaise(
+  rawAmount: unknown,
+  fieldLabel: string
+): { ok: true; amountPaise: number } | { ok: false; error: string } {
+  if (rawAmount === undefined || rawAmount === null) {
+    return { ok: false, error: `Webhook payload is missing required ${fieldLabel}.` };
+  }
+  if (typeof rawAmount !== 'number' || !Number.isFinite(rawAmount) || !Number.isInteger(rawAmount)) {
+    return { ok: false, error: `Webhook ${fieldLabel} must be an integer number of paise.` };
+  }
+  if (rawAmount <= 0) {
+    return { ok: false, error: `Webhook ${fieldLabel} must be a positive integer number of paise.` };
+  }
+  return { ok: true, amountPaise: rawAmount };
+}
+
+function validateNonNegativeIntegerPaise(
+  rawAmount: unknown,
+  fieldLabel: string
+): { ok: true; amountPaise: number } | { ok: false; error: string } {
+  if (typeof rawAmount !== 'number' || !Number.isFinite(rawAmount) || !Number.isInteger(rawAmount)) {
+    return { ok: false, error: `Webhook ${fieldLabel} must be an integer number of paise.` };
+  }
+  if (rawAmount < 0) {
+    return { ok: false, error: `Webhook ${fieldLabel} cannot be negative.` };
+  }
+  return { ok: true, amountPaise: rawAmount };
+}
+
+function findTxByPaymentId(paymentId: string): PaymentTransaction | undefined {
+  if (!paymentId) return undefined;
+  for (const existingTx of paymentTransactionsStore.values()) {
+    if (existingTx.paymentId === paymentId) {
+      return existingTx;
+    }
+  }
+  return undefined;
+}
+
 function isPaymentIdBoundToOtherOrder(paymentId: string, expectedOrderId: string): boolean {
   if (!paymentId) return false;
   for (const [ordId, existingTx] of paymentTransactionsStore.entries()) {
@@ -91,6 +141,105 @@ function isPaymentIdBoundToOtherOrder(paymentId: string, expectedOrderId: string
     }
   }
   return false;
+}
+
+function isFailedPaymentIdBoundToOtherOrder(paymentId: string, expectedOrderId: string): boolean {
+  if (!paymentId) return false;
+  for (const [ordId, existingTx] of paymentTransactionsStore.entries()) {
+    if (
+      ordId !== expectedOrderId &&
+      Array.isArray(existingTx.failedPaymentIds) &&
+      existingTx.failedPaymentIds.includes(paymentId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isRefundIdBoundToOtherOrder(refundId: string, expectedOrderId: string): boolean {
+  if (!refundId) return false;
+  for (const [ordId, existingTx] of paymentTransactionsStore.entries()) {
+    if (ordId === expectedOrderId) continue;
+    if (existingTx.refundId === refundId) return true;
+    if (
+      Array.isArray(existingTx.refundEvents) &&
+      existingTx.refundEvents.some((evt) => evt.refundId === refundId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getCumulativeRefundedPaise(tx: PaymentTransaction): number {
+  const existingEvents = Array.isArray(tx.refundEvents) ? tx.refundEvents : [];
+  const eventsSum = existingEvents.reduce(
+    (sum, evt) => sum + (Number.isInteger(evt.amountPaise) && evt.amountPaise > 0 ? evt.amountPaise : 0),
+    0
+  );
+  const trackedTotal =
+    typeof tx.refundedTotalPaise === 'number' && Number.isInteger(tx.refundedTotalPaise) && tx.refundedTotalPaise > 0
+      ? tx.refundedTotalPaise
+      : 0;
+  const legacySingle =
+    typeof tx.refundAmountPaise === 'number' && Number.isInteger(tx.refundAmountPaise) && tx.refundAmountPaise > 0
+      ? tx.refundAmountPaise
+      : 0;
+  return Math.max(eventsSum, trackedTotal, legacySingle);
+}
+
+function rejectWebhook(
+  targetSummary: string,
+  status: number,
+  error: string,
+  conflict = false
+) {
+  logAudit({
+    actorId: 'webhook',
+    actorLabel: 'Razorpay Webhook',
+    actorRole: 'system',
+    action: conflict ? 'payment_conflict' : 'webhook_rejected',
+    targetSummary,
+    outcome: 'blocked',
+  });
+  return { ok: false as const, status, error };
+}
+
+function validateWebhookBoundApplication(
+  tx: PaymentTransaction,
+  orderId: string,
+  paymentIdForStrictMatch?: string
+): { ok: true; boundApp?: ServerApplication } | { ok: false; status: number; error: string; conflict: boolean } {
+  if (!tx.applicationId) {
+    return { ok: true };
+  }
+  const boundApp = applicationsStore.get(tx.applicationId);
+  if (!boundApp) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Bound application not found.',
+      conflict: false,
+    };
+  }
+  const binding = validateTxApplicationBinding(tx, boundApp, orderId);
+  if (!binding.ok) {
+    return binding;
+  }
+  if (
+    paymentIdForStrictMatch &&
+    boundApp.razorpayPaymentId &&
+    boundApp.razorpayPaymentId !== paymentIdForStrictMatch
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Application is already bound to a different Razorpay payment ID.',
+      conflict: true,
+    };
+  }
+  return { ok: true, boundApp };
 }
 
 function findActiveOrderForApplication(appId: string): PaymentTransaction | undefined {
@@ -763,151 +912,189 @@ export function processRazorpayWebhook(
   if (!webhookSecret) {
     return { ok: false as const, status: 503, error: 'Webhook secret not configured.' };
   }
+
+  // Step 1: Verify HMAC signature against original raw request body before any payload processing.
   if (!rawBody || !verifyHmacSha256(rawBody, webhookSecret, signatureHex)) {
-    logAudit({
-      actorId: 'webhook',
-      actorLabel: 'Razorpay Webhook',
-      actorRole: 'system',
-      action: 'webhook_rejected',
-      targetSummary: 'Rejected webhook with invalid HMAC signature',
-      outcome: 'blocked',
-    });
-    return { ok: false as const, status: 401, error: 'Invalid webhook signature.' };
+    return rejectWebhook('Rejected webhook with invalid HMAC signature', 401, 'Invalid webhook signature.');
   }
 
-  const event = typeof body?.event === 'string' ? body.event : '';
-  const payload = body?.payload as { payment?: { entity?: Record<string, unknown> } } | undefined;
-  const entity = payload?.payment?.entity;
-  const paymentId = typeof entity?.id === 'string' ? entity.id.trim() : '';
-  const orderId = typeof entity?.order_id === 'string' ? entity.order_id.trim() : '';
-  const amountPaise = Number(entity?.amount || 0);
-  const rawCurrency = entity?.currency;
-  const idempotencyKey = `${event}:${paymentId}`;
-
-  if (!paymentId) {
-    return { ok: false as const, status: 400, error: 'Webhook payload missing payment id.' };
+  // Step 2: Validate envelope, event identifier/type, and payload container.
+  if (!isPlainObject(body)) {
+    return rejectWebhook('Rejected webhook with non-object body', 400, 'Invalid webhook payload structure.');
   }
-
-  // Prevent cross-order paymentId reuse even on duplicate replay checks
-  if (orderId && isPaymentIdBoundToOtherOrder(paymentId, orderId)) {
-    logAudit({
-      actorId: 'webhook',
-      actorLabel: 'Razorpay Webhook',
-      actorRole: 'system',
-      action: 'payment_conflict',
-      targetSummary: `Webhook payment ${paymentId} already bound to another order`,
-      outcome: 'blocked',
-    });
-    return {
-      ok: false as const,
-      status: 409,
-      error: 'Webhook payment ID is already bound to another transaction.',
-    };
+  const event = readTrimmedString(body.event);
+  if (!event || !WEBHOOK_EVENT_PATTERN.test(event)) {
+    return rejectWebhook('Rejected webhook with missing or malformed event type', 400, 'Webhook payload missing valid event type.');
   }
+  if (!isPlainObject(body.payload)) {
+    return rejectWebhook(`Rejected ${event} with missing payload object`, 400, 'Webhook payload object is missing or malformed.');
+  }
+  const payload = body.payload;
 
-  if (processedWebhookPayments.has(idempotencyKey)) {
+  // Helpers to finalize valid duplicate acknowledgement (ONLY called after full validation).
+  const ackDuplicate = (summary: string) => {
     logAudit({
       actorId: 'webhook',
       actorLabel: 'Razorpay Webhook',
       actorRole: 'system',
       action: 'webhook_duplicate',
-      targetSummary: `Ignored duplicate webhook ${event}`,
+      targetSummary: summary,
       outcome: 'warning',
     });
     return { ok: true as const, duplicate: true };
-  }
+  };
 
-  const tx = orderId ? paymentTransactionsStore.get(orderId) : undefined;
   if (event === 'payment.captured' || event === 'order.paid') {
-    if (!orderId || !tx) {
-      logAudit({
-        actorId: 'webhook',
-        actorLabel: 'Razorpay Webhook',
-        actorRole: 'system',
-        action: 'webhook_rejected',
-        targetSummary: `Rejected ${event} for untracked order ${orderId || 'missing'}`,
-        outcome: 'blocked',
-      });
-      return {
-        ok: false as const,
-        status: 400,
-        error: 'Webhook references an unknown or untracked payment order.',
-      };
+    const paymentWrapper = payload.payment;
+    if (!isPlainObject(paymentWrapper) || !isPlainObject(paymentWrapper.entity)) {
+      return rejectWebhook(`Rejected ${event} missing payment entity`, 400, 'Webhook payload missing payment entity.');
+    }
+    const entity = paymentWrapper.entity;
+    const paymentId = readTrimmedString(entity.id);
+    const orderId = readTrimmedString(entity.order_id);
+    if (!paymentId) {
+      return rejectWebhook(`Rejected ${event} missing payment id`, 400, 'Webhook payload missing payment id.');
+    }
+    if (!orderId) {
+      return rejectWebhook(`Rejected ${event} missing order id`, 400, 'Webhook payload missing order id.');
+    }
+
+    // Cross-order binding checks run BEFORE duplicate acknowledgement.
+    if (isPaymentIdBoundToOtherOrder(paymentId, orderId)) {
+      return rejectWebhook(
+        `Webhook payment ${paymentId} already bound to another order`,
+        409,
+        'Webhook payment ID is already bound to another transaction.',
+        true
+      );
+    }
+    if (isFailedPaymentIdBoundToOtherOrder(paymentId, orderId)) {
+      return rejectWebhook(
+        `Webhook payment ${paymentId} already recorded as failed on another order`,
+        409,
+        'Webhook payment ID is already bound to another transaction.',
+        true
+      );
+    }
+
+    const tx = paymentTransactionsStore.get(orderId);
+    if (!tx) {
+      return rejectWebhook(
+        `Rejected ${event} for untracked order ${orderId}`,
+        400,
+        'Webhook references an unknown or untracked payment order.'
+      );
     }
 
     // Finding 5.2-A: Require explicit, exact INR currency matching the stored transaction.
-    // Never infer currency from defaults, application records, or client requests.
-    const currencyCheck = validateWebhookCurrency(rawCurrency, tx.currency);
+    const currencyCheck = validateWebhookCurrency(entity.currency, tx.currency);
     if (!currencyCheck.ok) {
-      logAudit({
-        actorId: 'webhook',
-        actorLabel: 'Razorpay Webhook',
-        actorRole: 'system',
-        action: 'webhook_rejected',
-        targetSummary: `${orderId} invalid currency (${describeCurrencyForAudit(rawCurrency)} vs ${tx.currency})`,
-        outcome: 'blocked',
-      });
-      return { ok: false as const, status: 400, error: currencyCheck.error };
+      return rejectWebhook(
+        `${orderId} invalid currency (${describeCurrencyForAudit(entity.currency)} vs ${tx.currency})`,
+        400,
+        currencyCheck.error
+      );
     }
 
-    if (!Number.isInteger(amountPaise) || amountPaise !== tx.expectedAmountPaise) {
-      logAudit({
-        actorId: 'webhook',
-        actorLabel: 'Razorpay Webhook',
-        actorRole: 'system',
-        action: 'payment_failed',
-        targetSummary: `${orderId} amount mismatch (${amountPaise} vs ${tx.expectedAmountPaise})`,
-        outcome: 'blocked',
-      });
-      return { ok: false as const, status: 400, error: 'Webhook payment amount mismatch.' };
+    const amountCheck = validatePositiveIntegerPaise(entity.amount, 'amount');
+    if (!amountCheck.ok) {
+      return rejectWebhook(`${orderId} ${event} invalid amount`, 400, amountCheck.error);
+    }
+    if (amountCheck.amountPaise !== tx.expectedAmountPaise) {
+      return rejectWebhook(
+        `${orderId} amount mismatch (${amountCheck.amountPaise} vs ${tx.expectedAmountPaise})`,
+        400,
+        'Webhook payment amount mismatch.'
+      );
     }
 
+    // If order.paid includes payload.order.entity, cross-validate order ID, currency, and amount.
+    if (event === 'order.paid' && payload.order !== undefined) {
+      if (!isPlainObject(payload.order) || !isPlainObject(payload.order.entity)) {
+        return rejectWebhook(`${orderId} order.paid malformed order entity`, 400, 'Webhook order entity is malformed.');
+      }
+      const orderEntity = payload.order.entity;
+      if (orderEntity.id !== undefined) {
+        const payloadOrderId = readTrimmedString(orderEntity.id);
+        if (!payloadOrderId || payloadOrderId !== orderId) {
+          return rejectWebhook(
+            `${orderId} order.paid order entity mismatch`,
+            409,
+            'Webhook order entity does not match payment order ID.',
+            true
+          );
+        }
+      }
+      if (orderEntity.currency !== undefined) {
+        const orderCurrCheck = validateWebhookCurrency(orderEntity.currency, tx.currency);
+        if (!orderCurrCheck.ok) {
+          return rejectWebhook(
+            `${orderId} order.paid invalid order currency (${describeCurrencyForAudit(orderEntity.currency)} vs ${tx.currency})`,
+            400,
+            orderCurrCheck.error
+          );
+        }
+      }
+      if (orderEntity.amount !== undefined) {
+        const orderAmtCheck = validatePositiveIntegerPaise(orderEntity.amount, 'order amount');
+        if (!orderAmtCheck.ok) {
+          return rejectWebhook(`${orderId} order.paid invalid order amount`, 400, orderAmtCheck.error);
+        }
+        if (orderAmtCheck.amountPaise !== tx.expectedAmountPaise) {
+          return rejectWebhook(
+            `${orderId} order.paid order amount mismatch (${orderAmtCheck.amountPaise} vs ${tx.expectedAmountPaise})`,
+            400,
+            'Webhook order amount mismatch.'
+          );
+        }
+      }
+    }
+
+    if (tx.paymentId && tx.paymentId !== paymentId) {
+      return rejectWebhook(
+        `${orderId} already verified with different payment ID`,
+        409,
+        'Payment order is already verified with a different payment ID.',
+        true
+      );
+    }
+
+    const appBinding = validateWebhookBoundApplication(tx, orderId, paymentId);
+    if (!appBinding.ok) {
+      return rejectWebhook(
+        `${orderId} / ${tx.applicationId || 'unlinked'}: ${appBinding.error}`,
+        appBinding.status,
+        appBinding.error,
+        appBinding.conflict
+      );
+    }
+
+    const idempotencyKey = `${event}:${paymentId}`;
+
+    // Validate state transition (exact valid duplicate of already-refunded event is still acked safely).
+    if (tx.status === 'cancelled') {
+      return rejectWebhook(
+        `${orderId} ${event} rejected on cancelled transaction`,
+        409,
+        'Cannot capture a cancelled payment transaction.',
+        true
+      );
+    }
     if (
-      (tx.status === 'successful' || tx.status === 'verified') &&
-      tx.paymentId &&
-      tx.paymentId !== paymentId
+      (tx.status === 'refund_initiated' || tx.status === 'refund_completed') &&
+      !(tx.paymentId === paymentId && processedWebhookPayments.has(idempotencyKey))
     ) {
-      logAudit({
-        actorId: 'webhook',
-        actorLabel: 'Razorpay Webhook',
-        actorRole: 'system',
-        action: 'payment_conflict',
-        targetSummary: `${orderId} already verified with different payment ID`,
-        outcome: 'blocked',
-      });
-      return {
-        ok: false as const,
-        status: 409,
-        error: 'Payment order is already verified with a different payment ID.',
-      };
+      return rejectWebhook(
+        `${orderId} ${event} rejected on refunded transaction`,
+        409,
+        'Cannot capture a refunded payment transaction.',
+        true
+      );
     }
 
-    let boundApp: ServerApplication | undefined;
-    if (tx.applicationId) {
-      boundApp = applicationsStore.get(tx.applicationId);
-      if (!boundApp) {
-        logAudit({
-          actorId: 'webhook',
-          actorLabel: 'Razorpay Webhook',
-          actorRole: 'system',
-          action: 'webhook_rejected',
-          targetSummary: `${orderId} bound application ${tx.applicationId} missing`,
-          outcome: 'blocked',
-        });
-        return { ok: false as const, status: 404, error: 'Bound application not found.' };
-      }
-      const binding = validateTxApplicationBinding(tx, boundApp, orderId);
-      if (!binding.ok) {
-        logAudit({
-          actorId: 'webhook',
-          actorLabel: 'Razorpay Webhook',
-          actorRole: 'system',
-          action: binding.conflict ? 'payment_conflict' : 'webhook_rejected',
-          targetSummary: `${orderId} / ${boundApp.id}: ${binding.error}`,
-          outcome: 'blocked',
-        });
-        return { ok: false as const, status: binding.status, error: binding.error };
-      }
+    // Step 8 (Finding 5.2.1-A): Duplicate check runs strictly AFTER all validations succeed.
+    if (processedWebhookPayments.has(idempotencyKey)) {
+      return ackDuplicate(`Ignored duplicate webhook ${event} for ${orderId}`);
     }
 
     processedWebhookPayments.add(idempotencyKey);
@@ -915,47 +1102,157 @@ export function processRazorpayWebhook(
 
     const nowIso = new Date().toISOString();
     tx.paymentId = paymentId;
-    tx.status = 'successful';
+    if (tx.status !== 'refund_initiated' && tx.status !== 'refund_completed') {
+      tx.status = 'successful';
+      tx.failureReason = undefined;
+    }
     tx.verifiedAtIso = tx.verifiedAtIso || nowIso;
     tx.updatedAtIso = nowIso;
     markPaymentDirty(tx);
 
-    if (boundApp) {
-      markApplicationPaymentVerified(boundApp, tx, orderId, paymentId, 'Razorpay Webhook');
+    if (appBinding.boundApp) {
+      markApplicationPaymentVerified(appBinding.boundApp, tx, orderId, paymentId, 'Razorpay Webhook');
     }
   } else if (event === 'payment.failed') {
-    if (!orderId || !tx) {
-      logAudit({
-        actorId: 'webhook',
-        actorLabel: 'Razorpay Webhook',
-        actorRole: 'system',
-        action: 'webhook_rejected',
-        targetSummary: `Rejected payment.failed for untracked order ${orderId || 'missing'}`,
-        outcome: 'blocked',
-      });
-      return {
-        ok: false as const,
-        status: 400,
-        error: 'Webhook references an unknown or untracked payment order.',
-      };
+    const paymentWrapper = payload.payment;
+    if (!isPlainObject(paymentWrapper) || !isPlainObject(paymentWrapper.entity)) {
+      return rejectWebhook('Rejected payment.failed missing payment entity', 400, 'Webhook payload missing payment entity.');
     }
-    const currencyCheck = validateWebhookCurrency(rawCurrency, tx.currency);
+    const entity = paymentWrapper.entity;
+    const paymentId = readTrimmedString(entity.id);
+    const orderId = readTrimmedString(entity.order_id);
+    if (!paymentId) {
+      return rejectWebhook('Rejected payment.failed missing payment id', 400, 'Webhook payload missing payment id.');
+    }
+    if (!orderId) {
+      return rejectWebhook('Rejected payment.failed missing order id', 400, 'Webhook payload missing order id.');
+    }
+
+    // Prevent cross-order paymentId reuse on failure events.
+    if (isPaymentIdBoundToOtherOrder(paymentId, orderId)) {
+      return rejectWebhook(
+        `Webhook payment.failed ${paymentId} already bound to another order`,
+        409,
+        'Webhook payment ID is already bound to another transaction.',
+        true
+      );
+    }
+    if (isFailedPaymentIdBoundToOtherOrder(paymentId, orderId)) {
+      return rejectWebhook(
+        `Webhook payment.failed ${paymentId} already recorded on another order`,
+        409,
+        'Webhook payment ID is already bound to another transaction.',
+        true
+      );
+    }
+
+    const tx = paymentTransactionsStore.get(orderId);
+    if (!tx) {
+      return rejectWebhook(
+        `Rejected payment.failed for untracked order ${orderId}`,
+        400,
+        'Webhook references an unknown or untracked payment order.'
+      );
+    }
+
+    const currencyCheck = validateWebhookCurrency(entity.currency, tx.currency);
     if (!currencyCheck.ok) {
-      logAudit({
-        actorId: 'webhook',
-        actorLabel: 'Razorpay Webhook',
-        actorRole: 'system',
-        action: 'webhook_rejected',
-        targetSummary: `${orderId} payment.failed invalid currency (${describeCurrencyForAudit(rawCurrency)} vs ${tx.currency})`,
-        outcome: 'blocked',
-      });
-      return { ok: false as const, status: 400, error: currencyCheck.error };
+      return rejectWebhook(
+        `${orderId} payment.failed invalid currency (${describeCurrencyForAudit(entity.currency)} vs ${tx.currency})`,
+        400,
+        currencyCheck.error
+      );
     }
+
+    // Finding 5.2.1-C: Razorpay payment.failed requires positive integer paise matching expected order amount.
+    const amountCheck = validatePositiveIntegerPaise(entity.amount, 'amount');
+    if (!amountCheck.ok) {
+      return rejectWebhook(
+        `${orderId} payment.failed invalid amount`,
+        400,
+        amountCheck.error
+      );
+    }
+    if (amountCheck.amountPaise !== tx.expectedAmountPaise) {
+      return rejectWebhook(
+        `${orderId} payment.failed amount mismatch (${amountCheck.amountPaise} vs ${tx.expectedAmountPaise})`,
+        400,
+        'Webhook payment amount mismatch.'
+      );
+    }
+
+    const appBinding = validateWebhookBoundApplication(tx, orderId);
+    if (!appBinding.ok) {
+      return rejectWebhook(
+        `${orderId} / ${tx.applicationId || 'unlinked'}: ${appBinding.error}`,
+        appBinding.status,
+        appBinding.error,
+        appBinding.conflict
+      );
+    }
+
+    if (tx.status === 'cancelled') {
+      return rejectWebhook(
+        `${orderId} payment.failed rejected on cancelled transaction`,
+        409,
+        'Cannot mark a cancelled payment transaction as failed.',
+        true
+      );
+    }
+
+    const alreadyFinalized =
+      tx.status === 'successful' ||
+      tx.status === 'verified' ||
+      tx.status === 'refund_initiated' ||
+      tx.status === 'refund_completed';
+
+    if (!alreadyFinalized && tx.paymentId && tx.paymentId !== paymentId) {
+      return rejectWebhook(
+        `${orderId} payment.failed conflicts with existing payment ID`,
+        409,
+        'Webhook payment ID does not match the bound transaction payment ID.',
+        true
+      );
+    }
+    if (
+      !alreadyFinalized &&
+      appBinding.boundApp?.razorpayPaymentId &&
+      appBinding.boundApp.razorpayPaymentId !== paymentId
+    ) {
+      return rejectWebhook(
+        `${orderId} payment.failed conflicts with application payment ID`,
+        409,
+        'Webhook payment ID does not match the bound application payment ID.',
+        true
+      );
+    }
+
+    const idempotencyKey = `${event}:${paymentId}`;
+
+    // Step 8 (Finding 5.2.1-A): Duplicate check runs strictly AFTER all validations succeed.
+    if (processedWebhookPayments.has(idempotencyKey)) {
+      return ackDuplicate(`Ignored duplicate webhook ${event} for ${orderId}`);
+    }
+
     processedWebhookPayments.add(idempotencyKey);
     markWebhookProcessedDirty(idempotencyKey);
-    if (tx.status !== 'successful' && tx.status !== 'verified') {
+
+    if (alreadyFinalized) {
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'payment_conflict',
+        targetSummary: `${orderId} ignored late payment.failed (transaction already ${tx.status})`,
+        outcome: 'warning',
+      });
+    } else {
       tx.status = 'failed';
-      tx.failureReason = String(entity?.error_description || 'Payment failed').slice(0, 240);
+      tx.failureReason = String(entity.error_description || 'Payment failed').slice(0, 240);
+      const existingFailedIds = Array.isArray(tx.failedPaymentIds) ? tx.failedPaymentIds : [];
+      if (!existingFailedIds.includes(paymentId)) {
+        tx.failedPaymentIds = [...existingFailedIds, paymentId];
+      }
       tx.updatedAtIso = new Date().toISOString();
       markPaymentDirty(tx);
       logAudit({
@@ -968,16 +1265,326 @@ export function processRazorpayWebhook(
       });
     }
   } else if (event === 'refund.processed') {
-    processedWebhookPayments.add(idempotencyKey);
-    markWebhookProcessedDirty(idempotencyKey);
-    if (tx) {
-      tx.status = 'refund_completed';
-      tx.updatedAtIso = new Date().toISOString();
-      markPaymentDirty(tx);
+    // Finding 5.2.1-B: Full refund payload, binding, currency, positive paise, cumulative cap, and idempotency checks.
+    const refundWrapper = payload.refund;
+    if (!isPlainObject(refundWrapper) || !isPlainObject(refundWrapper.entity)) {
+      return rejectWebhook('Rejected refund.processed missing refund entity', 400, 'Webhook payload missing refund entity.');
     }
-  } else {
+    const refundEntity = refundWrapper.entity;
+    const refundId = readTrimmedString(refundEntity.id);
+    const refundPaymentId = readTrimmedString(refundEntity.payment_id);
+    if (!refundId) {
+      return rejectWebhook('Rejected refund.processed missing refund id', 400, 'Webhook payload missing refund id.');
+    }
+    if (!refundPaymentId) {
+      return rejectWebhook(
+        `Rejected refund.processed ${refundId} missing payment_id`,
+        400,
+        'Webhook refund payload missing payment_id.'
+      );
+    }
+    if (refundEntity.status !== undefined && refundEntity.status !== 'processed') {
+      return rejectWebhook(
+        `Rejected refund.processed ${refundId} unexpected status`,
+        400,
+        'Webhook refund status must be "processed".'
+      );
+    }
+
+    const refundCurrencyCheck = validateWebhookCurrency(refundEntity.currency, SUPPORTED_PAYMENT_CURRENCY);
+    if (!refundCurrencyCheck.ok) {
+      return rejectWebhook(
+        `refund ${refundId} invalid currency (${describeCurrencyForAudit(refundEntity.currency)} vs INR)`,
+        400,
+        refundCurrencyCheck.error
+      );
+    }
+
+    const refundAmountCheck = validatePositiveIntegerPaise(refundEntity.amount, 'refund amount');
+    if (!refundAmountCheck.ok) {
+      return rejectWebhook(`refund ${refundId} invalid amount`, 400, refundAmountCheck.error);
+    }
+    const refundAmountPaise = refundAmountCheck.amountPaise;
+
+    let paymentOrderId = '';
+    let paymentAmountPaise: number | undefined;
+    let paymentAmountRefundedPaise: number | undefined;
+
+    if (payload.payment !== undefined) {
+      if (!isPlainObject(payload.payment) || !isPlainObject(payload.payment.entity)) {
+        return rejectWebhook(
+          `refund ${refundId} malformed payment entity`,
+          400,
+          'Webhook payment entity is malformed.'
+        );
+      }
+      const paymentEntity = payload.payment.entity;
+      if (paymentEntity.id !== undefined) {
+        const suppliedPayId = readTrimmedString(paymentEntity.id);
+        if (!suppliedPayId || suppliedPayId !== refundPaymentId) {
+          return rejectWebhook(
+            `refund ${refundId} payment entity id mismatch`,
+            409,
+            'Webhook refund payment_id does not match payment entity id.',
+            true
+          );
+        }
+      }
+      if (paymentEntity.order_id !== undefined) {
+        paymentOrderId = readTrimmedString(paymentEntity.order_id);
+        if (!paymentOrderId) {
+          return rejectWebhook(
+            `refund ${refundId} malformed order_id`,
+            400,
+            'Webhook payment order_id is malformed.'
+          );
+        }
+      }
+      if (paymentEntity.currency !== undefined) {
+        const payCurrCheck = validateWebhookCurrency(paymentEntity.currency, SUPPORTED_PAYMENT_CURRENCY);
+        if (!payCurrCheck.ok) {
+          return rejectWebhook(
+            `refund ${refundId} invalid payment currency (${describeCurrencyForAudit(paymentEntity.currency)} vs INR)`,
+            400,
+            payCurrCheck.error
+          );
+        }
+      }
+      if (paymentEntity.amount !== undefined) {
+        const payAmtCheck = validatePositiveIntegerPaise(paymentEntity.amount, 'payment amount');
+        if (!payAmtCheck.ok) {
+          return rejectWebhook(`refund ${refundId} invalid payment amount`, 400, payAmtCheck.error);
+        }
+        paymentAmountPaise = payAmtCheck.amountPaise;
+      }
+      if (paymentEntity.amount_refunded !== undefined) {
+        const refundedCheck = validateNonNegativeIntegerPaise(
+          paymentEntity.amount_refunded,
+          'payment amount_refunded'
+        );
+        if (!refundedCheck.ok) {
+          return rejectWebhook(
+            `refund ${refundId} invalid payment amount_refunded`,
+            400,
+            refundedCheck.error
+          );
+        }
+        paymentAmountRefundedPaise = refundedCheck.amountPaise;
+      }
+    }
+
+    const txByOrder = paymentOrderId ? paymentTransactionsStore.get(paymentOrderId) : undefined;
+    if (paymentOrderId && !txByOrder) {
+      return rejectWebhook(
+        `Rejected refund.processed ${refundId} for untracked order ${paymentOrderId}`,
+        400,
+        'Webhook references an unknown or untracked payment order.'
+      );
+    }
+    const txByPayment = findTxByPaymentId(refundPaymentId);
+    if (txByOrder && txByPayment && txByOrder.orderId !== txByPayment.orderId) {
+      return rejectWebhook(
+        `refund ${refundId} cross-order mismatch (${paymentOrderId} vs ${txByPayment.orderId})`,
+        409,
+        'Refund payment ID is bound to a different order.',
+        true
+      );
+    }
+    const tx = txByOrder || txByPayment;
+    if (!tx) {
+      return rejectWebhook(
+        `Rejected refund.processed ${refundId} for untracked payment ${refundPaymentId}`,
+        400,
+        'Webhook references an unknown or untracked payment transaction.'
+      );
+    }
+    const orderId = tx.orderId;
+
+    if (tx.currency !== SUPPORTED_PAYMENT_CURRENCY) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} unsupported stored tx currency`,
+        400,
+        'Stored transaction currency is unsupported.'
+      );
+    }
+    if (!tx.paymentId || tx.paymentId !== refundPaymentId) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} payment binding mismatch`,
+        409,
+        'Refund payment ID does not match the captured transaction payment ID.',
+        true
+      );
+    }
+    if (paymentAmountPaise !== undefined && paymentAmountPaise !== tx.expectedAmountPaise) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} payment amount mismatch (${paymentAmountPaise} vs ${tx.expectedAmountPaise})`,
+        400,
+        'Webhook payment amount does not match original captured amount.'
+      );
+    }
+    if (paymentAmountRefundedPaise !== undefined && paymentAmountRefundedPaise > tx.expectedAmountPaise) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} provider amount_refunded exceeds captured amount`,
+        400,
+        'Provider amount_refunded exceeds original captured amount.'
+      );
+    }
+    if (isRefundIdBoundToOtherOrder(refundId, orderId)) {
+      return rejectWebhook(
+        `refund ${refundId} already bound to another order`,
+        409,
+        'Refund ID is already bound to another transaction.',
+        true
+      );
+    }
+
+    const appBinding = validateWebhookBoundApplication(tx, orderId, refundPaymentId);
+    if (!appBinding.ok) {
+      return rejectWebhook(
+        `${orderId} / ${tx.applicationId || 'unlinked'}: ${appBinding.error}`,
+        appBinding.status,
+        appBinding.error,
+        appBinding.conflict
+      );
+    }
+
+    const refundEligible =
+      tx.status === 'successful' ||
+      tx.status === 'verified' ||
+      tx.status === 'refund_initiated' ||
+      tx.status === 'refund_completed';
+    if (!refundEligible) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} rejected on ineligible status ${tx.status}`,
+        409,
+        'Cannot apply a refund to an uncaptured or ineligible transaction.',
+        true
+      );
+    }
+
+    const idempotencyKey = `${event}:${refundId}`;
+    const existingEvents = Array.isArray(tx.refundEvents) ? tx.refundEvents : [];
+    const existingEvent = existingEvents.find((evt) => evt.refundId === refundId);
+
+    // Step 8 (Finding 5.2.1-A): Duplicate check runs strictly AFTER all validations succeed.
+    if (processedWebhookPayments.has(idempotencyKey)) {
+      if (
+        existingEvent &&
+        (existingEvent.paymentId !== refundPaymentId ||
+          existingEvent.amountPaise !== refundAmountPaise ||
+          existingEvent.currency !== SUPPORTED_PAYMENT_CURRENCY)
+      ) {
+        return rejectWebhook(
+          `${orderId} mutated replay for refund ${refundId}`,
+          409,
+          'Duplicate refund event conflicts with the previously recorded refund.',
+          true
+        );
+      }
+      if (
+        !existingEvent &&
+        tx.refundId === refundId &&
+        tx.refundAmountPaise !== undefined &&
+        tx.refundAmountPaise !== refundAmountPaise
+      ) {
+        return rejectWebhook(
+          `${orderId} mutated replay for refund ${refundId}`,
+          409,
+          'Duplicate refund event conflicts with the previously recorded refund.',
+          true
+        );
+      }
+      return ackDuplicate(`Ignored duplicate webhook refund.processed for ${orderId} (${refundId})`);
+    }
+
+    if (existingEvent) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} already recorded`,
+        409,
+        'Refund ID has already been recorded for this transaction.',
+        true
+      );
+    }
+
+    const existingRefundTotal = getCumulativeRefundedPaise(tx);
+    if (refundAmountPaise > tx.expectedAmountPaise) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} exceeds captured amount (${refundAmountPaise} > ${tx.expectedAmountPaise})`,
+        400,
+        'Refund amount exceeds original captured payment amount.'
+      );
+    }
+    const newCumulativePaise = existingRefundTotal + refundAmountPaise;
+    if (newCumulativePaise > tx.expectedAmountPaise) {
+      return rejectWebhook(
+        `${orderId} cumulative refund exceeds captured amount (${newCumulativePaise} > ${tx.expectedAmountPaise})`,
+        400,
+        'Cumulative refund amount exceeds original captured payment amount.'
+      );
+    }
+    if (paymentAmountRefundedPaise !== undefined && paymentAmountRefundedPaise < newCumulativePaise) {
+      return rejectWebhook(
+        `${orderId} refund ${refundId} inconsistent provider amount_refunded (${paymentAmountRefundedPaise} < ${newCumulativePaise})`,
+        400,
+        'Provider amount_refunded is inconsistent with cumulative refund total.'
+      );
+    }
+
+    const isFullRefund = newCumulativePaise === tx.expectedAmountPaise;
+    const nowIso = new Date().toISOString();
+    const record: RecordedRefundEvent = {
+      refundId,
+      paymentId: refundPaymentId,
+      amountPaise: refundAmountPaise,
+      currency: SUPPORTED_PAYMENT_CURRENCY,
+      recordedAtIso: nowIso,
+      kind: isFullRefund ? 'full' : 'partial',
+    };
+
     processedWebhookPayments.add(idempotencyKey);
     markWebhookProcessedDirty(idempotencyKey);
+
+    tx.refundEvents = [...existingEvents, record];
+    tx.refundId = refundId;
+    tx.refundedTotalPaise = newCumulativePaise;
+    tx.refundAmountPaise = newCumulativePaise;
+    tx.updatedAtIso = nowIso;
+
+    if (isFullRefund) {
+      tx.refundState = 'full_refunded';
+      tx.status = 'refund_completed';
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'payment_refund_completed',
+        targetSummary: `${orderId} full refund recorded (${refundId}, ${newCumulativePaise}/${tx.expectedAmountPaise} paise)`,
+        outcome: 'success',
+      });
+    } else {
+      // Preserve verified payment record on partial refund; do NOT force inaccurate full reversal.
+      tx.refundState = 'partial_pending_reconciliation';
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'payment_refund_initiated',
+        targetSummary: `${orderId} partial refund recorded (${refundId}, ${newCumulativePaise}/${tx.expectedAmountPaise} paise; reconciliation pending)`,
+        outcome: 'warning',
+      });
+    }
+    markPaymentDirty(tx);
+  } else {
+    // Unsupported well-formed event types are acknowledged without mutating transactions or idempotency state.
+    logAudit({
+      actorId: 'webhook',
+      actorLabel: 'Razorpay Webhook',
+      actorRole: 'system',
+      action: 'webhook_received',
+      targetSummary: `Ignored unsupported webhook event ${event}`,
+      outcome: 'warning',
+    });
+    return { ok: true as const, duplicate: false, ignored: true };
   }
 
   if (getPersistenceBackendMode() === 'local_journal') {
@@ -988,7 +1595,7 @@ export function processRazorpayWebhook(
     actorLabel: 'Razorpay Webhook',
     actorRole: 'system',
     action: 'webhook_received',
-    targetSummary: `Processed ${event} for ${orderId || 'unknown-order'}`,
+    targetSummary: `Processed ${event} webhook`,
     outcome: 'success',
   });
   return { ok: true as const, duplicate: false };

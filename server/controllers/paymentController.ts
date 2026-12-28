@@ -51,7 +51,7 @@ export async function handlePaymentWebhook(req: AuthedRequest, res: Response) {
     sig,
     (req.body || {}) as Record<string, unknown>
   );
-  if (result.ok && !result.duplicate) {
+  if (result.ok && !result.duplicate && !('ignored' in result && result.ignored)) {
     await flushOperationalStateAsync();
   }
   if (!result.ok) return res.status(result.status).json({ error: result.error });

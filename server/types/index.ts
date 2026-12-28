@@ -343,6 +343,15 @@ export interface EncryptedVaultFile {
   storageObjectPath?: string;
 }
 
+export interface RecordedRefundEvent {
+  refundId: string;
+  paymentId: string;
+  amountPaise: number;
+  currency: 'INR';
+  recordedAtIso: string;
+  kind: 'partial' | 'full';
+}
+
 export interface PaymentTransaction {
   id: string;
   orderId: string;
@@ -363,8 +372,12 @@ export interface PaymentTransaction {
   gstAmount: number;
   totalAmount: number;
   failureReason?: string;
+  failedPaymentIds?: string[];
   refundId?: string;
   refundAmountPaise?: number;
+  refundedTotalPaise?: number;
+  refundEvents?: RecordedRefundEvent[];
+  refundState?: 'none' | 'partial_pending_reconciliation' | 'full_refunded';
   createdAtIso: string;
   updatedAtIso: string;
   verifiedAtIso?: string;
