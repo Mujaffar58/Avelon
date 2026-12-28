@@ -365,18 +365,33 @@ export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Res
   return res.json({ ticket });
 }
 
+const ALLOWED_BROADCAST_AUDIENCES = new Set<'all' | 'customer' | 'partner' | 'admin'>([
+  'all',
+  'customer',
+  'partner',
+  'admin',
+]);
+
 export async function handleAdminBroadcast(req: AuthedRequest, res: Response) {
   const title = String(req.body?.title || '').trim().slice(0, 140);
   const message = String(req.body?.message || '').trim().slice(0, 400);
-  const audienceRaw = String(req.body?.audience || 'all').trim().toLowerCase();
-  const audience: 'all' | 'customer' | 'partner' | 'admin' =
-    audienceRaw === 'customer'
-      ? 'customer'
-      : audienceRaw === 'partner'
-        ? 'partner'
-        : audienceRaw === 'admin'
-          ? 'admin'
-          : 'all';
+  const rawAudience = req.body?.audience;
+  if (typeof rawAudience !== 'string' || !rawAudience.trim()) {
+    return res.status(400).json({
+      error: 'Broadcast audience is required. Allowed values: all, customer, partner, admin.',
+    });
+  }
+  const audienceRaw = rawAudience.trim().toLowerCase();
+  if (
+    !ALLOWED_BROADCAST_AUDIENCES.has(
+      audienceRaw as 'all' | 'customer' | 'partner' | 'admin'
+    )
+  ) {
+    return res.status(400).json({
+      error: `Invalid broadcast audience "${audienceRaw.slice(0, 40)}". Allowed values: all, customer, partner, admin.`,
+    });
+  }
+  const audience = audienceRaw as 'all' | 'customer' | 'partner' | 'admin';
   if (title.length < 3 || message.length < 5) {
     return res.status(400).json({ error: 'Broadcast title and message are required.' });
   }

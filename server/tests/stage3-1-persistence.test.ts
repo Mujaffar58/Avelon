@@ -426,10 +426,33 @@ try {
     }, custHeader);
     assert.strictEqual(tktRes.status, 201);
 
-    // Step 8: Process a signed payment webhook event
+    // Step 8: Register bound payment transaction & process a signed payment webhook event
+    const drApp = applicationsStore.get(appId)!;
+    const drAmountPaise = Math.round(drApp.totalAmount * 100);
+    paymentTransactionsStore.set('order_dr_001', {
+      id: 'TXN-DR-001',
+      orderId: 'order_dr_001',
+      applicationId: drApp.id,
+      ownerId: drApp.ownerId,
+      serviceId: drApp.serviceId,
+      serviceOptionId: drApp.serviceOption || 'default',
+      serviceTitle: drApp.serviceTitle,
+      requestMode: drApp.requestMode,
+      expectedAmountPaise: drAmountPaise,
+      currency: 'INR',
+      mode: 'test',
+      status: 'initiated',
+      receipt: 'rcpt_dr_001',
+      govtFee: drApp.govtFee,
+      serviceFee: drApp.serviceFee,
+      gstAmount: drApp.gstAmount,
+      totalAmount: drApp.totalAmount,
+      createdAtIso: new Date().toISOString(),
+      updatedAtIso: new Date().toISOString(),
+    });
     const webhookBody = JSON.stringify({
       event: 'payment.captured',
-      payload: { payment: { entity: { id: 'pay_dr_001', order_id: 'order_dr_001', amount: 10000 } } },
+      payload: { payment: { entity: { id: 'pay_dr_001', order_id: 'order_dr_001', amount: drAmountPaise, currency: 'INR' } } },
     });
     const whSig = crypto.createHmac('sha256', TEST_RZP_WEBHOOK_SECRET).update(webhookBody).digest('hex');
     const whRes = await reqJson(baseUrl, 'POST', '/api/payments/webhook', JSON.parse(webhookBody), {

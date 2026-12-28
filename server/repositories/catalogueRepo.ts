@@ -433,16 +433,53 @@ const LEGACY_SERVICE_ALIASES: Record<string, string> = {
   'udyam-reg': 'udyam-msme-registration',
 };
 
+export const FEE_CALCULATION_VERSION = '5.1.0';
+
 /**
- * Dynamically validates any service & option against the active published catalogue
- * (all categories, services, extra charges, and admin-edited pricing/options).
+ * Strictly validates requestMode. Accepts canonical 'pay_now' / 'consult_first'
+ * (case-insensitive) and defaults to 'pay_now' ONLY when omitted for legacy callers.
  */
-export function resolveServiceFee(
+export function normalizeRequestMode(
+  raw: unknown
+): { ok: true; mode: 'pay_now' | 'consult_first'; explicit: boolean } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, mode: 'pay_now', explicit: false };
+  }
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      error: 'Invalid requestMode. Allowed values: "pay_now" or "consult_first".',
+    };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'pay_now' || normalized === 'consult_first') {
+    return { ok: true, mode: normalized, explicit: true };
+  }
+  return {
+    ok: false,
+    error: `Invalid requestMode "${raw.slice(0, 40)}". Allowed values: "pay_now" or "consult_first".`,
+  };
+}
+
+/**
+ * Dynamically validates service, option, and requestMode against the active published catalogue
+ * and computes authoritative server-side fees (never falling back to Pay Now for Consult First).
+ */
+export function resolveServiceFeeDetailed(
   serviceIdRaw: string,
-  optionIdRaw?: string
-): ResolvedServiceFee | null {
+  optionIdRaw?: string,
+  requestModeRaw?: unknown
+): { ok: true; fee: ResolvedServiceFee } | { ok: false; status: number; error: string } {
   const cleanId = (serviceIdRaw || '').trim();
-  if (!cleanId) return null;
+  if (!cleanId) {
+    return { ok: false, status: 400, error: 'Service ID is required.' };
+  }
+
+  const modeParsed = normalizeRequestMode(requestModeRaw);
+  if (!modeParsed.ok) {
+    return { ok: false, status: 400, error: modeParsed.error };
+  }
+  const requestMode = modeParsed.mode;
 
   const catalogue = getActiveCatalogue();
   let service = catalogue.services.find(
@@ -454,10 +491,20 @@ export function resolveServiceFee(
     service = catalogue.services.find((s) => s.id === aliasTarget || s.slug === aliasTarget);
   }
 
-  if (!service) return null;
+  if (!service) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Selected service or option is unavailable or not found in the active catalogue.',
+    };
+  }
 
   if (!service.active || service.visibility === 'hidden' || service.visibility === 'coming_soon') {
-    return null;
+    return {
+      ok: false,
+      status: 400,
+      error: 'Selected service is currently unavailable.',
+    };
   }
 
   const activeOptions = (service.options || []).filter((o) => o.active !== false);
@@ -466,33 +513,100 @@ export function resolveServiceFee(
     : activeOptions[0];
 
   if (optionIdRaw && activeOptions.length > 0 && !selectedOption) {
-    return null;
+    return {
+      ok: false,
+      status: 400,
+      error: 'Selected service option is unavailable or not found in the active catalogue.',
+    };
   }
 
-  const baseFee = Math.max(
+  const standardBaseFee = Math.max(
     0,
     Math.round(selectedOption ? selectedOption.feeAmount : service.baseAssistanceFee || 0)
   );
-  const extra = getServiceExtraChargesTotal(service);
-  const serviceFee = baseFee + extra.taxable + extra.nonTaxable;
-  const govtFee = 0;
-  const gstAmount = Math.round((baseFee + extra.taxable) * 0.18);
-  const totalAmount = govtFee + serviceFee + gstAmount;
+  const calculatedAtIso = new Date().toISOString();
+
+  let selectedBaseFee = 0;
+  let serviceFee = 0;
+  let govtFee = 0;
+  let gstAmount = 0;
+  let totalAmount = 0;
+
+  if (requestMode === 'consult_first') {
+    if (service.consultFirstEnabled !== true) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Consult First mode is not enabled for this service.',
+      };
+    }
+    const rawConsultFee = service.consultationFee;
+    if (rawConsultFee !== undefined && rawConsultFee !== null) {
+      if (typeof rawConsultFee !== 'number' || !Number.isFinite(rawConsultFee) || rawConsultFee < 0) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Consultation fee configuration for this service is invalid.',
+        };
+      }
+      selectedBaseFee = Math.round(rawConsultFee);
+    } else {
+      // Explicit policy: omitted consultationFee on a consultFirstEnabled service means free consultation (₹0)
+      selectedBaseFee = 0;
+    }
+    // Never add standard option fee or extra charges to Consult First quote
+    serviceFee = selectedBaseFee;
+    govtFee = 0;
+    gstAmount = Math.round(selectedBaseFee * 0.18);
+    totalAmount = govtFee + serviceFee + gstAmount;
+  } else {
+    if (service.payNowEnabled === false) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Pay Now mode is not enabled for this service.',
+      };
+    }
+    selectedBaseFee = standardBaseFee;
+    const extra = getServiceExtraChargesTotal(service);
+    serviceFee = selectedBaseFee + extra.taxable + extra.nonTaxable;
+    govtFee = 0;
+    gstAmount = Math.round((selectedBaseFee + extra.taxable) * 0.18);
+    totalAmount = govtFee + serviceFee + gstAmount;
+  }
 
   return {
-    serviceId: cleanId,
-    optionId: selectedOption?.id || 'default',
-    title: service.name,
-    optionLabel: selectedOption?.label || service.name,
-    categoryLabel: getCategoryName(catalogue.categories, service.categoryId),
-    govtFee,
-    serviceFee,
-    gstAmount,
-    totalAmount,
-    recommendedAssignee: service.assignedTeam || 'Internal Ops',
-    serviceRoute: mapDeliveryModeToRoute(service.deliveryMode),
-    catalogueVersion: catalogue.publishedVersion ?? 1,
+    ok: true,
+    fee: {
+      serviceId: cleanId,
+      optionId: selectedOption?.id || 'default',
+      title: service.name,
+      optionLabel: selectedOption?.label || service.name,
+      categoryLabel: getCategoryName(catalogue.categories, service.categoryId),
+      requestMode,
+      standardBaseFee,
+      selectedBaseFee,
+      govtFee,
+      serviceFee,
+      gstAmount,
+      totalAmount,
+      currency: 'INR',
+      feeCalculationVersion: FEE_CALCULATION_VERSION,
+      calculatedAtIso,
+      recommendedAssignee: service.assignedTeam || 'Internal Ops',
+      serviceRoute: mapDeliveryModeToRoute(service.deliveryMode),
+      catalogueVersion: catalogue.publishedVersion ?? 1,
+    },
   };
+}
+
+export function resolveServiceFee(
+  serviceIdRaw: string,
+  optionIdRaw?: string,
+  requestModeRaw?: unknown
+): ResolvedServiceFee | null {
+  const result = resolveServiceFeeDetailed(serviceIdRaw, optionIdRaw, requestModeRaw);
+  return result.ok ? result.fee : null;
 }
 
 // Initialize local disk caches on module load strictly in local_journal mode

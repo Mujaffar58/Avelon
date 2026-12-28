@@ -3,6 +3,7 @@ import type { Request } from 'express';
 export type AccountRole = 'customer' | 'partner_pending' | 'partner' | 'staff' | 'admin';
 export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
 export type SessionScope = 'customer' | 'partner' | 'admin';
+export type RequestMode = 'pay_now' | 'consult_first';
 
 export interface ConsentRecord {
   policyVersion: string;
@@ -68,6 +69,7 @@ export type AuditAction =
   | 'app_assigned'
   | 'payment_verified'
   | 'payment_failed'
+  | 'payment_conflict'
   | 'payment_cancelled'
   | 'payment_refund_initiated'
   | 'payment_refund_completed'
@@ -249,6 +251,13 @@ export interface ServerApplication {
   /** Optimistic concurrency version incremented on every mutation */
   docVersion?: number;
   updatedAtMs?: number;
+  /** Authoritative request mode & financial snapshot (optional for historical records) */
+  requestMode?: RequestMode;
+  standardBaseFee?: number;
+  selectedBaseFee?: number;
+  currency?: 'INR';
+  feeCalculationVersion?: string;
+  calculatedAtIso?: string;
   /** Published catalogue version number active at submission time */
   catalogueVersion?: number;
   /** Immutable snapshot of the service configuration and fee quote at submission time */
@@ -259,10 +268,15 @@ export interface ServerApplication {
     title: string;
     optionLabel: string;
     categoryLabel: string;
+    requestMode?: RequestMode;
+    standardBaseFee?: number;
+    selectedBaseFee?: number;
     govtFee: number;
     serviceFee: number;
     gstAmount: number;
     totalAmount: number;
+    currency?: 'INR';
+    feeCalculationVersion?: string;
     serviceRoute: 'self_service' | 'assisted' | 'centre_visit' | 'partner';
     recommendedAssignee: string;
     capturedAtIso: string;
@@ -338,6 +352,7 @@ export interface PaymentTransaction {
   serviceId: string;
   serviceOptionId: string;
   serviceTitle: string;
+  requestMode?: RequestMode;
   expectedAmountPaise: number;
   currency: 'INR';
   mode: 'test' | 'live';
@@ -378,10 +393,16 @@ export interface ResolvedServiceFee {
   title: string;
   optionLabel: string;
   categoryLabel: string;
+  requestMode: RequestMode;
+  standardBaseFee: number;
+  selectedBaseFee: number;
   govtFee: number;
   serviceFee: number;
   gstAmount: number;
   totalAmount: number;
+  currency: 'INR';
+  feeCalculationVersion: string;
+  calculatedAtIso: string;
   recommendedAssignee: string;
   serviceRoute: 'self_service' | 'assisted' | 'centre_visit' | 'partner';
   catalogueVersion?: number;

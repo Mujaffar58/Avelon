@@ -18,11 +18,13 @@ export async function handleCreateOrder(req: AuthedRequest, res: Response) {
     serviceId: typeof req.body?.serviceId === 'string' ? req.body.serviceId : '',
     serviceOption: typeof req.body?.serviceOption === 'string' ? req.body.serviceOption : undefined,
     applicationId: typeof req.body?.applicationId === 'string' ? req.body.applicationId : undefined,
+    requestMode: req.body?.requestMode,
   });
   if (!result.ok) {
     return res.status(result.status).json({
       error: result.error,
       ...(result.configured === false ? { configured: false } : {}),
+      ...(result.existingOrderId ? { existingOrderId: result.existingOrderId } : {}),
     });
   }
   return res.status(201).json(result.data);
@@ -35,7 +37,11 @@ export async function handleVerifyPayment(req: AuthedRequest, res: Response) {
     razorpay_signature: String(req.body?.razorpay_signature || ''),
     applicationId: typeof req.body?.applicationId === 'string' ? req.body.applicationId : undefined,
   });
-  await flushOperationalStateAsync();
+  if (result.ok && !result.data.duplicate) {
+    await flushOperationalStateAsync();
+  } else if (!result.ok && result.status !== 409 && result.status !== 403) {
+    await flushOperationalStateAsync();
+  }
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json(result.data);
 }

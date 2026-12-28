@@ -58,6 +58,7 @@ import {
   uploadEncryptedVaultFile,
   verifyRazorpayPayment,
 } from '../utils/workflowApi';
+import { classifySubmissionOutcome } from '../utils/applicationMerge';
 import { getAuthToken } from '../utils/authApi';
 import {
   applyInputFormat,
@@ -222,6 +223,7 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [paymentNotice, setPaymentNotice] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [submittedRecord, setSubmittedRecord] = useState<ApplicationRecord | null>(null);
   const [showAssistTip, setShowAssistTip] = useState(false);
 
@@ -569,6 +571,7 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
     setProceedMode(chosenMode);
     setSubmitError(null);
     setPaymentNotice(null);
+    setSyncNotice(null);
     setSubmitting(true);
 
     const mobileDigits = mobile.replace(/\D/g, '').slice(-10);
@@ -692,6 +695,7 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
           serviceModule: service.id,
           serviceOption: selectedOption?.id || 'default',
           serviceRoute: modeMeta.routeId,
+          requestMode: chosenMode,
           serviceDetails,
         },
         idToken ? { firebaseIdToken: idToken } : undefined
@@ -702,12 +706,9 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
         return;
       }
 
+      // Backend record is canonical and authoritative for ID, mode, fees, snapshot, status, paymentStatus
       let persisted: ApplicationRecord = {
         ...serverRes.data.application,
-        serviceModule: service.id,
-        serviceOption: selectedOption?.id || 'default',
-        serviceRoute: modeMeta.routeId,
-        serviceDetails,
       };
 
       // Online payment flow (Razorpay TEST mode only)
@@ -720,9 +721,10 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
           !cfgRes.data.liveBlocked
         ) {
           const orderRes = await createRazorpayOrder({
-            serviceId: service.id,
-            serviceOption: selectedOption?.id || 'default',
+            serviceId: persisted.serviceId,
+            serviceOption: persisted.serviceOption || selectedOption?.id || 'default',
             applicationId: persisted.id,
+            requestMode: persisted.requestMode || chosenMode,
           });
           if (orderRes.ok) {
             const loaded = await loadRazorpayCheckoutScript();
@@ -798,13 +800,33 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
         }
       }
 
-      // Secondary non-blocking Firestore mirror for Firebase-authenticated users
+      // Secondary non-blocking Firestore mirror for Firebase-authenticated users.
+      // Failure MUST NOT silently vanish or invalidate the already-persisted backend application.
       if (firebaseUser) {
         const safeMirror: ApplicationRecord = {
           ...persisted,
           paymentStatus: persisted.paymentStatus === 'verified' ? 'pending' : (persisted.paymentStatus ?? 'pending'),
         };
-        void syncApplicationToFirestore(safeMirror).catch(() => undefined);
+        let mirrorOk = false;
+        try {
+          await syncApplicationToFirestore(safeMirror);
+          mirrorOk = true;
+        } catch (mirrorErr) {
+          console.warn(
+            'Secondary Firestore mirror failed for application',
+            persisted.id,
+            mirrorErr instanceof Error ? mirrorErr.message : 'sync_error'
+          );
+        }
+        const outcome = classifySubmissionOutcome({
+          backendOk: true,
+          mirrorAttempted: true,
+          mirrorOk,
+          requestId: persisted.id,
+        });
+        if (outcome.syncNotice) {
+          setSyncNotice(outcome.syncNotice);
+        }
         void createNotificationInFirestore(firebaseUser.uid, {
           kind: 'status',
           title: isConsult
@@ -2222,6 +2244,15 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
                 {paymentNotice && (
                   <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl px-4 py-2.5 max-w-md mx-auto">
                     {paymentNotice}
+                  </p>
+                )}
+
+                {syncNotice && (
+                  <p
+                    role="status"
+                    className="text-xs text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-xl px-4 py-2.5 max-w-md mx-auto"
+                  >
+                    {syncNotice}
                   </p>
                 )}
 

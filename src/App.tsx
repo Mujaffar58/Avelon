@@ -51,6 +51,7 @@ import {
   fetchPartnerApplications,
   syncApplicationsToServer,
 } from './utils/workflowApi';
+import { mergeCanonicalApplications } from './utils/applicationMerge';
 import { AdminPortalGate } from './components/AdminPortalGate';
 import type { AdminTab } from './components/AdminQueueView';
 const AdminQueueView = lazy(() =>
@@ -177,26 +178,7 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
-function mergeApplications(
-  primary: ApplicationRecord[],
-  secondary: ApplicationRecord[]
-): ApplicationRecord[] {
-  const map = new Map<string, ApplicationRecord>();
-  for (const item of secondary) {
-    if (item && item.id) map.set(item.id, item);
-  }
-  for (const item of primary) {
-    if (item && item.id) {
-      const existing = map.get(item.id);
-      map.set(item.id, existing ? { ...existing, ...item } : item);
-    }
-  }
-  return Array.from(map.values()).sort((a, b) => {
-    const ta = a.createdAtIso ? Date.parse(a.createdAtIso) : 0;
-    const tb = b.createdAtIso ? Date.parse(b.createdAtIso) : 0;
-    return tb - ta;
-  });
-}
+const mergeApplications = mergeCanonicalApplications;
 
 export default function App() {
   const { lang, setLang, t } = useLanguage();

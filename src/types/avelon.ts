@@ -309,6 +309,12 @@ export interface ApplicationRecord {
   officialRefNumber?: string;
   appointmentDetails?: string;
   serviceDetails?: Record<string, unknown>;
+  requestMode?: 'pay_now' | 'consult_first';
+  standardBaseFee?: number;
+  selectedBaseFee?: number;
+  currency?: 'INR';
+  feeCalculationVersion?: string;
+  calculatedAtIso?: string;
   catalogueVersion?: number;
   serviceConfigSnapshot?: {
     versionNumber: number;
@@ -317,10 +323,15 @@ export interface ApplicationRecord {
     title: string;
     optionLabel: string;
     categoryLabel: string;
+    requestMode?: 'pay_now' | 'consult_first';
+    standardBaseFee?: number;
+    selectedBaseFee?: number;
     govtFee: number;
     serviceFee: number;
     gstAmount: number;
     totalAmount: number;
+    currency?: 'INR';
+    feeCalculationVersion?: string;
     serviceRoute: ServiceRouteId;
     recommendedAssignee: string;
     capturedAtIso: string;

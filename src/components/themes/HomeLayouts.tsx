@@ -22,6 +22,7 @@ import { ApplicationRecord, UserProfile } from '../../types/avelon';
 import { CatalogueService, DELIVERY_MODE_META } from '../../types/catalogue';
 import { formatINR } from '../../utils/security';
 import { AVELON_EASE, AVELON_SPRING } from '../motion/AvelonMotion';
+import { LiveTrackingBanner } from '../LiveTrackingBanner';
 import { SafeImage } from '../SafeImage';
 import { getCatalogueIcon } from '../ServiceIcon';
 
@@ -240,61 +241,13 @@ export function ExpressHomeLayout({
         </div>
       </motion.section>
 
-      {/* All Live Requests — Horizontal Swipe Carousel (Same Card Structure) */}
+      {/* Single Fixed Red Tracking Card — Pending Requests Slide Inside (2 Preview Options) */}
       {liveApps.length > 0 && (
-        <motion.section
-          initial={{ opacity: 0, y: 14, scale: 0.985 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.42, delay: 0.16, ease: AVELON_EASE }}
-          className="space-y-2.5"
-        >
-          {liveApps.length > 1 && (
-            <div className="flex items-center justify-between px-1">
-              <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                {t.liveRequest}s ({liveApps.length})
-              </p>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                Swipe sideways to view all →
-              </span>
-            </div>
-          )}
-          <div className="flex gap-3 overflow-x-auto snap-x snap-mandatory pb-2 -mx-1 px-1">
-            {liveApps.map((app, idx) => (
-              <div
-                key={app.id}
-                className={`avelon-banner-sheen rounded-3xl avelon-banner p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-md snap-start shrink-0 ${
-                  liveApps.length === 1
-                    ? 'w-full'
-                    : isMobilePreview
-                      ? 'w-[90%]'
-                      : 'w-[90%] sm:w-[78%] lg:w-[68%]'
-                }`}
-              >
-                <div className="relative z-10 min-w-0">
-                  <p className="text-xs avelon-banner-accent font-medium">
-                    {t.liveRequest} {liveApps.length > 1 ? `${idx + 1}/${liveApps.length}` : ''} · {app.id}
-                  </p>
-                  <h2 className="font-display text-lg font-bold mt-0.5 truncate">
-                    {app.serviceTitle} — {translateStatusLabel(app.status, t)}
-                  </h2>
-                  <p className="text-xs opacity-80 mt-1">
-                    {app.assignedTo} · {formatINR(app.totalAmount)}
-                  </p>
-                </div>
-                <motion.button
-                  type="button"
-                  whileHover={{ scale: 1.03 }}
-                  whileTap={{ scale: 0.95 }}
-                  onClick={onOpenApplications}
-                  className="group relative z-10 min-h-[44px] px-5 rounded-full bg-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer border border-white/15 shadow-sm"
-                >
-                  {t.trackLive}
-                  <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-1" />
-                </motion.button>
-              </div>
-            ))}
-          </div>
-        </motion.section>
+        <LiveTrackingBanner
+          liveApps={liveApps}
+          isMobilePreview={isMobilePreview}
+          onOpenApplications={onOpenApplications}
+        />
       )}
 
       {/* Citizen Readiness & Transparency Hub (replaces repeated category rows) */}

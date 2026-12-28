@@ -1,7 +1,13 @@
 import crypto from 'crypto';
 import { getPersistenceBackendMode, getRazorpayConfig } from '../config/env.js';
-import { canAccessPayment } from '../middleware/authorization.js';
-import { resolveServiceFee } from '../repositories/catalogueRepo.js';
+import {
+  TERMINAL_APPLICATION_STATUSES,
+  canAccessPayment,
+} from '../middleware/authorization.js';
+import {
+  normalizeRequestMode,
+  resolveServiceFeeDetailed,
+} from '../repositories/catalogueRepo.js';
 import {
   applicationsStore,
   flushOperationalState,
@@ -14,9 +20,115 @@ import {
   processedWebhookPayments,
   pushNotification,
 } from '../repositories/store.js';
-import type { PaymentTransaction, ServerApplication, ServerUser } from '../types/index.js';
+import type {
+  PaymentTransaction,
+  RequestMode,
+  ServerApplication,
+  ServerUser,
+  WorkflowStatus,
+} from '../types/index.js';
 import { verifyHmacSha256 } from '../utils/crypto.js';
 import { displayDate, shortTimestamp } from '../utils/formatting.js';
+
+const INELIGIBLE_PAYMENT_STATUSES = new Set<WorkflowStatus>([
+  ...TERMINAL_APPLICATION_STATUSES,
+  'PAN Allotted',
+  'Approved / Issued / Updated',
+  'Refund Pending',
+  'Refunded',
+]);
+
+// In-process concurrency guard to prevent racing verify calls on the same order
+const verifyingOrders = new Set<string>();
+
+function isPaymentIdBoundToOtherOrder(paymentId: string, expectedOrderId: string): boolean {
+  if (!paymentId) return false;
+  for (const [ordId, existingTx] of paymentTransactionsStore.entries()) {
+    if (ordId !== expectedOrderId && existingTx.paymentId === paymentId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findActiveOrderForApplication(appId: string): PaymentTransaction | undefined {
+  for (const tx of paymentTransactionsStore.values()) {
+    if (
+      tx.applicationId === appId &&
+      (tx.status === 'initiated' || tx.status === 'pending')
+    ) {
+      return tx;
+    }
+  }
+  return undefined;
+}
+
+function validateTxApplicationBinding(
+  tx: PaymentTransaction,
+  appRecord: ServerApplication,
+  orderId: string
+): { ok: true } | { ok: false; status: number; error: string; conflict: boolean } {
+  if (appRecord.ownerId !== tx.ownerId) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Payment order owner does not match application owner.',
+      conflict: true,
+    };
+  }
+  if (appRecord.serviceId !== tx.serviceId) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Payment order service does not match this application.',
+      conflict: true,
+    };
+  }
+  const appOption = appRecord.serviceOption || 'default';
+  const txOption = tx.serviceOptionId || 'default';
+  if (appOption !== txOption) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Payment order option does not match this application.',
+      conflict: true,
+    };
+  }
+  if (tx.requestMode && appRecord.requestMode && tx.requestMode !== appRecord.requestMode) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Payment order request mode does not match this application.',
+      conflict: true,
+    };
+  }
+  if (appRecord.currency && appRecord.currency !== tx.currency) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Payment currency does not match this application.',
+      conflict: false,
+    };
+  }
+  if (appRecord.razorpayOrderId && appRecord.razorpayOrderId !== orderId) {
+    return {
+      ok: false,
+      status: 409,
+      error: 'Application is already bound to a different Razorpay order.',
+      conflict: true,
+    };
+  }
+  const expectedPaise = Math.round(appRecord.totalAmount * 100);
+  if (tx.expectedAmountPaise !== expectedPaise) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Payment amount does not match this application fee.',
+      conflict: false,
+    };
+  }
+  return { ok: true };
+}
 
 function markApplicationPaymentVerified(
   appRecord: ServerApplication,
@@ -74,6 +186,7 @@ export async function createRazorpayOrder(
     serviceId: string;
     serviceOption?: string;
     applicationId?: string;
+    requestMode?: unknown;
   }
 ) {
   const rzp = getRazorpayConfig();
@@ -96,15 +209,122 @@ export async function createRazorpayOrder(
     };
   }
 
-  const fee = resolveServiceFee(input.serviceId, input.serviceOption);
-  if (!fee) {
-    return {
-      ok: false as const,
-      status: 400,
-      error: 'Selected service or option is not valid in the active catalogue.',
-    };
+  const requestedMode = normalizeRequestMode(input.requestMode);
+  if (!requestedMode.ok) {
+    return { ok: false as const, status: 400, error: requestedMode.error };
   }
-  if (fee.totalAmount <= 0) {
+
+  let boundApp: ServerApplication | undefined;
+  let effectiveRequestMode: RequestMode = requestedMode.mode;
+  let authoritativeServiceId = (input.serviceId || '').trim();
+  let authoritativeOptionId = input.serviceOption?.trim();
+  let serviceTitle = '';
+  let govtFee = 0;
+  let serviceFee = 0;
+  let gstAmount = 0;
+  let totalAmount = 0;
+  let ownerId = caller.id;
+
+  if (input.applicationId) {
+    boundApp = applicationsStore.get(input.applicationId.trim());
+    if (!boundApp) {
+      return { ok: false as const, status: 404, error: 'Application not found.' };
+    }
+    if (boundApp.ownerId !== caller.id && caller.role !== 'admin') {
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Not authorized to pay for this application.',
+      };
+    }
+    if (boundApp.paymentStatus === 'verified' || boundApp.paymentStatus === 'successful') {
+      return {
+        ok: false as const,
+        status: 409,
+        error: 'This application has already been paid and verified.',
+      };
+    }
+    if (INELIGIBLE_PAYMENT_STATUSES.has(boundApp.status)) {
+      return {
+        ok: false as const,
+        status: 409,
+        error: `Applications in "${boundApp.status}" status are not eligible for payment.`,
+      };
+    }
+    if (boundApp.currency && boundApp.currency !== 'INR') {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Unsupported application currency for Razorpay order creation.',
+      };
+    }
+    if (authoritativeServiceId && authoritativeServiceId !== boundApp.serviceId) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Requested service does not match the bound application.',
+      };
+    }
+    if (
+      authoritativeOptionId &&
+      boundApp.serviceOption &&
+      authoritativeOptionId !== boundApp.serviceOption
+    ) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Requested service option does not match the bound application.',
+      };
+    }
+    if (requestedMode.explicit && boundApp.requestMode && requestedMode.mode !== boundApp.requestMode) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Requested payment mode does not match the bound application.',
+      };
+    }
+
+    const activeExisting = findActiveOrderForApplication(boundApp.id);
+    if (activeExisting) {
+      return {
+        ok: false as const,
+        status: 409,
+        error: 'An active payment order already exists for this application.',
+        existingOrderId: activeExisting.orderId,
+      };
+    }
+
+    // Bind against authoritative immutable application snapshot (preserves historical pricing)
+    ownerId = boundApp.ownerId;
+    authoritativeServiceId = boundApp.serviceId;
+    authoritativeOptionId = boundApp.serviceOption || 'default';
+    effectiveRequestMode = boundApp.requestMode || (requestedMode.explicit ? requestedMode.mode : 'pay_now');
+    serviceTitle = boundApp.serviceTitle;
+    govtFee = boundApp.govtFee;
+    serviceFee = boundApp.serviceFee;
+    gstAmount = boundApp.gstAmount;
+    totalAmount = boundApp.totalAmount;
+  } else {
+    const feeRes = resolveServiceFeeDetailed(
+      authoritativeServiceId,
+      authoritativeOptionId,
+      effectiveRequestMode
+    );
+    if (!feeRes.ok) {
+      return { ok: false as const, status: feeRes.status, error: feeRes.error };
+    }
+    authoritativeServiceId = feeRes.fee.serviceId;
+    authoritativeOptionId = feeRes.fee.optionId;
+    effectiveRequestMode = feeRes.fee.requestMode;
+    serviceTitle = feeRes.fee.title;
+    govtFee = feeRes.fee.govtFee;
+    serviceFee = feeRes.fee.serviceFee;
+    gstAmount = feeRes.fee.gstAmount;
+    totalAmount = feeRes.fee.totalAmount;
+  }
+
+  const amountPaise = Math.round(totalAmount * 100);
+  if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
     return {
       ok: false as const,
       status: 400,
@@ -112,29 +332,6 @@ export async function createRazorpayOrder(
     };
   }
 
-  // Optional application ownership & duplicate-payment guard
-  if (input.applicationId) {
-    const app = applicationsStore.get(input.applicationId);
-    if (!app) {
-      return { ok: false as const, status: 404, error: 'Application not found.' };
-    }
-    if (app.ownerId !== caller.id && caller.role !== 'admin') {
-      return {
-        ok: false as const,
-        status: 403,
-        error: 'Not authorized to pay for this application.',
-      };
-    }
-    if (app.paymentStatus === 'verified' || app.paymentStatus === 'successful') {
-      return {
-        ok: false as const,
-        status: 409,
-        error: 'This application has already been paid and verified.',
-      };
-    }
-  }
-
-  const amountPaise = fee.totalAmount * 100;
   const receipt = `avl_${Date.now()}_${crypto.randomInt(100, 999)}`;
 
   try {
@@ -150,15 +347,18 @@ export async function createRazorpayOrder(
         currency: 'INR',
         receipt,
         notes: {
-          serviceId: fee.serviceId,
-          optionId: fee.optionId,
-          applicationId: input.applicationId || '',
+          serviceId: authoritativeServiceId,
+          optionId: authoritativeOptionId || 'default',
+          applicationId: boundApp?.id || '',
+          requestMode: effectiveRequestMode,
         },
       }),
     });
 
     const orderData = (await rzpRes.json().catch(() => ({}))) as {
       id?: string;
+      amount?: number;
+      currency?: string;
       error?: { description?: string };
     };
     if (!rzpRes.ok || !orderData.id) {
@@ -168,40 +368,84 @@ export async function createRazorpayOrder(
         error: orderData.error?.description || 'Razorpay order creation failed.',
       };
     }
+    if (orderData.amount !== undefined && Number(orderData.amount) !== amountPaise) {
+      return {
+        ok: false as const,
+        status: 502,
+        error: 'Gateway returned an order amount mismatch.',
+      };
+    }
+    if (orderData.currency && String(orderData.currency).toUpperCase() !== 'INR') {
+      return {
+        ok: false as const,
+        status: 502,
+        error: 'Gateway returned an unexpected order currency.',
+      };
+    }
 
     const nowIso = new Date().toISOString();
     const tx: PaymentTransaction = {
       id: `TXN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
       orderId: orderData.id,
-      applicationId: input.applicationId,
-      ownerId: caller.id,
-      serviceId: fee.serviceId,
-      serviceOptionId: fee.optionId,
-      serviceTitle: fee.title,
+      ...(boundApp ? { applicationId: boundApp.id } : {}),
+      ownerId,
+      serviceId: authoritativeServiceId,
+      serviceOptionId: authoritativeOptionId || 'default',
+      serviceTitle,
+      requestMode: effectiveRequestMode,
       expectedAmountPaise: amountPaise,
       currency: 'INR',
       mode: rzp.mode,
       status: 'initiated',
       receipt,
-      govtFee: fee.govtFee,
-      serviceFee: fee.serviceFee,
-      gstAmount: fee.gstAmount,
-      totalAmount: fee.totalAmount,
+      govtFee,
+      serviceFee,
+      gstAmount,
+      totalAmount,
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
     };
+
+    const prevAppOrderId = boundApp?.razorpayOrderId;
     paymentTransactionsStore.set(orderData.id, tx);
     markPaymentDirty(tx);
+    if (boundApp) {
+      boundApp.razorpayOrderId = orderData.id;
+      boundApp.updatedAt = displayDate();
+      markApplicationDirty(boundApp);
+    }
+
+    try {
+      await flushOperationalStateAsync();
+    } catch {
+      paymentTransactionsStore.delete(orderData.id);
+      if (boundApp) {
+        boundApp.razorpayOrderId = prevAppOrderId;
+        markApplicationDirty(boundApp);
+      }
+      logAudit({
+        actorId: caller.id,
+        actorLabel: 'Payment Gateway',
+        actorRole: caller.role,
+        action: 'persistence_error',
+        targetSummary: `${orderData.id} binding persistence failed`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 500,
+        error: 'Could not securely persist payment order binding. Please try again.',
+      };
+    }
 
     logAudit({
       actorId: caller.id,
       actorLabel: 'Payment Gateway',
       actorRole: caller.role,
       action: 'razorpay_order_created',
-      targetSummary: `${orderData.id} (${fee.title} · ₹${fee.totalAmount} · ${rzp.mode})`,
+      targetSummary: `${orderData.id} (${serviceTitle} · ${effectiveRequestMode} · ₹${totalAmount} · ${rzp.mode})`,
       outcome: 'success',
     });
-    await flushOperationalStateAsync();
 
     return {
       ok: true as const,
@@ -210,14 +454,15 @@ export async function createRazorpayOrder(
         transactionId: tx.id,
         amountPaise,
         currency: 'INR',
+        requestMode: effectiveRequestMode,
         mode: rzp.mode,
         keyId: rzp.keyId,
-        serviceTitle: fee.title,
+        serviceTitle,
         breakdown: {
-          govtFee: fee.govtFee,
-          serviceFee: fee.serviceFee,
-          gstAmount: fee.gstAmount,
-          totalAmount: fee.totalAmount,
+          govtFee,
+          serviceFee,
+          gstAmount,
+          totalAmount,
         },
       },
     };
@@ -251,108 +496,224 @@ export function verifyRazorpayPayment(
   const orderId = (input.razorpay_order_id || '').trim();
   const paymentId = (input.razorpay_payment_id || '').trim();
   const signature = (input.razorpay_signature || '').trim();
+  const submittedAppId = (input.applicationId || '').trim();
+
   if (!orderId || !paymentId || !signature) {
     return { ok: false as const, status: 400, error: 'Missing Razorpay verification fields.' };
   }
 
-  const tx = paymentTransactionsStore.get(orderId);
-  if (!tx) {
+  if (verifyingOrders.has(orderId)) {
     return {
       ok: false as const,
-      status: 400,
-      error: 'Payment order is missing, expired, or was not created through this server.',
-    };
-  }
-  if (!canAccessPayment(caller, tx)) {
-    return {
-      ok: false as const,
-      status: 403,
-      error: 'This payment order belongs to a different account.',
-    };
-  }
-  if (input.applicationId && tx.applicationId && input.applicationId !== tx.applicationId) {
-    return {
-      ok: false as const,
-      status: 400,
-      error: 'Payment order is bound to a different application.',
-    };
-  }
-  if (tx.status === 'successful' || tx.status === 'verified') {
-    return {
-      ok: true as const,
-      data: {
-        verified: true,
-        orderId,
-        paymentId: tx.paymentId || paymentId,
-        transactionId: tx.id,
-        duplicate: true,
-      },
+      status: 409,
+      error: 'Payment verification is already in progress for this order.',
     };
   }
 
-  const validSig = verifyHmacSha256(`${orderId}|${paymentId}`, rzp.keySecret, signature);
-  if (!validSig) {
-    tx.status = 'failed';
-    tx.failureReason = 'Invalid payment signature';
-    tx.updatedAtIso = new Date().toISOString();
+  verifyingOrders.add(orderId);
+  try {
+    const tx = paymentTransactionsStore.get(orderId);
+    if (!tx) {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Payment order is missing, expired, or was not created through this server.',
+      };
+    }
+    if (!canAccessPayment(caller, tx)) {
+      logAudit({
+        actorId: caller.id,
+        actorLabel: 'Payment Verification',
+        actorRole: caller.role,
+        action: 'payment_conflict',
+        targetSummary: `${orderId} cross-account verify blocked`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'This payment order belongs to a different account.',
+      };
+    }
+    if (tx.currency !== 'INR') {
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Unsupported payment transaction currency.',
+      };
+    }
+
+    // Strict duplicate verification check (Finding 5.1-C):
+    // Return duplicate success ONLY when orderId, paymentId, applicationId, and owner ALL match.
+    if (tx.status === 'successful' || tx.status === 'verified') {
+      const paymentMatches = Boolean(tx.paymentId) && tx.paymentId === paymentId;
+      const appMatches = tx.applicationId
+        ? submittedAppId === tx.applicationId
+        : !submittedAppId;
+
+      if (!paymentMatches || !appMatches) {
+        logAudit({
+          actorId: caller.id,
+          actorLabel: 'Payment Verification',
+          actorRole: caller.role,
+          action: 'payment_conflict',
+          targetSummary: `${orderId} duplicate verification mismatch (paymentMatch=${paymentMatches}, appMatch=${appMatches})`,
+          outcome: 'blocked',
+        });
+        return {
+          ok: false as const,
+          status: 409,
+          error: 'Payment verification conflicts with the already verified transaction binding.',
+        };
+      }
+
+      return {
+        ok: true as const,
+        data: {
+          verified: true,
+          orderId,
+          paymentId: tx.paymentId!,
+          transactionId: tx.id,
+          duplicate: true,
+        },
+      };
+    }
+
+    if (submittedAppId && tx.applicationId && submittedAppId !== tx.applicationId) {
+      logAudit({
+        actorId: caller.id,
+        actorLabel: 'Payment Verification',
+        actorRole: caller.role,
+        action: 'payment_conflict',
+        targetSummary: `${orderId} bound to ${tx.applicationId}, received ${submittedAppId}`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 409,
+        error: 'Payment order is bound to a different application.',
+      };
+    }
+
+    if (isPaymentIdBoundToOtherOrder(paymentId, orderId)) {
+      logAudit({
+        actorId: caller.id,
+        actorLabel: 'Payment Verification',
+        actorRole: caller.role,
+        action: 'payment_conflict',
+        targetSummary: `${paymentId} already bound to another order`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 409,
+        error: 'This payment ID is already bound to another transaction.',
+      };
+    }
+
+    const appId = tx.applicationId || submittedAppId;
+    let appRecord: ServerApplication | undefined;
+    if (appId) {
+      appRecord = applicationsStore.get(appId);
+      if (!appRecord) {
+        return {
+          ok: false as const,
+          status: 404,
+          error: 'Application not found for payment verification.',
+        };
+      }
+      if (caller.id !== appRecord.ownerId && caller.role !== 'admin') {
+        return {
+          ok: false as const,
+          status: 403,
+          error: 'Not authorized to verify payment for this application.',
+        };
+      }
+      if (appRecord.paymentStatus === 'verified' || appRecord.paymentStatus === 'successful') {
+        logAudit({
+          actorId: caller.id,
+          actorLabel: 'Payment Verification',
+          actorRole: caller.role,
+          action: 'payment_conflict',
+          targetSummary: `${appId} already verified via another payment`,
+          outcome: 'blocked',
+        });
+        return {
+          ok: false as const,
+          status: 409,
+          error: 'This application has already been paid and verified.',
+        };
+      }
+      const binding = validateTxApplicationBinding(tx, appRecord, orderId);
+      if (!binding.ok) {
+        if (binding.conflict) {
+          logAudit({
+            actorId: caller.id,
+            actorLabel: 'Payment Verification',
+            actorRole: caller.role,
+            action: 'payment_conflict',
+            targetSummary: `${orderId} / ${appId}: ${binding.error}`,
+            outcome: 'blocked',
+          });
+        }
+        return { ok: false as const, status: binding.status, error: binding.error };
+      }
+    }
+
+    const validSig = verifyHmacSha256(`${orderId}|${paymentId}`, rzp.keySecret, signature);
+    if (!validSig) {
+      tx.status = 'failed';
+      tx.failureReason = 'Invalid payment signature';
+      tx.updatedAtIso = new Date().toISOString();
+      markPaymentDirty(tx);
+      if (getPersistenceBackendMode() === 'local_journal') {
+        flushOperationalState();
+      }
+      logAudit({
+        actorId: caller.id,
+        actorLabel: 'Payment Verification',
+        actorRole: caller.role,
+        action: 'payment_failed',
+        targetSummary: `${orderId} rejected (invalid signature)`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Payment signature verification failed.',
+      };
+    }
+
+    if (appRecord) {
+      markApplicationPaymentVerified(appRecord, tx, orderId, paymentId, 'Razorpay Verified');
+    }
+
+    const nowIso = new Date().toISOString();
+    tx.paymentId = paymentId;
+    tx.status = 'successful';
+    tx.verifiedAtIso = nowIso;
+    tx.updatedAtIso = nowIso;
     markPaymentDirty(tx);
     if (getPersistenceBackendMode() === 'local_journal') {
       flushOperationalState();
     }
+
     logAudit({
       actorId: caller.id,
-      actorLabel: 'Payment Verification',
+      actorLabel: 'Razorpay Verification',
       actorRole: caller.role,
-      action: 'payment_failed',
-      targetSummary: `${orderId} rejected (invalid signature)`,
-      outcome: 'blocked',
+      action: 'razorpay_payment_verified',
+      targetSummary: `${appId || orderId} verified (${tx.mode})`,
+      outcome: 'success',
     });
+
     return {
-      ok: false as const,
-      status: 400,
-      error: 'Payment signature verification failed.',
+      ok: true as const,
+      data: { verified: true, orderId, paymentId, transactionId: tx.id, receipt: tx.receipt },
     };
+  } finally {
+    verifyingOrders.delete(orderId);
   }
-
-  const appId = tx.applicationId || input.applicationId || '';
-  if (appId) {
-    const appRecord = applicationsStore.get(appId);
-    if (!appRecord) {
-      return { ok: false as const, status: 404, error: 'Application not found for payment verification.' };
-    }
-    if (caller.id !== appRecord.ownerId && caller.role !== 'admin') {
-      return { ok: false as const, status: 403, error: 'Not authorized to verify payment for this application.' };
-    }
-    if (tx.expectedAmountPaise !== appRecord.totalAmount * 100) {
-      return { ok: false as const, status: 400, error: 'Payment amount does not match this application fee.' };
-    }
-
-    markApplicationPaymentVerified(appRecord, tx, orderId, paymentId, 'Razorpay Verified');
-  }
-
-  const nowIso = new Date().toISOString();
-  tx.paymentId = paymentId;
-  tx.status = 'successful';
-  tx.verifiedAtIso = nowIso;
-  tx.updatedAtIso = nowIso;
-  markPaymentDirty(tx);
-  if (getPersistenceBackendMode() === 'local_journal') {
-    flushOperationalState();
-  }
-
-  logAudit({
-    actorId: caller.id,
-    actorLabel: 'Razorpay Verification',
-    actorRole: caller.role,
-    action: 'razorpay_payment_verified',
-    targetSummary: `${appId || orderId} verified (${tx.mode})`,
-    outcome: 'success',
-  });
-
-  return {
-    ok: true as const,
-    data: { verified: true, orderId, paymentId, transactionId: tx.id, receipt: tx.receipt },
-  };
 }
 
 export function processRazorpayWebhook(
@@ -379,14 +740,33 @@ export function processRazorpayWebhook(
   const event = typeof body?.event === 'string' ? body.event : '';
   const payload = body?.payload as { payment?: { entity?: Record<string, unknown> } } | undefined;
   const entity = payload?.payment?.entity;
-  const paymentId = typeof entity?.id === 'string' ? entity.id : '';
-  const orderId = typeof entity?.order_id === 'string' ? entity.order_id : '';
+  const paymentId = typeof entity?.id === 'string' ? entity.id.trim() : '';
+  const orderId = typeof entity?.order_id === 'string' ? entity.order_id.trim() : '';
   const amountPaise = Number(entity?.amount || 0);
+  const currencyRaw = typeof entity?.currency === 'string' ? entity.currency.trim().toUpperCase() : undefined;
   const idempotencyKey = `${event}:${paymentId}`;
 
   if (!paymentId) {
     return { ok: false as const, status: 400, error: 'Webhook payload missing payment id.' };
   }
+
+  // Prevent cross-order paymentId reuse even on duplicate replay checks
+  if (orderId && isPaymentIdBoundToOtherOrder(paymentId, orderId)) {
+    logAudit({
+      actorId: 'webhook',
+      actorLabel: 'Razorpay Webhook',
+      actorRole: 'system',
+      action: 'payment_conflict',
+      targetSummary: `Webhook payment ${paymentId} already bound to another order`,
+      outcome: 'blocked',
+    });
+    return {
+      ok: false as const,
+      status: 409,
+      error: 'Webhook payment ID is already bound to another transaction.',
+    };
+  }
+
   if (processedWebhookPayments.has(idempotencyKey)) {
     logAudit({
       actorId: 'webhook',
@@ -401,8 +781,35 @@ export function processRazorpayWebhook(
 
   const tx = orderId ? paymentTransactionsStore.get(orderId) : undefined;
   if (event === 'payment.captured' || event === 'order.paid') {
-    // Reject missing or mismatched amount webhooks when bound to a server order
-    if (tx && (!Number.isFinite(amountPaise) || amountPaise !== tx.expectedAmountPaise)) {
+    if (!orderId || !tx) {
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'webhook_rejected',
+        targetSummary: `Rejected ${event} for untracked order ${orderId || 'missing'}`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Webhook references an unknown or untracked payment order.',
+      };
+    }
+
+    if (currencyRaw && currencyRaw !== tx.currency) {
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'webhook_rejected',
+        targetSummary: `${orderId} currency mismatch (${currencyRaw} vs ${tx.currency})`,
+        outcome: 'blocked',
+      });
+      return { ok: false as const, status: 400, error: 'Webhook payment currency mismatch.' };
+    }
+
+    if (!Number.isInteger(amountPaise) || amountPaise !== tx.expectedAmountPaise) {
       logAudit({
         actorId: 'webhook',
         actorLabel: 'Razorpay Webhook',
@@ -413,27 +820,72 @@ export function processRazorpayWebhook(
       });
       return { ok: false as const, status: 400, error: 'Webhook payment amount mismatch.' };
     }
+
+    if (
+      (tx.status === 'successful' || tx.status === 'verified') &&
+      tx.paymentId &&
+      tx.paymentId !== paymentId
+    ) {
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'payment_conflict',
+        targetSummary: `${orderId} already verified with different payment ID`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 409,
+        error: 'Payment order is already verified with a different payment ID.',
+      };
+    }
+
+    let boundApp: ServerApplication | undefined;
+    if (tx.applicationId) {
+      boundApp = applicationsStore.get(tx.applicationId);
+      if (!boundApp) {
+        logAudit({
+          actorId: 'webhook',
+          actorLabel: 'Razorpay Webhook',
+          actorRole: 'system',
+          action: 'webhook_rejected',
+          targetSummary: `${orderId} bound application ${tx.applicationId} missing`,
+          outcome: 'blocked',
+        });
+        return { ok: false as const, status: 404, error: 'Bound application not found.' };
+      }
+      const binding = validateTxApplicationBinding(tx, boundApp, orderId);
+      if (!binding.ok) {
+        logAudit({
+          actorId: 'webhook',
+          actorLabel: 'Razorpay Webhook',
+          actorRole: 'system',
+          action: binding.conflict ? 'payment_conflict' : 'webhook_rejected',
+          targetSummary: `${orderId} / ${boundApp.id}: ${binding.error}`,
+          outcome: 'blocked',
+        });
+        return { ok: false as const, status: binding.status, error: binding.error };
+      }
+    }
+
     processedWebhookPayments.add(idempotencyKey);
     markWebhookProcessedDirty(idempotencyKey);
-    if (tx) {
-      tx.paymentId = paymentId;
-      tx.status = 'successful';
-      tx.verifiedAtIso = new Date().toISOString();
-      tx.updatedAtIso = tx.verifiedAtIso;
-      markPaymentDirty(tx);
-    }
-    if (orderId && tx) {
-      for (const app of applicationsStore.values()) {
-        if (app.razorpayOrderId === orderId || (tx.applicationId && app.id === tx.applicationId)) {
-          markApplicationPaymentVerified(app, tx, orderId, paymentId, 'Razorpay Webhook');
-          break;
-        }
-      }
+
+    const nowIso = new Date().toISOString();
+    tx.paymentId = paymentId;
+    tx.status = 'successful';
+    tx.verifiedAtIso = tx.verifiedAtIso || nowIso;
+    tx.updatedAtIso = nowIso;
+    markPaymentDirty(tx);
+
+    if (boundApp) {
+      markApplicationPaymentVerified(boundApp, tx, orderId, paymentId, 'Razorpay Webhook');
     }
   } else if (event === 'payment.failed') {
     processedWebhookPayments.add(idempotencyKey);
     markWebhookProcessedDirty(idempotencyKey);
-    if (tx && tx.status !== 'successful') {
+    if (tx && tx.status !== 'successful' && tx.status !== 'verified') {
       tx.status = 'failed';
       tx.failureReason = String(entity?.error_description || 'Payment failed');
       tx.updatedAtIso = new Date().toISOString();

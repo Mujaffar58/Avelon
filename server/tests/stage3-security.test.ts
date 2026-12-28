@@ -111,6 +111,7 @@ async function runPhaseVerifyAfterRestart() {
     partnerAToken: string;
     appAId: string;
     orderId: string;
+    expectedAmountPaise: number;
     webhookPaymentId: string;
     webhookSecret: string;
     notifId: string;
@@ -184,7 +185,8 @@ async function runPhaseVerifyAfterRestart() {
             entity: {
               id: expected.webhookPaymentId,
               order_id: expected.orderId,
-              amount: 10700,
+              amount: expected.expectedAmountPaise,
+              currency: 'INR',
             },
           },
         },
@@ -640,6 +642,7 @@ async function runMain() {
     const orderId = 'order_TEST_STAGE3_001';
     const webhookPaymentId = 'pay_TEST_STAGE3_001';
     const appA = applicationsStore.get(appAId)!;
+    const expectedAmountPaise = Math.round(appA.totalAmount * 100);
     paymentTransactionsStore.set(orderId, {
       id: 'TXN-TEST1',
       orderId,
@@ -648,15 +651,15 @@ async function runMain() {
       serviceId: appA.serviceId,
       serviceOptionId: appA.serviceOption || 'default',
       serviceTitle: appA.serviceTitle,
-      expectedAmountPaise: 10700,
+      expectedAmountPaise,
       currency: 'INR',
       mode: 'test',
       status: 'initiated',
       receipt: 'rcpt_test_1',
-      govtFee: 107,
-      serviceFee: 0,
-      gstAmount: 0,
-      totalAmount: 107,
+      govtFee: appA.govtFee,
+      serviceFee: appA.serviceFee,
+      gstAmount: appA.gstAmount,
+      totalAmount: appA.totalAmount,
       createdAtIso: new Date().toISOString(),
       updatedAtIso: new Date().toISOString(),
     });
@@ -664,7 +667,7 @@ async function runMain() {
     await test('Webhook rejects invalid signature, rejects amount mismatch, verifies valid webhook, deduplicates replay', async () => {
       const badBody = JSON.stringify({
         event: 'payment.captured',
-        payload: { payment: { entity: { id: webhookPaymentId, order_id: orderId, amount: 10700 } } },
+        payload: { payment: { entity: { id: webhookPaymentId, order_id: orderId, amount: expectedAmountPaise, currency: 'INR' } } },
       });
       const invalidSig = await apiFetch(baseUrl, '/api/payments/webhook', {
         method: 'POST',
@@ -849,6 +852,7 @@ async function runMain() {
             partnerAToken,
             appAId,
             orderId,
+            expectedAmountPaise,
             webhookPaymentId,
             webhookSecret,
             notifId: '',

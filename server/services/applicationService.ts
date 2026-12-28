@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { getPersistenceBackendMode } from '../config/env.js';
-import { resolveServiceFee } from '../repositories/catalogueRepo.js';
+import { normalizeRequestMode, resolveServiceFeeDetailed } from '../repositories/catalogueRepo.js';
 import {
   canAccessApplicationThread as canAccessThreadPolicy,
   isPartnerAssignedToApplication,
@@ -16,6 +16,7 @@ import {
 } from '../repositories/store.js';
 import type {
   CallerIdentity,
+  RequestMode,
   ServerAppMessage,
   ServerApplication,
   ServerDocMeta,
@@ -74,6 +75,30 @@ function buildSafeDocs(rawDocs: unknown): ServerDocMeta[] {
   });
 }
 
+function extractAndValidateRequestMode(
+  body: Record<string, unknown>
+): { ok: true; mode: RequestMode } | { ok: false; error: string } {
+  const details =
+    body.serviceDetails && typeof body.serviceDetails === 'object' && !Array.isArray(body.serviceDetails)
+      ? (body.serviceDetails as Record<string, unknown>)
+      : undefined;
+  const topRaw = body.requestMode;
+  const nestedRaw = details?.requestMode;
+
+  const topParsed = normalizeRequestMode(topRaw);
+  if (!topParsed.ok) return topParsed;
+  const nestedParsed = normalizeRequestMode(nestedRaw);
+  if (!nestedParsed.ok) return nestedParsed;
+
+  if (topParsed.explicit && nestedParsed.explicit && topParsed.mode !== nestedParsed.mode) {
+    return {
+      ok: false,
+      error: 'Conflicting requestMode values provided in request body and serviceDetails.',
+    };
+  }
+  return { ok: true, mode: topParsed.explicit ? topParsed.mode : nestedParsed.mode };
+}
+
 export function submitApplication(caller: CallerIdentity, body: Record<string, unknown>) {
   const serviceId = typeof body.serviceId === 'string' ? body.serviceId.trim() : '';
   const serviceOption =
@@ -87,15 +112,25 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     };
   }
 
-  // Validate dynamically against ALL 31 categories / 33+ services in the active catalogue
-  const fee = resolveServiceFee(serviceId, serviceOption);
-  if (!fee) {
+  const modeParsed = extractAndValidateRequestMode(body);
+  if (!modeParsed.ok) {
     return {
       ok: false as const,
       status: 400,
-      error: 'Selected service or option is unavailable or not found in the active catalogue.',
+      error: modeParsed.error,
     };
   }
+
+  // Validate dynamically against ALL active categories/services & requestMode (ignores client fee fields)
+  const feeResult = resolveServiceFeeDetailed(serviceId, serviceOption, modeParsed.mode);
+  if (!feeResult.ok) {
+    return {
+      ok: false as const,
+      status: feeResult.status,
+      error: feeResult.error,
+    };
+  }
+  const fee = feeResult.fee;
 
   const applicantName = String(body.applicantName || '').trim().slice(0, 120);
   if (applicantName.length < 2) {
@@ -143,6 +178,20 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
   const paymentStatus: ServerApplication['paymentStatus'] = upiRefRaw
     ? 'upi_pending_verify'
     : 'pending';
+  const sanitizedDetails = sanitizeIncomingServiceDetails(body.serviceDetails);
+  const authoritativeServiceDetails: Record<string, unknown> = {
+    ...(sanitizedDetails || {}),
+    requestMode: fee.requestMode,
+  };
+  const paymentMode = upiRefRaw
+    ? 'UPI Ref (Pending Verification)'
+    : fee.requestMode === 'consult_first'
+      ? fee.totalAmount === 0
+        ? 'Consult First (Free Callback)'
+        : 'Consult First (Payment Pending)'
+      : fee.totalAmount === 0
+        ? 'Pay Now (₹0 Assistance)'
+        : 'Pay Now (Payment Pending)';
 
   const record: ServerApplication = {
     id,
@@ -155,13 +204,19 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     email: String(body.email || caller.email || '').trim().slice(0, 180),
     stateCity: String(body.stateCity || 'India').trim().slice(0, 120),
     idReferenceMasked: maskIdRef(String(body.idRef || '')),
+    requestMode: fee.requestMode,
+    standardBaseFee: fee.standardBaseFee,
+    selectedBaseFee: fee.selectedBaseFee,
     govtFee: fee.govtFee,
     serviceFee: fee.serviceFee,
     gstAmount: fee.gstAmount,
     totalAmount: fee.totalAmount,
+    currency: fee.currency,
+    feeCalculationVersion: fee.feeCalculationVersion,
+    calculatedAtIso: fee.calculatedAtIso,
     status: 'Submitted',
     paymentStatus,
-    paymentMode: upiRefRaw ? 'UPI Ref (Pending Verification)' : 'Pay Now / Consult Later',
+    paymentMode,
     ...(upiRefRaw ? { upiRefMasked: maskUpiRef(upiRefRaw) } : {}),
     assignedTo: 'Unassigned',
     assignedTeamType: `Recommended: ${fee.recommendedAssignee}`,
@@ -177,7 +232,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
         authorRole: 'customer',
         authorLabel: applicantName,
         statusTag: 'Submitted',
-        message: `Service request submitted for ${fee.optionLabel}.`,
+        message: `Service request submitted for ${fee.optionLabel} (${fee.requestMode === 'consult_first' ? 'Consult First' : 'Pay Now'}).`,
         timestamp: shortTimestamp(),
       },
     ],
@@ -188,7 +243,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     serviceModule,
     serviceOption: fee.optionId,
     serviceRoute,
-    serviceDetails: sanitizeIncomingServiceDetails(body.serviceDetails),
+    serviceDetails: authoritativeServiceDetails,
     catalogueVersion: fee.catalogueVersion ?? 1,
     serviceConfigSnapshot: {
       versionNumber: fee.catalogueVersion ?? 1,
@@ -197,13 +252,18 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
       title: fee.title,
       optionLabel: fee.optionLabel,
       categoryLabel: fee.categoryLabel,
+      requestMode: fee.requestMode,
+      standardBaseFee: fee.standardBaseFee,
+      selectedBaseFee: fee.selectedBaseFee,
       govtFee: fee.govtFee,
       serviceFee: fee.serviceFee,
       gstAmount: fee.gstAmount,
       totalAmount: fee.totalAmount,
+      currency: fee.currency,
+      feeCalculationVersion: fee.feeCalculationVersion,
       serviceRoute: serviceRoute || fee.serviceRoute || 'assisted',
       recommendedAssignee: fee.recommendedAssignee,
-      capturedAtIso: now.toISOString(),
+      capturedAtIso: fee.calculatedAtIso,
     },
   };
 
@@ -224,7 +284,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     actorLabel: caller.fullName,
     actorRole: caller.role,
     action: 'app_submitted',
-    targetSummary: `${record.id} · ${record.serviceId} (₹${record.totalAmount})`,
+    targetSummary: `${record.id} · ${record.serviceId} · ${record.requestMode} (₹${record.totalAmount})`,
     outcome: 'success',
   });
 
@@ -249,19 +309,25 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
       continue;
     }
 
-    const serviceId = typeof obj.serviceId === 'string' ? obj.serviceId.trim() : '';
-    const serviceOption = typeof obj.serviceOption === 'string' ? obj.serviceOption.trim() : undefined;
-    const fee = resolveServiceFee(serviceId, serviceOption);
-    if (!existing && !fee) continue;
-
     if (existing) {
-      // Preserve server-owned paymentStatus, internalNotes, and immutable serviceConfigSnapshot during sync
-      existing.updatedAt = displayDate();
-      if (typeof obj.notes === 'string') existing.notes = obj.notes.slice(0, 600);
-      markApplicationDirty(existing);
-      synced += 1;
+      // Backend is strictly authoritative: stale Firestore mirrors must NEVER overwrite
+      // status, paymentStatus, fees, requestMode, assignedPartner, timeline, or snapshot.
+      if (!existing.notes && typeof obj.notes === 'string' && obj.notes.trim()) {
+        existing.notes = obj.notes.slice(0, 600);
+        existing.updatedAt = displayDate();
+        markApplicationDirty(existing);
+        synced += 1;
+      }
       continue;
     }
+
+    const serviceId = typeof obj.serviceId === 'string' ? obj.serviceId.trim() : '';
+    const serviceOption = typeof obj.serviceOption === 'string' ? obj.serviceOption.trim() : undefined;
+    const modeParsed = extractAndValidateRequestMode(obj);
+    if (!modeParsed.ok) continue;
+    const feeResult = resolveServiceFeeDetailed(serviceId, serviceOption, modeParsed.mode);
+    if (!feeResult.ok) continue;
+    const fee = feeResult.fee;
 
     const now = new Date();
     // Non-admin clients can only mirror new applications as 'Submitted' — never self-verify/complete
@@ -269,30 +335,37 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
       caller.role === 'admin' && typeof obj.status === 'string' && obj.status.trim().length > 0
         ? (obj.status.trim() as WorkflowStatus)
         : 'Submitted';
+    const sanitizedDetails = sanitizeIncomingServiceDetails(obj.serviceDetails);
 
     const record: ServerApplication = {
       id,
       ownerId: caller.id,
-      serviceId: fee!.serviceId,
+      serviceId: fee.serviceId,
       serviceTitle:
         caller.role === 'admin' && typeof obj.serviceTitle === 'string' && obj.serviceTitle.trim().length > 0
           ? obj.serviceTitle.trim().slice(0, 140)
-          : fee!.title,
-      categoryLabel: fee!.categoryLabel,
+          : fee.title,
+      categoryLabel: fee.categoryLabel,
       applicantName: String(obj.applicantName || caller.fullName).slice(0, 120),
       mobileMasked: maskPhone(String(obj.mobileMasked || '')),
       email: String(obj.email || caller.email || '').slice(0, 180),
       stateCity: String(obj.stateCity || 'India').slice(0, 120),
       idReferenceMasked: maskIdRef(String(obj.idReferenceMasked || '')),
-      govtFee: fee!.govtFee,
-      serviceFee: fee!.serviceFee,
-      gstAmount: fee!.gstAmount,
-      totalAmount: fee!.totalAmount,
+      requestMode: fee.requestMode,
+      standardBaseFee: fee.standardBaseFee,
+      selectedBaseFee: fee.selectedBaseFee,
+      govtFee: fee.govtFee,
+      serviceFee: fee.serviceFee,
+      gstAmount: fee.gstAmount,
+      totalAmount: fee.totalAmount,
+      currency: fee.currency,
+      feeCalculationVersion: fee.feeCalculationVersion,
+      calculatedAtIso: fee.calculatedAtIso,
       status: safeStatus,
       paymentStatus: 'pending',
       paymentMode: String(obj.paymentMode || 'Synced from Firestore').slice(0, 120),
       assignedTo: caller.role === 'admin' ? String(obj.assignedTo || 'Unassigned').slice(0, 120) : 'Unassigned',
-      assignedTeamType: `Recommended: ${fee!.recommendedAssignee}`,
+      assignedTeamType: `Recommended: ${fee.recommendedAssignee}`,
       notes: typeof obj.notes === 'string' ? obj.notes.slice(0, 600) : undefined,
       submittedAt: typeof obj.submittedAt === 'string' ? obj.submittedAt.slice(0, 64) : displayDate(),
       updatedAt: displayDate(),
@@ -312,25 +385,30 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
       internalNotes: [],
       payoutStatus: 'not_applicable',
       escalated: false,
-      serviceModule: fee!.serviceId,
-      serviceOption: fee!.optionId,
-      serviceRoute: fee!.serviceRoute,
-      serviceDetails: sanitizeIncomingServiceDetails(obj.serviceDetails),
-      catalogueVersion: fee!.catalogueVersion ?? 1,
+      serviceModule: fee.serviceId,
+      serviceOption: fee.optionId,
+      serviceRoute: fee.serviceRoute,
+      serviceDetails: { ...(sanitizedDetails || {}), requestMode: fee.requestMode },
+      catalogueVersion: fee.catalogueVersion ?? 1,
       serviceConfigSnapshot: {
-        versionNumber: fee!.catalogueVersion ?? 1,
-        serviceId: fee!.serviceId,
-        optionId: fee!.optionId,
-        title: fee!.title,
-        optionLabel: fee!.optionLabel,
-        categoryLabel: fee!.categoryLabel,
-        govtFee: fee!.govtFee,
-        serviceFee: fee!.serviceFee,
-        gstAmount: fee!.gstAmount,
-        totalAmount: fee!.totalAmount,
-        serviceRoute: fee!.serviceRoute,
-        recommendedAssignee: fee!.recommendedAssignee,
-        capturedAtIso: now.toISOString(),
+        versionNumber: fee.catalogueVersion ?? 1,
+        serviceId: fee.serviceId,
+        optionId: fee.optionId,
+        title: fee.title,
+        optionLabel: fee.optionLabel,
+        categoryLabel: fee.categoryLabel,
+        requestMode: fee.requestMode,
+        standardBaseFee: fee.standardBaseFee,
+        selectedBaseFee: fee.selectedBaseFee,
+        govtFee: fee.govtFee,
+        serviceFee: fee.serviceFee,
+        gstAmount: fee.gstAmount,
+        totalAmount: fee.totalAmount,
+        currency: fee.currency,
+        feeCalculationVersion: fee.feeCalculationVersion,
+        serviceRoute: fee.serviceRoute,
+        recommendedAssignee: fee.recommendedAssignee,
+        capturedAtIso: fee.calculatedAtIso,
       },
     };
     applicationsStore.set(id, record);

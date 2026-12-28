@@ -139,6 +139,7 @@ export interface SubmitApplicationPayload {
   serviceRoute?: string;
   officialRefNumber?: string;
   appointmentDetails?: string;
+  requestMode?: 'pay_now' | 'consult_first';
   serviceDetails?: Record<string, unknown>;
 }
 
@@ -421,7 +422,7 @@ export async function fetchAdminTickets() {
 export async function sendAdminBroadcast(input: {
   title: string;
   message: string;
-  audience: 'all' | 'customer' | 'partner';
+  audience: 'all' | 'customer' | 'partner' | 'admin';
   targetScreen: 'applications' | 'profile' | 'help' | 'admin' | 'partner';
 }) {
   return workflowRequest<{
@@ -528,7 +529,14 @@ export async function fetchPaymentConfig() {
 }
 
 export async function createRazorpayOrder(
-  input: string | { serviceId: string; serviceOption?: string; applicationId?: string }
+  input:
+    | string
+    | {
+        serviceId: string;
+        serviceOption?: string;
+        applicationId?: string;
+        requestMode?: 'pay_now' | 'consult_first';
+      }
 ) {
   const payload = typeof input === 'string' ? { serviceId: input } : input;
   return workflowRequest<import('../types/avelon').RazorpayOrderPayload>(
