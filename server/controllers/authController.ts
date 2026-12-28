@@ -9,12 +9,17 @@ import {
   verifyFirebaseIdToken,
 } from '../middleware/auth.js';
 import {
+  accountRestrictionsStore,
+  deleteAccountRestrictionDirty,
   flushOperationalStateAsync,
   logAudit,
+  markAccountRestrictionDirty,
   markSessionDirty,
   markUserDirty,
+  resolveAuthoritativeUserRecord,
   revokeAllSessionsForUser,
   sessionsStore,
+  usersByEmailStore,
   usersStore,
 } from '../repositories/store.js';
 import {
@@ -204,29 +209,100 @@ export async function handlePrivacyDeleteRequest(req: AuthedRequest, res: Respon
   }
   const reason = String(req.body?.reason || 'User requested DPDP deletion').slice(0, 300);
   const nowIso = new Date().toISOString();
-  req.user!.status = 'deletion_requested';
-  req.user!.consent.deletionRequestedAt = nowIso;
-  req.user!.consent.deletionReason = reason;
-  req.user!.consent.deletionState = 'pending_retention';
-  req.user!.consent.deletionRetentionDays = 30;
-  markUserDirty(req.user!);
+  const uid = req.user!.id;
 
-  const revokedSessions = revokeAllSessionsForUser(req.user!.id);
-  const firebaseRevocation = await revokeFirebaseRefreshTokensIfSupported(req.user!.id);
-  const dataRetentionSummary = buildDeletionRetentionMap(req.user!.id);
+  // Snapshot prior in-memory state so a persistence failure rolls back completely (fail closed, no phantom state)
+  const hadUser = usersStore.has(uid);
+  const prevUserSnapshot = hadUser ? structuredClone(usersStore.get(uid)!) : null;
+  const emailKey = (req.user!.email || '').trim().toLowerCase();
+  const hadEmailMapping = emailKey ? usersByEmailStore.has(emailKey) : false;
+  const prevEmailMapping = emailKey ? usersByEmailStore.get(emailKey) : undefined;
+  const hadRestriction = accountRestrictionsStore.has(uid);
+  const prevRestrictionSnapshot = hadRestriction
+    ? structuredClone(accountRestrictionsStore.get(uid)!)
+    : null;
+  const prevSessionRevoked = new Map<string, boolean>();
+  for (const s of sessionsStore.values()) {
+    if (s.userId === uid) prevSessionRevoked.set(s.id, s.revoked);
+  }
+
+  // Ensure Firebase-only synthesized users are materialized into authoritative usersStore before mutation
+  const targetUser: typeof req.user = prevUserSnapshot
+    ? usersStore.get(uid)!
+    : { ...req.user!, consent: { ...req.user!.consent } };
+  targetUser.status = 'deletion_requested';
+  targetUser.consent = {
+    ...targetUser.consent,
+    deletionRequestedAt: nowIso,
+    deletionReason: reason,
+    deletionState: 'pending_retention',
+    deletionRetentionDays: 30,
+  };
+  usersStore.set(uid, targetUser);
+  if (emailKey) {
+    usersByEmailStore.set(emailKey, uid);
+  }
+  markUserDirty(targetUser);
+
+  const restriction = {
+    uid,
+    ...(emailKey ? { email: emailKey } : {}),
+    status: 'deletion_requested' as const,
+    requestedAtIso: nowIso,
+    reason,
+    lifecycleState: 'pending_retention' as const,
+    retentionDays: 30,
+  };
+  accountRestrictionsStore.set(uid, restriction);
+  markAccountRestrictionDirty(restriction);
+
+  const revokedSessions = revokeAllSessionsForUser(uid);
+  const dataRetentionSummary = buildDeletionRetentionMap(uid);
 
   logAudit({
-    actorId: req.user!.id,
-    actorLabel: req.user!.fullName,
-    actorRole: req.user!.role,
+    actorId: uid,
+    actorLabel: targetUser.fullName,
+    actorRole: targetUser.role,
     action: 'deletion_requested',
     targetSummary: `DPDP deletion requested; ${revokedSessions} session(s) revoked; irreversible purge disabled`,
     outcome: 'warning',
   });
-  await flushOperationalStateAsync();
-  clearScopedSessionCookies(res, req, roleToScope(req.user!.role));
+
+  try {
+    await flushOperationalStateAsync();
+  } catch (err) {
+    // Rollback in-memory mutations so caller never sees partial success
+    if (hadUser && prevUserSnapshot) {
+      usersStore.set(uid, prevUserSnapshot);
+    } else {
+      usersStore.delete(uid);
+    }
+    if (emailKey) {
+      if (hadEmailMapping && prevEmailMapping !== undefined) {
+        usersByEmailStore.set(emailKey, prevEmailMapping);
+      } else if (!hadEmailMapping) {
+        usersByEmailStore.delete(emailKey);
+      }
+    }
+    if (hadRestriction && prevRestrictionSnapshot) {
+      accountRestrictionsStore.set(uid, prevRestrictionSnapshot);
+    } else {
+      accountRestrictionsStore.delete(uid);
+    }
+    for (const [sid, wasRevoked] of prevSessionRevoked.entries()) {
+      const s = sessionsStore.get(sid);
+      if (s) s.revoked = wasRevoked;
+    }
+    return res.status(503).json({
+      error: 'Unable to persist account deletion restriction right now. Please try again.',
+    });
+  }
+
+  // Best-effort upstream refresh-token revocation (not relied on exclusively; server restriction is authoritative)
+  const firebaseRevocation = await revokeFirebaseRefreshTokensIfSupported(uid);
+  clearScopedSessionCookies(res, req, roleToScope(targetUser.role));
   return res.json({
-    user: serializeUser(req.user!),
+    user: serializeUser(targetUser),
     revokedSessions,
     firebaseRevocation,
     lifecycleState: 'pending_retention',
@@ -245,14 +321,38 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
     if (!verified) {
       return res.status(401).json({ error: 'Invalid or expired authentication token.' });
     }
-    const target = usersStore.get(verified.uid);
-    if (!target || target.status !== 'deletion_requested') {
+    const authoritative = await resolveAuthoritativeUserRecord(verified.uid);
+    if (!authoritative.ok) {
+      return res.status(503).json({ error: authoritative.error });
+    }
+    const existingRestriction =
+      authoritative.restriction || accountRestrictionsStore.get(verified.uid) || null;
+    const target = authoritative.user || usersStore.get(verified.uid) || null;
+    if (
+      !target ||
+      (target.status !== 'deletion_requested' &&
+        existingRestriction?.status !== 'deletion_requested')
+    ) {
       return res.status(409).json({ error: 'No pending deletion request found for this account.' });
     }
+
+    const prevUserSnapshot = structuredClone(target);
+    const prevRestrictionSnapshot = existingRestriction
+      ? structuredClone(existingRestriction)
+      : null;
+    const cancelledIso = new Date().toISOString();
+
     target.status = 'active';
-    target.consent.deletionState = 'none';
-    target.consent.deletionCancelledAt = new Date().toISOString();
+    target.consent = {
+      ...target.consent,
+      deletionState: 'none',
+      deletionCancelledAt: cancelledIso,
+    };
+    usersStore.set(target.id, target);
     markUserDirty(target);
+    accountRestrictionsStore.delete(target.id);
+    deleteAccountRestrictionDirty(target.id);
+
     logAudit({
       actorId: target.id,
       actorLabel: target.fullName,
@@ -261,7 +361,18 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
       targetSummary: 'DPDP account deletion cancelled via verified Firebase identity',
       outcome: 'success',
     });
-    await flushOperationalStateAsync();
+
+    try {
+      await flushOperationalStateAsync();
+    } catch {
+      usersStore.set(target.id, prevUserSnapshot);
+      if (prevRestrictionSnapshot) {
+        accountRestrictionsStore.set(target.id, prevRestrictionSnapshot);
+      }
+      return res.status(503).json({
+        error: 'Unable to persist account restoration right now. Please try again.',
+      });
+    }
     return res.json({ user: serializeUser(target) });
   }
 
@@ -273,16 +384,23 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
     });
   }
   const result = cancelDeletionWithPassword(email, password, req);
-  await flushOperationalStateAsync();
   if (!result.ok) {
+    await flushOperationalStateAsync();
     return res.status(result.status).json({ error: result.error });
+  }
+  try {
+    await flushOperationalStateAsync();
+  } catch {
+    return res.status(503).json({
+      error: 'Unable to persist account restoration right now. Please try again.',
+    });
   }
   setScopedSessionCookie(res, req, result.user.role, result.rawToken);
   return res.json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
 export async function handleForgotPassword(req: AuthedRequest, res: Response) {
-  const result = requestPasswordReset(String(req.body?.email || ''));
+  const result = await requestPasswordReset(String(req.body?.email || ''));
   await flushOperationalStateAsync();
   return res.status(200).json(result);
 }

@@ -72,6 +72,13 @@ export const adminAuthRateLimit = createRateLimiter({
   message: 'Too many administrator authentication attempts. Please try again later.',
 });
 
+export const passwordResetRateLimit = createRateLimiter({
+  keyPrefix: 'password-reset',
+  windowMs: 15 * 60_000,
+  maxRequests: 5,
+  message: 'Too many password reset requests. Please wait 15 minutes and try again.',
+});
+
 export const mpinRateLimit = createRateLimiter({
   keyPrefix: 'mpin',
   windowMs: 5 * 60_000,

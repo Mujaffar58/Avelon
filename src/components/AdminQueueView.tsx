@@ -28,10 +28,8 @@ import {
   fetchPartnerApplicants,
 } from '../utils/authApi';
 import {
-  createNotificationInFirestore,
   loadAllApplicationsFromFirestore,
   subscribeAllApplicationsFromFirestore,
-  updateApplicationInFirestore,
 } from '../services/firestoreSync';
 import { downloadCsvReport } from '../utils/csvExport';
 import {
@@ -242,18 +240,16 @@ export function AdminQueueView({
 
   const activeList = useMemo(() => {
     if (!isAuthenticatedAdmin) return applications;
-    if (hasServerAdminSession) {
-      const merged = mergeCanonicalApplications(serverApps, cloudApps, { deletedIds });
-      if (merged.length === 0 && !hasLoadedQueue && applications.length > 0) {
-        return applications;
-      }
-      return merged;
+    // Stage 6.1.1-E: Backend is strictly canonical for Admin Queue operations.
+    // Never fall back to editable Firestore-only records when server admin session is missing or expired.
+    if (!hasServerAdminSession) {
+      return [];
     }
-    const cloudOnly = mergeCanonicalApplications([], cloudApps, { deletedIds });
-    if (cloudOnly.length === 0 && !hasLoadedQueue && applications.length > 0) {
+    const merged = mergeCanonicalApplications(serverApps, cloudApps, { deletedIds });
+    if (merged.length === 0 && !hasLoadedQueue && applications.length > 0) {
       return applications;
     }
-    return cloudOnly;
+    return merged;
   }, [isAuthenticatedAdmin, hasServerAdminSession, serverApps, cloudApps, deletedIds, hasLoadedQueue, applications]);
 
   useEffect(() => {
@@ -317,7 +313,10 @@ export function AdminQueueView({
   const handleAssignSelect = async (appId: string, selectedName: string) => {
     setCloudError('');
     setFeedback('');
-    const targetApp = activeList.find((a) => a.id === appId);
+    if (!hasServerAdminSession) {
+      setCloudError('Server Admin session required to assign applications. Please sign in to the Admin Console.');
+      return;
+    }
     const isUnassign = selectedName === 'Unassigned';
     const isInternalOps = selectedName === 'Internal Ops';
     const approvedMatch = approvedPartners.find(
@@ -335,135 +334,71 @@ export function AdminQueueView({
         ? 'Internal Ops'
         : approvedMatch?.specialty || 'Partner';
 
-    let saved = false;
-    if (hasServerAdminSession) {
-      const res = await assignApplicationHandler(appId, {
-        assignedTo: selectedName,
-        assignedTeamType,
-        ...(approvedMatch?.id ? { partnerUserId: approvedMatch.id } : {}),
-      });
-      if (res.ok) {
-        saved = true;
-      } else {
-        setCloudError(res.err.error || `Failed to assign ${appId}.`);
-        return;
-      }
-    }
-
-    if (isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(appId, {
-          assignedTo: selectedName,
-          assignedTeamType,
-          status:
-            !isUnassign && targetApp?.status === 'Submitted'
-              ? 'Assigned'
-              : targetApp?.status,
-          ...(approvedMatch?.id
-            ? { assignedPartnerUserId: approvedMatch.id }
-            : { assignedPartnerUserId: '' }),
-        });
-        if (targetApp?.ownerId) {
-          void createNotificationInFirestore(targetApp.ownerId, {
-            kind: 'assignment',
-            title: isUnassign
-              ? `Application ${appId} Unassigned`
-              : `Application ${appId} Assigned`,
-            message: isUnassign
-              ? 'Your application returned to the Avelon Admin queue.'
-              : `Assigned to ${selectedName} (${assignedTeamType}).`,
-            targetScreen: 'applications',
-          }).catch(() => undefined);
-        }
-        saved = true;
-      } catch (err) {
-        console.error(err);
-        if (!saved) {
-          setCloudError(`Cloud sync failed while assigning ${appId}. Please retry.`);
-          return;
-        }
-      }
-    }
-
-    if (saved) {
-      setFeedback(
-        isUnassign ? `Unassigned ${appId}.` : `Assigned ${appId} to ${selectedName}.`
+    const res = await assignApplicationHandler(appId, {
+      assignedTo: selectedName,
+      assignedTeamType,
+      ...(approvedMatch?.id ? { partnerUserId: approvedMatch.id } : {}),
+    });
+    if (!res.ok) {
+      setCloudError(
+        res.err.status === 401 || res.err.status === 403
+          ? 'Admin session expired or unauthorized. Please sign in again.'
+          : res.err.error || `Failed to assign ${appId}.`
       );
-      onAssignPartner(appId, selectedName, assignedTeamType);
-      void loadAdminQueue();
-      onRefreshParent();
+      return;
     }
+
+    setFeedback(
+      isUnassign ? `Unassigned ${appId}.` : `Assigned ${appId} to ${selectedName}.`
+    );
+    onAssignPartner(appId, selectedName, assignedTeamType);
+    void loadAdminQueue();
+    onRefreshParent();
   };
 
   const handleQuickStatus = async (appId: string, nextStatus: ApplicationStatus) => {
-    const targetApp = activeList.find((a) => a.id === appId);
-    let saved = false;
-    if (hasServerAdminSession) {
-      const res = await updateWorkflowStatus('admin', appId, {
-        status: nextStatus,
-      });
-      if (res.ok) saved = true;
-    }
-    if (isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(appId, { status: nextStatus });
-        if (targetApp?.ownerId) {
-          void createNotificationInFirestore(targetApp.ownerId, {
-            kind: nextStatus === 'Action Required' ? 'action_required' : 'status',
-            title: `Status Updated: ${appId}`,
-            message: `${targetApp.serviceTitle} is now "${nextStatus}".`,
-            targetScreen: 'applications',
-          }).catch(() => undefined);
-        }
-        saved = true;
-      } catch (err) {
-        console.error(err);
-      }
-    }
-    if (saved) {
-      setFeedback(`Updated ${appId} to ${nextStatus}.`);
-      onUpdateStatus(appId, nextStatus);
-      void loadAdminQueue();
-      onRefreshParent();
+    setCloudError('');
+    setFeedback('');
+    if (!hasServerAdminSession) {
+      setCloudError('Server Admin session required to update application status. Please sign in to the Admin Console.');
       return;
     }
+    const res = await updateWorkflowStatus('admin', appId, {
+      status: nextStatus,
+    });
+    if (!res.ok) {
+      setCloudError(
+        res.err.status === 401 || res.err.status === 403
+          ? 'Admin session expired or unauthorized. Please sign in again.'
+          : res.err.error || `Failed to update status for ${appId}.`
+      );
+      return;
+    }
+    setFeedback(`Updated ${appId} to ${nextStatus}.`);
     onUpdateStatus(appId, nextStatus);
+    void loadAdminQueue();
+    onRefreshParent();
   };
 
   const handleQuickVerifyPayment = async (appId: string) => {
-    const targetApp = activeList.find((a) => a.id === appId);
-    if (!isAuthenticatedAdmin) {
-      setFeedback('Sign in as Admin to verify UPI payment references.');
+    setCloudError('');
+    setFeedback('');
+    if (!isAuthenticatedAdmin || !hasServerAdminSession) {
+      setCloudError('Server Admin session required to verify UPI payment references.');
       return;
     }
-    let saved = false;
-    if (hasServerAdminSession) {
-      const res = await verifyApplicationPayment(appId, 'verify');
-      if (res.ok) saved = true;
+    const res = await verifyApplicationPayment(appId, 'verify');
+    if (!res.ok) {
+      setCloudError(
+        res.err.status === 401 || res.err.status === 403
+          ? 'Admin session expired or unauthorized. Please sign in again.'
+          : res.err.error || `Unable to verify payment for ${appId}.`
+      );
+      return;
     }
-    if (isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(appId, { paymentStatus: 'verified' });
-        if (targetApp?.ownerId) {
-          void createNotificationInFirestore(targetApp.ownerId, {
-            kind: 'payment',
-            title: `Payment Verified: ${appId}`,
-            message: `Your payment reference for ${targetApp.serviceTitle} has been verified.`,
-            targetScreen: 'applications',
-          }).catch(() => undefined);
-        }
-        saved = true;
-      } catch (err) {
-        console.error(err);
-      }
-    }
-    if (saved) {
-      setFeedback(`Payment verified for ${appId}.`);
-      void loadAdminQueue();
-      onRefreshParent();
-    } else {
-      setFeedback('Unable to verify payment right now.');
-    }
+    setFeedback(`Payment verified for ${appId}.`);
+    void loadAdminQueue();
+    onRefreshParent();
   };
 
   const handleDecision = async (userId: string, decision: 'approve' | 'reject') => {
@@ -666,6 +601,24 @@ export function AdminQueueView({
             </div>
           )}
 
+          {isAuthenticatedAdmin && !hasServerAdminSession && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-amber-300 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <span>
+                Server Admin session is required for Admin Queue management. Editable Firestore-only fallback is disabled so all assignments, status changes, and payment verifications stay backend-verified.
+              </span>
+              <button
+                type="button"
+                onClick={onOpenAdminLogin}
+                className="min-h-[34px] px-3 rounded-lg bg-amber-700 text-white text-xs font-semibold shrink-0 cursor-pointer"
+              >
+                Admin Sign In
+              </button>
+            </div>
+          )}
+
           {hasServerAdminSession && !isFirebaseAdmin && !cloudError && (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/50 px-4 py-3 text-xs text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <span>
@@ -850,8 +803,9 @@ export function AdminQueueView({
                           {app.paymentStatus === 'upi_pending_verify' ? (
                             <button
                               type="button"
+                              disabled={!hasServerAdminSession}
                               onClick={() => void handleQuickVerifyPayment(app.id)}
-                              className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                              className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <CheckCircle2 className="w-3 h-3" />
                               Verify UPI {app.upiRefMasked ? `(${app.upiRefMasked})` : ''}
@@ -886,10 +840,11 @@ export function AdminQueueView({
                           <select
                             aria-label={`Assign handler for ${app.id}`}
                             value={app.assignedTo}
+                            disabled={!hasServerAdminSession}
                             onChange={(e) => {
                               void handleAssignSelect(app.id, e.target.value);
                             }}
-                            className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                            className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <option value="Unassigned">Unassigned</option>
                             <option value="Internal Ops">Internal Ops</option>
@@ -922,10 +877,11 @@ export function AdminQueueView({
                           <select
                             aria-label={`Status for ${app.id}`}
                             value={app.status}
+                            disabled={!hasServerAdminSession}
                             onChange={(e) =>
                               void handleQuickStatus(app.id, e.target.value as ApplicationStatus)
                             }
-                            className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-medium text-slate-900 dark:text-white"
+                            className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-medium text-slate-900 dark:text-white disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {ALL_LEGACY_AND_CURRENT_STATUSES.map((st) => (
                               <option key={st} value={st}>

@@ -19,10 +19,6 @@ import {
   getStatusBadgeStyle,
 } from '../utils/statusStyles';
 import { useCatalogue } from '../context/CatalogueContext';
-import {
-  createNotificationInFirestore,
-  updateApplicationInFirestore,
-} from '../services/firestoreSync';
 import { ApplicationRecord, ApplicationStatus, UploadedDocMeta } from '../types/avelon';
 import { formatFileSize, formatINR } from '../utils/security';
 import {
@@ -87,13 +83,13 @@ export function CaseInspectorDrawer({
   application,
   roleScope,
   isServerAuthed,
-  isFirebaseAdmin = false,
+  isFirebaseAdmin: _isFirebaseAdmin = false,
   onClose,
   onApplicationUpdated,
   onOpenReceipt,
   onRequireAuth,
 }: CaseInspectorDrawerProps) {
-  const canEdit = isServerAuthed || (roleScope === 'admin' && isFirebaseAdmin);
+  const canEdit = isServerAuthed;
   const [tab, setTab] = useState<'timeline' | 'internal'>('timeline');
   const { getServiceById } = useCatalogue();
   const [statusDraft, setStatusDraft] = useState<ApplicationStatus>('Submitted');
@@ -200,86 +196,37 @@ export function CaseInspectorDrawer({
       updatedAt: 'Today',
     };
 
-    let saved = false;
-    let serverErrText = '';
-    if (isServerAuthed) {
-      const res = await updateWorkflowStatus(roleScope, application.id, {
-        status: statusDraft,
-        remark: statusRemark.trim() || adminRemarksDraft.trim() || undefined,
-        actionRequiredDocLabel: needsDocLabel ? actionDocLabel.trim() : undefined,
-        ...(roleScope === 'admin'
-          ? {
-              panAckNumber: panAckDraft.trim() || undefined,
-              adminRemarks: adminRemarksDraft.trim() || undefined,
-              correctionRequestNote: correctionNoteDraft.trim() || undefined,
-              ackDocName: ackDocDraft.trim() || undefined,
-              finalPanDocName: finalPanDocDraft.trim() || undefined,
-              officialRefNumber: officialRefDraft.trim() || undefined,
-              appointmentDetails: appointmentDraft.trim() || undefined,
-            }
-          : {}),
-      });
-      if (res.ok) {
-        updated = { ...updated, ...res.data.application, status: statusDraft };
-        saved = true;
-      } else {
-        serverErrText = res.err.error;
-      }
-    }
-
-    if (roleScope === 'admin' && isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(application.id, {
-          status: statusDraft,
-          ...(needsDocLabel ? { actionRequiredDocLabel: actionDocLabel.trim() } : {}),
-          ...(panAckDraft.trim() ? { panAckNumber: panAckDraft.trim() } : {}),
-          ...(adminRemarksDraft.trim() ? { adminRemarks: adminRemarksDraft.trim() } : {}),
-          ...(correctionNoteDraft.trim()
-            ? { correctionRequestNote: correctionNoteDraft.trim() }
-            : {}),
-          ...(ackDocDraft.trim() ? { ackDocName: ackDocDraft.trim() } : {}),
-          ...(finalPanDocDraft.trim() ? { finalPanDocName: finalPanDocDraft.trim() } : {}),
-          ...(officialRefDraft.trim() ? { officialRefNumber: officialRefDraft.trim() } : {}),
-          ...(appointmentDraft.trim() ? { appointmentDetails: appointmentDraft.trim() } : {}),
-        });
-        if (application.ownerId) {
-          void createNotificationInFirestore(application.ownerId, {
-            kind:
-              statusDraft === 'Documents Required' ||
-              statusDraft === 'Correction Required' ||
-              statusDraft === 'Action Required'
-                ? 'action_required'
-                : 'status',
-            title: `Application ${application.id}: ${statusDraft}`,
-            message:
-              adminRemarksDraft.trim() ||
-              correctionNoteDraft.trim() ||
-              statusRemark.trim() ||
-              `${application.serviceTitle} status updated to ${statusDraft}.`,
-            targetScreen: 'applications',
-          }).catch(() => undefined);
-        }
-        saved = true;
-      } catch (err) {
-        setBusy(false);
-        setFeedback({
-          kind: 'err',
-          text: err instanceof Error ? err.message : 'Failed to update Firestore record.',
-        });
-        return;
-      }
-    }
+    const res = await updateWorkflowStatus(roleScope, application.id, {
+      status: statusDraft,
+      remark: statusRemark.trim() || adminRemarksDraft.trim() || undefined,
+      actionRequiredDocLabel: needsDocLabel ? actionDocLabel.trim() : undefined,
+      ...(roleScope === 'admin'
+        ? {
+            panAckNumber: panAckDraft.trim() || undefined,
+            adminRemarks: adminRemarksDraft.trim() || undefined,
+            correctionRequestNote: correctionNoteDraft.trim() || undefined,
+            ackDocName: ackDocDraft.trim() || undefined,
+            finalPanDocName: finalPanDocDraft.trim() || undefined,
+            officialRefNumber: officialRefDraft.trim() || undefined,
+            appointmentDetails: appointmentDraft.trim() || undefined,
+          }
+        : {}),
+    });
 
     setBusy(false);
-    if (!saved) {
+    if (!res.ok) {
       setFeedback({
         kind: 'err',
-        text: serverErrText || 'Could not save status update. Please retry.',
+        text:
+          res.err.status === 401 || res.err.status === 403
+            ? 'Server session expired or unauthorized. Please sign in again.'
+            : res.err.error || 'Could not save status update. Please retry.',
       });
       return;
     }
+    const nextApp = { ...updated, ...res.data.application, status: statusDraft };
     setStatusRemark('');
-    onApplicationUpdated(updated);
+    onApplicationUpdated(nextApp);
     setFeedback({ kind: 'ok', text: `Saved update — Status is now "${statusDraft}".` });
   };
 
@@ -303,65 +250,28 @@ export function CaseInspectorDrawer({
       appointmentDetails: appointmentDraft.trim() || undefined,
       updatedAt: 'Today',
     };
-    let savedServer = false;
-    let panErrText = '';
-    if (isServerAuthed) {
-      const res = await saveAdminPanDetails(application.id, {
-        panAckNumber: panAckDraft.trim(),
-        adminRemarks: adminRemarksDraft.trim(),
-        correctionRequestNote: correctionNoteDraft.trim(),
-        actionRequiredDocLabel: actionDocLabel.trim(),
-        ackDocName: ackDocDraft.trim(),
-        finalPanDocName: finalPanDocDraft.trim(),
-        officialRefNumber: officialRefDraft.trim(),
-        appointmentDetails: appointmentDraft.trim(),
-      });
-      if (res.ok) {
-        savedServer = true;
-      } else {
-        panErrText = res.err.error;
-      }
-    }
-    if (isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(application.id, {
-          panAckNumber: panAckDraft.trim(),
-          adminRemarks: adminRemarksDraft.trim(),
-          correctionRequestNote: correctionNoteDraft.trim(),
-          actionRequiredDocLabel: actionDocLabel.trim(),
-          ackDocName: ackDocDraft.trim(),
-          finalPanDocName: finalPanDocDraft.trim(),
-          officialRefNumber: officialRefDraft.trim(),
-          appointmentDetails: appointmentDraft.trim(),
-        });
-        if (application.ownerId && (panAckDraft.trim() || adminRemarksDraft.trim())) {
-          void createNotificationInFirestore(application.ownerId, {
-            kind: 'status',
-            title: `PAN Update: ${application.id}`,
-            message: panAckDraft.trim()
-              ? `Acknowledgement #${panAckDraft.trim()} recorded. ${adminRemarksDraft.trim()}`
-              : adminRemarksDraft.trim(),
-            targetScreen: 'applications',
-          }).catch(() => undefined);
-        }
-      } catch (err) {
-        setBusy(false);
-        setFeedback({
-          kind: 'err',
-          text: err instanceof Error ? err.message : 'Failed to save PAN processing details.',
-        });
-        return;
-      }
-    }
+    const res = await saveAdminPanDetails(application.id, {
+      panAckNumber: panAckDraft.trim(),
+      adminRemarks: adminRemarksDraft.trim(),
+      correctionRequestNote: correctionNoteDraft.trim(),
+      actionRequiredDocLabel: actionDocLabel.trim(),
+      ackDocName: ackDocDraft.trim(),
+      finalPanDocName: finalPanDocDraft.trim(),
+      officialRefNumber: officialRefDraft.trim(),
+      appointmentDetails: appointmentDraft.trim(),
+    });
     setBusy(false);
-    if (!savedServer && !isFirebaseAdmin) {
+    if (!res.ok) {
       setFeedback({
         kind: 'err',
-        text: panErrText || 'Could not save PAN processing details. Please retry.',
+        text:
+          res.err.status === 401 || res.err.status === 403
+            ? 'Server session expired or unauthorized. Please sign in again.'
+            : res.err.error || 'Could not save PAN processing details. Please retry.',
       });
       return;
     }
-    onApplicationUpdated(updated);
+    onApplicationUpdated(res.data.application || updated);
     setFeedback({ kind: 'ok', text: 'PAN acknowledgement, remarks & document references saved.' });
   };
 
@@ -370,50 +280,26 @@ export function CaseInspectorDrawer({
     if (!canEdit) {
       setFeedback({
         kind: 'err',
-        text: 'Sign in as Admin to verify UPI payment references.',
+        text: 'Sign in with a verified Server Admin session to verify UPI payment references.',
       });
       return;
     }
     setBusy(true);
     setFeedback(null);
-    let updated: ApplicationRecord = {
-      ...application,
-      paymentStatus: decision === 'verified' ? 'verified' : 'failed',
-    };
-    let saved = false;
-    if (isServerAuthed) {
-      const apiDecision = decision === 'verified' ? 'verify' : 'reject';
-      const res = await verifyApplicationPayment(application.id, apiDecision);
-      if (res.ok) {
-        updated = res.data.application;
-        saved = true;
-      } else {
-        setBusy(false);
-        setFeedback({ kind: 'err', text: res.err.error });
-        return;
-      }
-    }
-    if (isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(application.id, {
-          paymentStatus: decision === 'verified' ? 'verified' : 'failed',
-        });
-        saved = true;
-      } catch (err) {
-        setBusy(false);
-        setFeedback({
-          kind: 'err',
-          text: err instanceof Error ? err.message : 'Failed to update payment status.',
-        });
-        return;
-      }
-    }
+    const apiDecision = decision === 'verified' ? 'verify' : 'reject';
+    const res = await verifyApplicationPayment(application.id, apiDecision);
     setBusy(false);
-    if (!saved) {
-      setFeedback({ kind: 'err', text: 'Could not update payment status.' });
+    if (!res.ok) {
+      setFeedback({
+        kind: 'err',
+        text:
+          res.err.status === 401 || res.err.status === 403
+            ? 'Server session expired or unauthorized. Please sign in again.'
+            : res.err.error || 'Could not update payment status.',
+      });
       return;
     }
-    onApplicationUpdated(updated);
+    onApplicationUpdated(res.data.application);
     setFeedback({
       kind: 'ok',
       text:

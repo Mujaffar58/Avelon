@@ -19,6 +19,9 @@ const REDACTED_KEYS = new Set([
   'ciphertext',
   'razorpay_signature',
   'keysecret',
+  'resettoken',
+  'resendapikey',
+  'apikey',
 ]);
 
 function redact(value: unknown, depth = 0): unknown {

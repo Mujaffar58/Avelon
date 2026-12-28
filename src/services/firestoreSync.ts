@@ -1224,113 +1224,39 @@ export async function escalateApplicationInFirestore(
   }
 }
 
+/**
+ * @deprecated Stage 6.1.1-B: Support tickets are strictly backend-mediated to prevent
+ * internal note exposure via Firestore. Use `/api/tickets` and `/api/admin/tickets` instead.
+ */
 export async function syncSupportTicketToFirestore(
-  ticket: SupportTicket
+  _ticket: SupportTicket
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
-
-  const ticketId = sanitizeId(ticket.id, 'TKT');
-  const path = `tickets/${ticketId}`;
-  try {
-    await setDoc(doc(db, 'tickets', ticketId), {
-      id: ticketId,
-      ownerId: user.uid,
-      subject: clampStr(ticket.subject, 140),
-      category: ticket.category,
-      relatedAppId: clampStr(ticket.relatedAppId, 64),
-      message: clampStr(ticket.message, 1500),
-      status: 'Open',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  throw new Error('Direct client Firestore ticket writes are disabled. Use the backend /api/tickets API.');
 }
 
+/**
+ * @deprecated Stage 6.1.1-B: Direct client Firestore ticket reads are disabled.
+ */
 export async function loadMyFirestoreTickets(): Promise<SupportTicket[]> {
-  const user = auth.currentUser;
-  if (!user) return [];
-
-  const path = 'tickets';
-  try {
-    const q = query(
-      collection(db, path),
-      where('ownerId', '==', user.uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.id ?? d.id),
-        ownerId: String(data.ownerId ?? user.uid),
-        subject: String(data.subject ?? ''),
-        category: data.category ?? 'Other',
-        relatedAppId: data.relatedAppId ? String(data.relatedAppId) : undefined,
-        message: String(data.message ?? ''),
-        status: data.status ?? 'Open',
-        adminReply: data.adminReply ? String(data.adminReply) : undefined,
-        createdAt: timestampToIso(data.createdAt),
-        updatedAt: timestampToIso(data.updatedAt),
-      } as SupportTicket;
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  throw new Error('Direct client Firestore ticket reads are disabled. Use the backend /api/tickets API.');
 }
 
+/**
+ * @deprecated Stage 6.1.1-B: Direct client Firestore ticket reads are disabled.
+ */
 export async function loadAllTicketsFromFirestore(): Promise<SupportTicket[]> {
-  const user = auth.currentUser;
-  if (!user) return [];
-  const path = 'tickets';
-  try {
-    const q = query(collection(db, path), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id ?? d.id),
-          ownerId: String(data.ownerId ?? ''),
-          subject: String(data.subject ?? ''),
-          category: data.category ?? 'Other',
-          relatedAppId: data.relatedAppId ? String(data.relatedAppId) : undefined,
-          message: String(data.message ?? ''),
-          status: data.status ?? 'Open',
-          adminReply: data.adminReply ? String(data.adminReply) : undefined,
-          createdAt: timestampToIso(data.createdAt),
-          updatedAt: timestampToIso(data.updatedAt),
-        } as SupportTicket;
-      })
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  throw new Error('Direct client Firestore ticket reads are disabled. Use the backend /api/admin/tickets API.');
 }
 
+/**
+ * @deprecated Stage 6.1.1-B: Direct client Firestore ticket updates are disabled.
+ */
 export async function updateTicketInFirestore(
-  ticketIdRaw: string,
-  status: SupportTicketStatus,
-  adminReply?: string
+  _ticketIdRaw: string,
+  _status: SupportTicketStatus,
+  _adminReply?: string
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
-  const ticketId = sanitizeId(ticketIdRaw, 'TKT');
-  const path = `tickets/${ticketId}`;
-  try {
-    const payload: Record<string, unknown> = {
-      status,
-      updatedAt: serverTimestamp(),
-    };
-    if (adminReply !== undefined && adminReply.trim()) {
-      payload.adminReply = clampStr(adminReply, 600);
-    }
-    await updateDoc(doc(db, 'tickets', ticketId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  throw new Error('Direct client Firestore ticket updates are disabled. Use the backend /api/admin/tickets API.');
 }
 
 export async function loadNotificationsFromFirestore(): Promise<NotificationItem[]> {

@@ -667,12 +667,30 @@ export async function handleEscalateApplication(req: AuthedRequest, res: Respons
 export async function handleUpdateContactConsent(req: AuthedRequest, res: Response) {
   const app = applicationsStore.get(String(req.params.id || ''));
   if (!app) return res.status(404).json({ error: 'Application not found.' });
-  if (app.ownerId !== req.user!.id && req.user!.role !== 'admin') {
-    return res.status(403).json({ error: 'Only the applicant can update follow-up contact consent.' });
+  // Stage 6.1.1-C: strictly owner-only — admins, staff, partners, and unrelated customers MUST NOT grant/modify customer consent.
+  if (app.ownerId !== req.user!.id) {
+    logAudit({
+      actorId: req.user!.id,
+      actorLabel: req.user!.fullName,
+      actorRole: req.user!.role,
+      action: 'rbac_denied',
+      targetSummary: `${app.id} blocked non-owner contact consent update attempt`,
+      outcome: 'blocked',
+    });
+    await flushOperationalStateAsync();
+    return res.status(403).json({ error: 'Only the applicant can grant or withdraw follow-up contact consent.' });
   }
-  const granted = req.body?.granted === true;
+  if (typeof req.body?.granted !== 'boolean') {
+    return res.status(400).json({ error: 'Field "granted" must be an explicit boolean (true or false).' });
+  }
+  const granted = req.body.granted;
   const channel: ContactFollowUpConsent['channel'] =
     req.body?.channel === 'phone_manual' ? 'phone_manual' : 'whatsapp_manual';
+  const source = typeof req.body?.source === 'string' && req.body.source.trim()
+    ? req.body.source.trim().slice(0, 64)
+    : 'applications_view';
+  const consentPurpose = 'Application status follow-up via Avelon Services manual desk';
+  const consentVersion = '2026.1-followup';
   const nowIso = new Date().toISOString();
 
   if (granted) {
@@ -694,24 +712,44 @@ export async function handleUpdateContactConsent(req: AuthedRequest, res: Respon
     app.contactConsent = {
       granted: true,
       status: 'granted',
-      purpose: 'Application status follow-up via Avelon Services manual desk',
+      customerId: app.ownerId,
+      consentVersion,
+      purpose: consentPurpose,
       channel,
       consentedAtIso: nowIso,
-      source: typeof req.body?.source === 'string' ? req.body.source.slice(0, 64) : 'applications_view',
+      source,
     };
   } else {
     // Clean withdrawal: stop optional follow-up and drop encrypted revealable phone while preserving required legal/service records
     app.contactConsent = {
       granted: false,
       status: 'withdrawn',
-      purpose: 'Application status follow-up via Avelon Services manual desk',
+      customerId: app.ownerId,
+      consentVersion,
+      purpose: consentPurpose,
       channel,
       consentedAtIso: app.contactConsent?.consentedAtIso,
       withdrawnAtIso: nowIso,
-      source: typeof req.body?.source === 'string' ? req.body.source.slice(0, 64) : 'applications_view',
+      source,
     };
     delete app.encryptedContactPhone;
   }
+
+  // Append-only immutable consent history separating every grant and withdrawal event
+  const prevHistory = Array.isArray(app.contactConsentHistory) ? app.contactConsentHistory : [];
+  app.contactConsentHistory = [
+    ...prevHistory,
+    {
+      id: `CON-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      customerId: app.ownerId,
+      purpose: consentPurpose,
+      status: granted ? ('granted' as const) : ('withdrawn' as const),
+      channel,
+      consentVersion,
+      source,
+      timestampIso: nowIso,
+    },
+  ].slice(-100);
 
   app.updatedAt = displayDate();
   markApplicationDirty(app);
@@ -720,7 +758,7 @@ export async function handleUpdateContactConsent(req: AuthedRequest, res: Respon
     actorLabel: req.user!.fullName,
     actorRole: req.user!.role,
     action: 'contact_consent_updated',
-    targetSummary: `${app.id} follow-up consent ${granted ? 'granted' : 'withdrawn'}`,
+    targetSummary: `${app.id} follow-up consent ${granted ? 'granted' : 'withdrawn'} by customer`,
     outcome: 'success',
   });
   await flushOperationalStateAsync();

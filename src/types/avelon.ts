@@ -272,6 +272,7 @@ export interface ApplicationRecord {
   assignedPartnerUserId?: string;
   assignmentHistory?: AssignmentHistoryEntry[];
   contactConsent?: ContactFollowUpConsent;
+  contactConsentHistory?: ContactConsentHistoryEntry[];
   hasRevealableContact?: boolean;
   actionRequiredDocLabel?: string;
   escalated?: boolean;
@@ -407,9 +408,22 @@ export interface SupportTicket {
   updatedAtMs?: number;
 }
 
+export interface ContactConsentHistoryEntry {
+  id: string;
+  customerId: string;
+  purpose: string;
+  status: 'granted' | 'withdrawn';
+  channel: 'whatsapp_manual' | 'phone_manual';
+  consentVersion: string;
+  source: string;
+  timestampIso: string;
+}
+
 export interface ContactFollowUpConsent {
   granted: boolean;
   status: 'granted' | 'withdrawn' | 'not_asked';
+  customerId?: string;
+  consentVersion?: string;
   purpose: string;
   channel: 'whatsapp_manual' | 'phone_manual';
   consentedAtIso?: string;

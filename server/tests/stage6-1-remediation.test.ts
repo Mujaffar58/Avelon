@@ -659,7 +659,11 @@ async function run() {
       assert.ok(rules.includes("'Waiting for Customer'"));
       assert.ok(rules.includes("'Closed'"));
       assert.ok(rules.includes('match /messages/{messageId}'));
-      assert.ok(rules.includes("visibility == 'public'"));
+      assert.ok(rules.includes('match /internalNotes/{noteId}'));
+      assert.ok(rules.includes('match /accountRestrictions/{uid}'));
+      assert.ok(rules.includes("'contactConsentHistory'"));
+      // Stage 6.1.1-B tightened tickets from partial client access to strictly backend-only
+      assert.match(rules, /match \/tickets\/\{ticketId\}\s*\{\s*allow read, write: if false;/);
       assert.ok(storageRules.includes('match /encrypted-vault/'));
     });
 
@@ -667,19 +671,44 @@ async function run() {
     // WORKSTREAM G: Customer Password Recovery
     // ---------------------------------------------------------------------
     await test('G', 'Forgot-password is non-enumerating, stores hashed token only, enforces single-use & revokes sessions', async () => {
+      const { setEmailSenderForTest } = await import('../services/emailService.js');
+      const { resetPasswordResetCooldownsForTest } = await import('../services/authService.js');
       assert.equal(isPasswordResetEmailConfigured(), false);
-      const rUnknown = await apiFetch(baseUrl, '/api/auth/forgot-password', {
+      const rUnavailUnknown = await apiFetch(baseUrl, '/api/auth/forgot-password', {
         method: 'POST',
         body: { email: 'nobody.here@example.com' },
       });
-      const rKnown = await apiFetch(baseUrl, '/api/auth/forgot-password', {
+      const rUnavailKnown = await apiFetch(baseUrl, '/api/auth/forgot-password', {
         method: 'POST',
         body: { email: CUST_A_EMAIL },
       });
-      assert.equal(rUnknown.status, 200);
-      assert.equal(rKnown.status, 200);
-      assert.equal(rUnknown.json.message, rKnown.json.message);
-      assert.equal(rKnown.json.deliveryStatus, 'provider_not_configured');
+      assert.equal(rUnavailUnknown.status, 200);
+      assert.equal(rUnavailKnown.status, 200);
+      assert.equal(rUnavailUnknown.json.message, rUnavailKnown.json.message);
+      assert.equal(rUnavailKnown.json.deliveryStatus, 'provider_unavailable');
+
+      setEmailSenderForTest(async () => ({
+        status: 'sent',
+        provider: 'resend',
+        messageId: 'stage61_test_msg',
+      }));
+      resetPasswordResetCooldownsForTest();
+      try {
+        const rUnknown = await apiFetch(baseUrl, '/api/auth/forgot-password', {
+          method: 'POST',
+          body: { email: 'nobody.here@example.com' },
+        });
+        const rKnown = await apiFetch(baseUrl, '/api/auth/forgot-password', {
+          method: 'POST',
+          body: { email: CUST_A_EMAIL },
+        });
+        assert.equal(rUnknown.status, 200);
+        assert.equal(rKnown.status, 200);
+        assert.equal(rUnknown.json.message, rKnown.json.message);
+        assert.equal(rKnown.json.deliveryStatus, 'sent');
+      } finally {
+        setEmailSenderForTest(null);
+      }
 
       const rawToken = getLastResetTokenForTest(CUST_A_EMAIL);
       assert.ok(rawToken && rawToken.length >= 32);
@@ -716,11 +745,25 @@ async function run() {
     });
 
     await test('G', 'Expired token and deletion_requested bypass are rejected', async () => {
-      // Request token for Cust B then manually expire it
-      await apiFetch(baseUrl, '/api/auth/forgot-password', {
-        method: 'POST',
-        body: { email: CUST_B_EMAIL },
-      });
+      const { setEmailSenderForTest } = await import('../services/emailService.js');
+      const { resetPasswordResetCooldownsForTest } = await import('../services/authService.js');
+      const { resetRateLimitersForTest } = await import('../middleware/rateLimit.js');
+      resetRateLimitersForTest();
+      resetPasswordResetCooldownsForTest();
+      setEmailSenderForTest(async () => ({
+        status: 'sent',
+        provider: 'resend',
+        messageId: 'stage61_exp_msg',
+      }));
+      try {
+        // Request token for Cust B then manually expire it
+        await apiFetch(baseUrl, '/api/auth/forgot-password', {
+          method: 'POST',
+          body: { email: CUST_B_EMAIL },
+        });
+      } finally {
+        setEmailSenderForTest(null);
+      }
       const tokB = getLastResetTokenForTest(CUST_B_EMAIL)!;
       for (const rec of passwordResetTokensStore.values()) {
         if (rec.email === CUST_B_EMAIL) rec.expiresAtMs = Date.now() - 5000;
@@ -738,12 +781,22 @@ async function run() {
         body: { reason: 'Reset guard check' },
       });
       const countBefore = passwordResetTokensStore.size;
-      const blockedReq = await apiFetch(baseUrl, '/api/auth/forgot-password', {
-        method: 'POST',
-        body: { email: CUST_B_EMAIL },
-      });
-      assert.equal(blockedReq.status, 200);
-      assert.equal(passwordResetTokensStore.size, countBefore);
+      resetPasswordResetCooldownsForTest();
+      setEmailSenderForTest(async () => ({
+        status: 'sent',
+        provider: 'resend',
+        messageId: 'stage61_blocked_msg',
+      }));
+      try {
+        const blockedReq = await apiFetch(baseUrl, '/api/auth/forgot-password', {
+          method: 'POST',
+          body: { email: CUST_B_EMAIL },
+        });
+        assert.equal(blockedReq.status, 200);
+        assert.equal(passwordResetTokensStore.size, countBefore);
+      } finally {
+        setEmailSenderForTest(null);
+      }
     });
 
     // ---------------------------------------------------------------------

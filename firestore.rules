@@ -236,6 +236,7 @@ service cloud.firestore {
         && isOptString(data, 'calculatedAtIso', 64)
         && (!('assignmentHistory' in data) || (data.assignmentHistory is list && data.assignmentHistory.size() <= 50))
         && (!('contactConsent' in data) || (data.contactConsent is map))
+        && (!('contactConsentHistory' in data) || (data.contactConsentHistory is list && data.contactConsentHistory.size() <= 100))
         && !('encryptedContactPhone' in data)
         && isOptString(data, 'razorpayOrderId', 80)
         && isOptString(data, 'razorpayPaymentId', 80);
@@ -468,6 +469,10 @@ service cloud.firestore {
     }
 
     match /passwordResetTokens/{tokenId} {
+      allow read, write: if false;
+    }
+
+    match /accountRestrictions/{uid} {
       allow read, write: if false;
     }
 
@@ -734,73 +739,16 @@ service cloud.firestore {
       }
     }
 
-    // ---- Help Center Support Tickets ----
+    // ---- Help Center Support Tickets (Stage 6.1.1: Backend-only to prevent internal note leakage) ----
     match /tickets/{ticketId} {
-      allow get: if isShortId(ticketId) && isSignedIn() && (
-        existing().ownerId == request.auth.uid || isAdmin()
-      );
+      allow read, write: if false;
 
-      allow list: if isSignedIn() && (
-        existing().ownerId == request.auth.uid || isAdmin()
-      );
-
-      allow create: if isVerified()
-        && isShortId(ticketId)
-        && isValidSupportTicket(incoming(), ticketId)
-        && incoming().ownerId == request.auth.uid
-        && incoming().status == 'Open'
-        && !('adminReply' in incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-
-      allow update: if isVerified()
-        && isShortId(ticketId)
-        && isValidSupportTicket(incoming(), ticketId)
-        && incoming().id == existing().id
-        && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin() ||
-          (!(existing().status in ['Resolved', 'Closed'])
-            && existing().ownerId == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['message', 'updatedAt']))
-        );
-
-      allow delete: if isAdmin();
-
-      // ---- Multi-Message Support Ticket Thread (Internal notes strictly Admin-only) ----
       match /messages/{messageId} {
-        allow get: if isShortId(ticketId) && isValidId(messageId) && isSignedIn() && (
-          isAdmin() ||
-          (get(/databases/$(database)/documents/tickets/$(ticketId)).data.ownerId == request.auth.uid
-            && existing().visibility == 'public')
-        );
+        allow read, write: if false;
+      }
 
-        allow list: if isSignedIn() && (
-          isAdmin() ||
-          (get(/databases/$(database)/documents/tickets/$(ticketId)).data.ownerId == request.auth.uid
-            && existing().visibility == 'public')
-        );
-
-        allow create: if isVerified()
-          && isShortId(ticketId) && isValidId(messageId)
-          && incoming().keys().hasAll(['id', 'ticketId', 'senderId', 'senderName', 'senderRole', 'visibility', 'body', 'createdAt'])
-          && incoming().keys().hasOnly(['id', 'ticketId', 'senderId', 'senderName', 'senderRole', 'visibility', 'body', 'createdAt', 'createdAtMs'])
-          && incoming().id == messageId
-          && incoming().ticketId == ticketId
-          && incoming().senderId == request.auth.uid
-          && incoming().body is string && incoming().body.size() >= 1 && incoming().body.size() <= 1500
-          && incoming().createdAt == request.time
-          && (
-            (isAdmin() && incoming().visibility in ['public', 'internal'] && incoming().senderRole in ['admin', 'staff']) ||
-            (get(/databases/$(database)/documents/tickets/$(ticketId)).data.ownerId == request.auth.uid
-              && get(/databases/$(database)/documents/tickets/$(ticketId)).data.status != 'Closed'
-              && incoming().visibility == 'public'
-              && incoming().senderRole in ['customer', 'partner'])
-          );
-
-        allow update, delete: if false;
+      match /internalNotes/{noteId} {
+        allow read, write: if false;
       }
     }
   }

@@ -100,6 +100,7 @@ import {
   authRateLimit,
   enquiryRateLimit,
   mpinRateLimit,
+  passwordResetRateLimit,
   paymentRateLimit,
   submitRateLimit,
   uploadRateLimit,
@@ -167,8 +168,8 @@ apiRouter.post('/auth/admin/passcode-login', adminAuthRateLimit, asyncHandler(ha
 apiRouter.post('/auth/register', authRateLimit, asyncHandler(handleRegister));
 apiRouter.post('/auth/partner-apply', authRateLimit, asyncHandler(handlePartnerApply));
 apiRouter.post('/auth/login', authRateLimit, asyncHandler(handleLogin));
-apiRouter.post('/auth/forgot-password', authRateLimit, asyncHandler(handleForgotPassword));
-apiRouter.post('/auth/reset-password', authRateLimit, asyncHandler(handleResetPassword));
+apiRouter.post('/auth/forgot-password', passwordResetRateLimit, asyncHandler(handleForgotPassword));
+apiRouter.post('/auth/reset-password', passwordResetRateLimit, asyncHandler(handleResetPassword));
 apiRouter.post('/auth/logout', asyncHandler(handleLogout));
 apiRouter.get('/auth/me', requireAuth, asyncHandler(handleMe));
 apiRouter.post('/auth/mpin/setup', requireAuth, mpinRateLimit, asyncHandler(handleMpinSetup));

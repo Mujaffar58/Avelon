@@ -9,9 +9,13 @@ import {
   shouldCheckFirebaseRevocation,
 } from '../config/env.js';
 import {
+  accountRestrictionsStore,
   flushOperationalState,
+  isUserDeletionRestricted,
   logAudit,
   markSessionDirty,
+  resolveAuthoritativeUserRecord,
+  revokeAllSessionsForUser,
   sessionsStore,
   usersStore,
 } from '../repositories/store.js';
@@ -248,8 +252,10 @@ export function isSameOriginMutation(req: Request): boolean {
   }
 }
 
-function synthesizeFirebaseUser(verified: VerifiedFirebaseToken): ServerUser {
-  const existing = usersStore.get(verified.uid);
+function synthesizeFirebaseUser(
+  verified: VerifiedFirebaseToken,
+  existing?: ServerUser | null
+): ServerUser {
   const effectiveRole: AccountRole = verified.claimsRole || existing?.role || 'customer';
   if (existing) {
     return { ...existing, role: effectiveRole };
@@ -295,7 +301,7 @@ function lookupSessionByToken(rawToken: string): { user: ServerUser; session: Se
       }
       const user = usersStore.get(s.userId);
       if (!user) return null;
-      if (user.status === 'deletion_requested') {
+      if (user.status === 'deletion_requested' || isUserDeletionRestricted(s.userId)) {
         s.revoked = true;
         markSessionDirty(s);
         return null;
@@ -350,7 +356,7 @@ interface AuthResolution {
 
 type AuthFailure = {
   ok: false;
-  status: 401 | 403 | 409;
+  status: 401 | 403 | 409 | 503;
   error: string;
   sessionMismatch?: boolean;
 };
@@ -386,14 +392,29 @@ export async function authenticateRequest(req: AuthedRequest): Promise<AuthResol
         });
         return { ok: false, status: 401, error: 'Invalid or expired authentication token.' };
       }
-      const user = synthesizeFirebaseUser(verified);
-      if (user.status === 'deletion_requested') {
+      const authoritative = await resolveAuthoritativeUserRecord(verified.uid);
+      if (!authoritative.ok) {
+        logger.error('firebase_account_status_lookup_failed', { uid: verified.uid });
+        return {
+          ok: false,
+          status: 503,
+          error: authoritative.error,
+        };
+      }
+      if (
+        authoritative.deletedTombstone ||
+        authoritative.restriction?.status === 'deletion_requested' ||
+        authoritative.user?.status === 'deletion_requested' ||
+        accountRestrictionsStore.get(verified.uid)?.status === 'deletion_requested'
+      ) {
+        revokeAllSessionsForUser(verified.uid);
         return {
           ok: false,
           status: 403,
           error: 'Account deletion request is pending. Use the cancellation flow to restore access.',
         };
       }
+      const user = synthesizeFirebaseUser(verified, authoritative.user);
       return {
         ok: true,
         user,

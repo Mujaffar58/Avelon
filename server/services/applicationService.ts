@@ -17,6 +17,7 @@ import {
 } from '../repositories/store.js';
 import type {
   CallerIdentity,
+  ContactConsentHistoryEntry,
   ContactFollowUpConsent,
   RequestMode,
   ServerAppMessage,
@@ -217,11 +218,15 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
   const followUpGranted = body.contactFollowUpConsent === true;
   const contactChannel: ContactFollowUpConsent['channel'] =
     body.contactFollowUpChannel === 'phone_manual' ? 'phone_manual' : 'whatsapp_manual';
+  const consentVersion = '2026.1-followup';
+  const consentPurpose = 'Application status follow-up via Avelon Services manual desk';
   const contactConsent: ContactFollowUpConsent = followUpGranted
     ? {
         granted: true,
         status: 'granted',
-        purpose: 'Application status follow-up via Avelon Services manual desk',
+        customerId: caller.id,
+        consentVersion,
+        purpose: consentPurpose,
         channel: contactChannel,
         consentedAtIso: now.toISOString(),
         source: 'service_request_form',
@@ -229,10 +234,26 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     : {
         granted: false,
         status: 'not_asked',
-        purpose: 'Application status follow-up via Avelon Services manual desk',
+        customerId: caller.id,
+        consentVersion,
+        purpose: consentPurpose,
         channel: contactChannel,
         source: 'service_request_form',
       };
+  const contactConsentHistory: ContactConsentHistoryEntry[] = followUpGranted
+    ? [
+        {
+          id: `CON-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+          customerId: caller.id,
+          purpose: consentPurpose,
+          status: 'granted',
+          channel: contactChannel,
+          consentVersion,
+          source: 'service_request_form',
+          timestampIso: now.toISOString(),
+        },
+      ]
+    : [];
   const phoneDigits = rawPhone.replace(/\D/g, '');
   const encryptedContactPhone =
     followUpGranted && phoneDigits.length >= 10 && phoneDigits.length <= 15
@@ -276,6 +297,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     assignedTeamType: `Recommended: ${fee.recommendedAssignee}`,
     assignmentHistory: [],
     contactConsent,
+    contactConsentHistory,
     ...(encryptedContactPhone ? { encryptedContactPhone } : {}),
     notes: typeof body.notes === 'string' ? body.notes.slice(0, 600) : undefined,
     submittedAt: displayDate(),

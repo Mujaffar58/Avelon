@@ -21,7 +21,6 @@ import {
   ApplicationRecord,
   PayoutStatus,
 } from '../types/avelon';
-import { updateApplicationInFirestore } from '../services/firestoreSync';
 import { downloadCsvReport } from '../utils/csvExport';
 import { formatINR } from '../utils/security';
 import {
@@ -143,12 +142,12 @@ export function AdminAnalyticsPanel({
   applications,
   cardSurface,
   isAuthenticatedAdmin,
-  isFirebaseAdmin = false,
+  isFirebaseAdmin: _isFirebaseAdmin = false,
   hasServerAdminSession = false,
   onOpenAdminLogin,
 }: AdminAnalyticsPanelProps) {
   const [serverData, setServerData] = useState<AdminAnalyticsPayload | null>(null);
-  const [previewRate, setPreviewRate] = useState(60);
+  const [previewRate] = useState(60);
   const [rateDraft, setRateDraft] = useState(60);
   const [loading, setLoading] = useState(false);
   const [savingRate, setSavingRate] = useState(false);
@@ -180,15 +179,18 @@ export function AdminAnalyticsPanel({
   const handleSaveCommission = async () => {
     setFeedback('');
     if (!hasServerAdminSession) {
-      setPreviewRate(rateDraft);
-      setFeedback(`Commission split applied to view (${rateDraft}%).`);
+      setFeedback('Server Admin session required to update the platform commission split.');
       return;
     }
     setSavingRate(true);
     const res = await updateCommissionRate(rateDraft);
     setSavingRate(false);
     if (!res.ok) {
-      setFeedback(res.err.error);
+      setFeedback(
+        res.err.status === 401 || res.err.status === 403
+          ? 'Admin session expired or unauthorized. Please sign in again.'
+          : res.err.error
+      );
       return;
     }
     setFeedback(`Partner commission split updated to ${res.data.commissionRatePercent}%.`);
@@ -200,39 +202,21 @@ export function AdminAnalyticsPanel({
     status: Exclude<PayoutStatus, 'not_applicable'>
   ) => {
     setFeedback('');
-    if (!isAuthenticatedAdmin) {
-      setFeedback('Sign in as Admin to update live payout settlement statuses.');
+    if (!isAuthenticatedAdmin || !hasServerAdminSession) {
+      setFeedback('Server Admin session required to update payout settlement statuses.');
       return;
     }
-    let saved = false;
-    if (hasServerAdminSession) {
-      const res = await settlePartnerPayout(appId, status);
-      if (res.ok) saved = true;
+    const res = await settlePartnerPayout(appId, status);
+    if (!res.ok) {
+      setFeedback(
+        res.err.status === 401 || res.err.status === 403
+          ? 'Admin session expired or unauthorized. Please sign in again.'
+          : res.err.error || 'Unable to update payout status right now.'
+      );
+      return;
     }
-    if (isFirebaseAdmin) {
-      try {
-        await updateApplicationInFirestore(appId, {
-          payoutStatus: status,
-          settledAt:
-            status === 'settled'
-              ? new Date().toLocaleDateString('en-IN', {
-                  day: '2-digit',
-                  month: 'short',
-                  year: 'numeric',
-                })
-              : '',
-        });
-        saved = true;
-      } catch (err) {
-        console.error(err);
-      }
-    }
-    if (saved) {
-      setFeedback(`Payout for ${appId} marked ${status.replace('_', ' ')}.`);
-      void loadAnalytics();
-    } else {
-      setFeedback('Unable to update payout status right now.');
-    }
+    setFeedback(`Payout for ${appId} marked ${status.replace('_', ' ')}.`);
+    void loadAnalytics();
   };
 
   const handleExportLedgerCsv = () => {

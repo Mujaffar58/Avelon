@@ -25,9 +25,33 @@ export interface ConsentRecord {
   deletionRetentionDays?: number;
 }
 
+export interface AccountRestrictionRecord {
+  uid: string;
+  email?: string;
+  status: 'deletion_requested' | 'locked';
+  requestedAtIso: string;
+  reason?: string;
+  lifecycleState: AccountDeletionLifecycleState;
+  retentionDays: number;
+  cancelledAtIso?: string;
+}
+
+export interface ContactConsentHistoryEntry {
+  id: string;
+  customerId: string;
+  purpose: string;
+  status: 'granted' | 'withdrawn';
+  channel: 'whatsapp_manual' | 'phone_manual';
+  consentVersion: string;
+  source: string;
+  timestampIso: string;
+}
+
 export interface ContactFollowUpConsent {
   granted: boolean;
   status: 'granted' | 'withdrawn' | 'not_asked';
+  customerId?: string;
+  consentVersion?: string;
   purpose: string;
   channel: 'whatsapp_manual' | 'phone_manual';
   consentedAtIso?: string;
@@ -275,6 +299,7 @@ export interface ServerApplication {
   assignedPartnerUserId?: string;
   assignmentHistory?: AssignmentHistoryEntry[];
   contactConsent?: ContactFollowUpConsent;
+  contactConsentHistory?: ContactConsentHistoryEntry[];
   /** Server-only AES-256-GCM encrypted phone; MUST be stripped from all serializers except audited reveal endpoint. */
   encryptedContactPhone?: EncryptedContactPhoneEnvelope;
   actionRequiredDocLabel?: string;
@@ -427,9 +452,11 @@ export interface PasswordResetTokenRecord {
   tokenHash: string;
   userId: string;
   email: string;
+  status?: 'active' | 'used' | 'revoked';
   createdAtMs: number;
   expiresAtMs: number;
   usedAtMs?: number;
+  revokedAtMs?: number;
 }
 
 export interface EncryptedVaultFile {

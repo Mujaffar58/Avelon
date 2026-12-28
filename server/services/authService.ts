@@ -9,9 +9,13 @@ import {
   getPersistenceBackendMode,
 } from '../config/env.js';
 import {
+  accountRestrictionsStore,
   applicationsStore,
+  deleteAccountRestrictionDirty,
   flushOperationalState,
+  isUserDeletionRestricted,
   logAudit,
+  markPasswordResetTokenDirty,
   markRuntimeStateDirty,
   markSessionDirty,
   markUserDirty,
@@ -24,8 +28,14 @@ import {
   usersByEmailStore,
   usersStore,
 } from '../repositories/store.js';
+import {
+  buildPasswordResetLink,
+  isTransactionalEmailConfigured,
+  sendPasswordResetEmail,
+} from './emailService.js';
 import type {
   AccountRole,
+  PasswordResetTokenRecord,
   ServerSession,
   ServerUser,
 } from '../types/index.js';
@@ -581,7 +591,7 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
       error: 'Invalid email or password.',
     };
   }
-  if (user.status === 'deletion_requested') {
+  if (user.status === 'deletion_requested' || isUserDeletionRestricted(user.id)) {
     logAudit({
       actorId: user.id,
       actorLabel: user.fullName,
@@ -843,33 +853,72 @@ export function getLastResetTokenForTest(email: string): string | null {
 }
 
 export function isPasswordResetEmailConfigured(): boolean {
-  return Boolean((process.env.SMTP_HOST || process.env.RESEND_API_KEY || '').trim());
+  return isTransactionalEmailConfigured();
 }
 
-export function requestPasswordReset(emailRaw: string) {
+const PASSWORD_RESET_COOLDOWN_MS = 60 * 1000; // 1 request per minute per email address (non-enumerating)
+const resetCooldownByEmailHash = new Map<string, number>();
+
+export function resetPasswordResetCooldownsForTest(): void {
+  resetCooldownByEmailHash.clear();
+}
+
+export async function requestPasswordReset(emailRaw: string) {
   const email = (emailRaw || '').trim().toLowerCase();
   const genericMessage =
-    'If an eligible account matches that email address, password reset instructions have been prepared.';
+    'If an eligible account matches that email address, password reset instructions will be sent.';
+  const recoveryGuidance =
+    'Accounts created with Google Sign-In do not have an AVELON password—continue with Google. Firebase email/password accounts may also use the standard Firebase reset email.';
+  const providerConfigured = isPasswordResetEmailConfigured();
+  const defaultStatus = providerConfigured ? 'sent' : 'provider_unavailable';
+
   if (!isValidEmail(email)) {
     return {
       ok: true as const,
       message: genericMessage,
-      deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+      deliveryStatus: defaultStatus,
+      recoveryGuidance,
     };
   }
+
+  // Fail closed & non-enumerating: check provider availability BEFORE user lookup so unknown/known emails return identically
+  if (!providerConfigured) {
+    return {
+      ok: true as const,
+      message:
+        'Backend password reset email delivery is currently unavailable. Please use Google Sign-In or contact support if you need help accessing your account.',
+      deliveryStatus: 'provider_unavailable' as const,
+      recoveryGuidance,
+    };
+  }
+
+  // Non-enumerating per-email cooldown to prevent reset-token flooding / email abuse
+  const emailHash = sha256Hex(email);
+  const nowMs = Date.now();
+  const lastAt = resetCooldownByEmailHash.get(emailHash) || 0;
+  if (nowMs - lastAt < PASSWORD_RESET_COOLDOWN_MS) {
+    return {
+      ok: true as const,
+      message: genericMessage,
+      deliveryStatus: defaultStatus,
+      recoveryGuidance,
+    };
+  }
+  resetCooldownByEmailHash.set(emailHash, nowMs);
 
   const userId = usersByEmailStore.get(email);
   const user = userId ? usersStore.get(userId) : undefined;
   if (!user || !user.passwordHash) {
-    // Non-enumerating: identical response even when email does not exist
+    // Non-enumerating: identical response even when email does not exist or uses Google/Firebase OAuth only
     return {
       ok: true as const,
       message: genericMessage,
-      deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+      deliveryStatus: defaultStatus,
+      recoveryGuidance,
     };
   }
 
-  if (user.status === 'deletion_requested') {
+  if (user.status === 'deletion_requested' || isUserDeletionRestricted(user.id)) {
     // Never let password reset bypass deletion_requested state
     logAudit({
       actorId: user.id,
@@ -882,48 +931,84 @@ export function requestPasswordReset(emailRaw: string) {
     return {
       ok: true as const,
       message: genericMessage,
-      deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+      deliveryStatus: defaultStatus,
+      recoveryGuidance,
     };
   }
 
-  // Invalidate any prior unused reset tokens for this user
-  const nowMs = Date.now();
+  // Revoke any prior active reset tokens for this user durably
   for (const rec of passwordResetTokensStore.values()) {
-    if (rec.userId === user.id && !rec.usedAtMs) {
-      rec.usedAtMs = nowMs;
+    if (rec.userId === user.id && !rec.usedAtMs && !rec.revokedAtMs) {
+      rec.revokedAtMs = nowMs;
+      rec.status = 'revoked';
+      markPasswordResetTokenDirty(rec);
     }
   }
 
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = sha256Hex(rawToken);
   const recordId = `PWR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-  passwordResetTokensStore.set(tokenHash, {
+  const tokenRecord: PasswordResetTokenRecord = {
     id: recordId,
     tokenHash,
     userId: user.id,
     email: user.email,
+    status: 'active',
     createdAtMs: nowMs,
     expiresAtMs: nowMs + PASSWORD_RESET_TTL_MS,
+  };
+  passwordResetTokensStore.set(tokenHash, tokenRecord);
+  markPasswordResetTokenDirty(tokenRecord);
+
+  // Dispatch email via real provider adapter; never log raw token or reset URL
+  const sendResult = await sendPasswordResetEmail({
+    to: user.email,
+    resetLink: buildPasswordResetLink(rawToken),
+    expiresInMinutes: Math.round(PASSWORD_RESET_TTL_MS / 60_000),
   });
+
+  if (sendResult.status !== 'sent') {
+    // Revoke token immediately if outbound delivery failed or provider was unavailable
+    tokenRecord.revokedAtMs = Date.now();
+    tokenRecord.status = 'revoked';
+    markPasswordResetTokenDirty(tokenRecord);
+    logAudit({
+      actorId: user.id,
+      actorLabel: user.fullName,
+      actorRole: user.role,
+      action: 'password_reset_failed',
+      targetSummary: `Reset email delivery failed (${recordId}, status=${sendResult.status})`,
+      outcome: 'warning',
+    });
+    return {
+      ok: true as const,
+      message:
+        sendResult.status === 'provider_unavailable'
+          ? 'Backend password reset email delivery is currently unavailable.'
+          : 'We could not deliver the password reset email right now. Please try again later.',
+      deliveryStatus: sendResult.status,
+      recoveryGuidance,
+    };
+  }
 
   if (process.env.NODE_ENV === 'test' || process.env.AVELON_TEST_MODE === '1') {
     lastTestResetToken = { email: user.email, token: rawToken };
   }
 
-  // Never log raw token!
   logAudit({
     actorId: user.id,
     actorLabel: user.fullName,
     actorRole: user.role,
     action: 'password_reset_requested',
-    targetSummary: `Reset token generated (${recordId}, email provider ${isPasswordResetEmailConfigured() ? 'configured' : 'not configured'})`,
+    targetSummary: `Reset email accepted by provider (${recordId})`,
     outcome: 'success',
   });
 
   return {
     ok: true as const,
     message: genericMessage,
-    deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+    deliveryStatus: 'sent' as const,
+    recoveryGuidance,
   };
 }
 
@@ -939,25 +1024,36 @@ export function confirmPasswordReset(rawToken: string, newPassword: string) {
   const tokenHash = sha256Hex(token);
   const rec = passwordResetTokensStore.get(tokenHash);
   const nowMs = Date.now();
-  if (!rec || rec.usedAtMs || nowMs > rec.expiresAtMs) {
+  if (
+    !rec ||
+    rec.status === 'used' ||
+    rec.status === 'revoked' ||
+    rec.usedAtMs ||
+    rec.revokedAtMs ||
+    nowMs > rec.expiresAtMs
+  ) {
     logAudit({
       actorId: 'anonymous',
       actorLabel: 'Password Reset',
       actorRole: 'anonymous',
       action: 'password_reset_failed',
-      targetSummary: 'Rejected invalid, expired, or reused reset token',
+      targetSummary: 'Rejected invalid, expired, revoked, or reused reset token',
       outcome: 'blocked',
     });
     return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
   }
 
   const user = usersStore.get(rec.userId);
-  if (!user) {
-    rec.usedAtMs = nowMs;
+  if (!user || user.email.trim().toLowerCase() !== rec.email.trim().toLowerCase()) {
+    rec.revokedAtMs = nowMs;
+    rec.status = 'revoked';
+    markPasswordResetTokenDirty(rec);
     return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
   }
-  if (user.status === 'deletion_requested') {
-    rec.usedAtMs = nowMs;
+  if (user.status === 'deletion_requested' || isUserDeletionRestricted(user.id)) {
+    rec.revokedAtMs = nowMs;
+    rec.status = 'revoked';
+    markPasswordResetTokenDirty(rec);
     logAudit({
       actorId: user.id,
       actorLabel: user.fullName,
@@ -974,6 +1070,8 @@ export function confirmPasswordReset(rawToken: string, newPassword: string) {
   }
 
   rec.usedAtMs = nowMs;
+  rec.status = 'used';
+  markPasswordResetTokenDirty(rec);
   user.passwordHash = hashSecret(pw);
   user.failedPasswordAttempts = 0;
   user.lockedUntil = 0;
@@ -1019,13 +1117,16 @@ export function cancelDeletionWithPassword(emailRaw: string, password: string, r
   if (!user || !user.passwordHash || !verifySecret(password || '', user.passwordHash)) {
     return { ok: false as const, status: 401, error: 'Invalid email or password.' };
   }
-  if (user.status !== 'deletion_requested') {
+  const hasRestriction = accountRestrictionsStore.get(user.id)?.status === 'deletion_requested';
+  if (user.status !== 'deletion_requested' && !hasRestriction) {
     return { ok: false as const, status: 409, error: 'No pending deletion request found for this account.' };
   }
   user.status = 'active';
   user.consent.deletionState = 'none';
   user.consent.deletionCancelledAt = new Date().toISOString();
   markUserDirty(user);
+  accountRestrictionsStore.delete(user.id);
+  deleteAccountRestrictionDirty(user.id);
   flushIfLocalJournal();
   const { rawToken } = createSessionForUser(user, req);
   logAudit({

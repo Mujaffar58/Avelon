@@ -14,14 +14,17 @@ import {
   type PersistenceBackendMode,
 } from '../config/env.js';
 import type {
+  AccountRestrictionRecord,
   AuditEvent,
   EncryptedVaultFile,
+  PasswordResetTokenRecord,
   PaymentTransaction,
   ServerAppMessage,
   ServerApplication,
   ServerNotification,
   ServerSession,
   ServerSupportTicket,
+  SupportTicketMessage,
   ServerUser,
 } from '../types/index.js';
 import { logger } from '../utils/logger.js';
@@ -196,6 +199,8 @@ export interface PersistedStateSnapshot {
   auditLogs: AuditEvent[];
   runtimeState: PersistedRuntimeState;
   deletionTombstones?: DeletionTombstone[];
+  accountRestrictions?: AccountRestrictionRecord[];
+  passwordResetTokens?: PasswordResetTokenRecord[];
 }
 
 export interface PendingBatchMutation {
@@ -716,6 +721,8 @@ export function migrateLocalJournalFile(filePath = getJournalFilePath()): {
       ...parsed.state,
       vaultMeta: parsed.state.vaultMeta || [],
       deletionTombstones: parsed.state.deletionTombstones || [],
+      accountRestrictions: parsed.state.accountRestrictions || [],
+      passwordResetTokens: parsed.state.passwordResetTokens || [],
       runtimeState: {
         ...parsed.state.runtimeState,
         docVersion: parsed.state.runtimeState?.docVersion ?? 1,
@@ -787,6 +794,8 @@ export function savePersistedStateSync(snapshot: PersistedStateSnapshot): void {
   const normalized: PersistedStateSnapshot = {
     ...snapshot,
     deletionTombstones: snapshot.deletionTombstones || [],
+    accountRestrictions: snapshot.accountRestrictions || [],
+    passwordResetTokens: snapshot.passwordResetTokens || [],
   };
   const envelope: JournalEnvelopeV2 = {
     schemaVersion: CURRENT_JOURNAL_SCHEMA_VERSION,
@@ -841,6 +850,8 @@ export async function loadPersistedStateFromFirestore(options?: {
       runtimeData,
       vaultMetaDocs,
       tombstoneDocs,
+      accountRestrictionsDocs,
+      passwordResetTokensDocs,
     ] = await Promise.all([
       driver.listCollection('users'),
       driver.listCollection('serverSessions'),
@@ -853,6 +864,8 @@ export async function loadPersistedStateFromFirestore(options?: {
       driver.getDocument('systemConfig', 'runtime'),
       safeListOptionalCollection(driver, 'vaultMeta', missingOptionalCollections),
       safeListOptionalCollection(driver, 'deletionTombstones', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'accountRestrictions', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'passwordResetTokens', missingOptionalCollections),
     ]);
 
     // Bounded batched concurrent reads for per-application message threads (eliminates sequential N+1 loop)
@@ -885,6 +898,48 @@ export async function loadPersistedStateFromFirestore(options?: {
         } else {
           messageThreadsFailed += 1;
           logger.warn('message_thread_hydration_partial_failure', {
+            error: redactPersistenceError(result.reason),
+          });
+        }
+      }
+    }
+
+    // Re-hydrate segregated internal notes from tickets/{ticketId}/internalNotes with bounded concurrency
+    const hydratedTickets: ServerSupportTicket[] = ticketsDocs.map(
+      (d) => ({ ...(d.data as unknown as ServerSupportTicket) })
+    );
+    let ticketInternalNotesCount = 0;
+    for (let i = 0; i < hydratedTickets.length; i += concurrency) {
+      const batch = hydratedTickets.slice(i, i + concurrency);
+      const settled = await Promise.allSettled(
+        batch.map(async (ticket) => {
+          const noteDocs = await safeListOptionalCollection(
+            driver,
+            `tickets/${ticket.id}/internalNotes`,
+            missingOptionalCollections
+          );
+          return { ticket, noteDocs };
+        })
+      );
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          const { ticket, noteDocs } = result.value;
+          if (noteDocs.length > 0) {
+            ticketInternalNotesCount += noteDocs.length;
+            const existingPublic = Array.isArray(ticket.messages)
+              ? ticket.messages.filter((m) => m.visibility !== 'internal')
+              : [];
+            const seen = new Set(existingPublic.map((m) => m.id));
+            const internalMsgs: SupportTicketMessage[] = noteDocs
+              .map((d) => d.data as unknown as SupportTicketMessage)
+              .filter((m) => m && m.id && !seen.has(m.id))
+              .map((m) => ({ ...m, visibility: 'internal' as const }));
+            ticket.messages = [...existingPublic, ...internalMsgs].sort(
+              (a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0)
+            );
+          }
+        } else {
+          logger.warn('ticket_internal_notes_hydration_partial_failure', {
             error: redactPersistenceError(result.reason),
           });
         }
@@ -926,13 +981,16 @@ export async function loadPersistedStateFromFirestore(options?: {
       (runtimeData ? 1 : 0) +
       vaultMetaDocs.length +
       tombstoneDocs.length +
-      messageDocsCount;
+      accountRestrictionsDocs.length +
+      passwordResetTokensDocs.length +
+      messageDocsCount +
+      ticketInternalNotesCount;
 
     lastColdStartMetrics = {
       measuredAtIso: new Date().toISOString(),
       durationMs: Math.max(0, Date.now() - startedAt),
-      collectionReads: 11,
-      messageThreadQueries: appsDocs.length,
+      collectionReads: 13,
+      messageThreadQueries: appsDocs.length + hydratedTickets.length,
       totalDocsRead,
       messageThreadsLoaded: Object.keys(messages).length,
       messageThreadsFailed,
@@ -950,9 +1008,7 @@ export async function loadPersistedStateFromFirestore(options?: {
         appsDocs.map((d) => d.data as unknown as ServerApplication)
       ),
       messages,
-      tickets: sortRecordsDescending(
-        ticketsDocs.map((d) => d.data as unknown as ServerSupportTicket)
-      ),
+      tickets: sortRecordsDescending(hydratedTickets),
       notifications,
       vaultMeta: vaultMetaDocs.map((d) => d.data as unknown as PersistedVaultMeta),
       payments: paymentsDocs.map((d) => d.data as unknown as PaymentTransaction),
@@ -960,6 +1016,12 @@ export async function loadPersistedStateFromFirestore(options?: {
       auditLogs,
       runtimeState: runtimeData ? (runtimeData as unknown as PersistedRuntimeState) : defaultRuntime,
       deletionTombstones: tombstoneDocs.map((d) => d.data as unknown as DeletionTombstone),
+      accountRestrictions: accountRestrictionsDocs.map(
+        (d) => d.data as unknown as AccountRestrictionRecord
+      ),
+      passwordResetTokens: passwordResetTokensDocs.map(
+        (d) => d.data as unknown as PasswordResetTokenRecord
+      ),
     };
   } catch (err) {
     recordPersistenceCommitFailure(err);
@@ -1106,7 +1168,25 @@ export async function persistStateToFirestoreBatch(
     ops.push({ type: 'set', collectionPath: 'applications', docId: a.id, data: a as unknown as Record<string, unknown>, merge: false });
   }
   for (const t of snapshot.tickets) {
-    ops.push({ type: 'set', collectionPath: 'tickets', docId: t.id, data: t as unknown as Record<string, unknown>, merge: false });
+    const publicMessages = Array.isArray(t.messages)
+      ? t.messages.filter((m) => m.visibility !== 'internal')
+      : undefined;
+    const internalMessages = Array.isArray(t.messages)
+      ? t.messages.filter((m) => m.visibility === 'internal')
+      : [];
+    const safeTicket: ServerSupportTicket = publicMessages
+      ? { ...t, messages: publicMessages }
+      : { ...t };
+    ops.push({ type: 'set', collectionPath: 'tickets', docId: t.id, data: safeTicket as unknown as Record<string, unknown>, merge: false });
+    for (const note of internalMessages) {
+      ops.push({
+        type: 'set',
+        collectionPath: `tickets/${t.id}/internalNotes`,
+        docId: note.id,
+        data: note as unknown as Record<string, unknown>,
+        merge: false,
+      });
+    }
   }
   for (const p of snapshot.payments) {
     ops.push({ type: 'set', collectionPath: 'payments', docId: p.orderId, data: p as unknown as Record<string, unknown>, merge: false });
@@ -1132,6 +1212,24 @@ export async function persistStateToFirestoreBatch(
   }
   for (const tb of snapshot.deletionTombstones || []) {
     ops.push({ type: 'set', collectionPath: 'deletionTombstones', docId: tb.id, data: tb as unknown as Record<string, unknown>, merge: false });
+  }
+  for (const restriction of snapshot.accountRestrictions || []) {
+    ops.push({
+      type: 'set',
+      collectionPath: 'accountRestrictions',
+      docId: restriction.uid,
+      data: restriction as unknown as Record<string, unknown>,
+      merge: false,
+    });
+  }
+  for (const tokenRec of snapshot.passwordResetTokens || []) {
+    ops.push({
+      type: 'set',
+      collectionPath: 'passwordResetTokens',
+      docId: tokenRec.tokenHash,
+      data: tokenRec as unknown as Record<string, unknown>,
+      merge: false,
+    });
   }
   for (const [appId, thread] of Object.entries(snapshot.messages)) {
     for (const msg of thread) {

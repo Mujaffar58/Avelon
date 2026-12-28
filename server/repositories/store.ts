@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { getPersistenceBackendMode } from '../config/env.js';
 import type {
+  AccountRestrictionRecord,
   AuditAction,
   AuditEvent,
   EncryptedVaultFile,
@@ -19,6 +20,7 @@ import { logger } from '../utils/logger.js';
 import {
   PersistenceUnavailableError,
   commitFirestoreMutations,
+  getActiveFirestoreDriver,
   getPersistenceStatus,
   loadPersistedStateFromFirestore,
   loadPersistedStateSync,
@@ -56,6 +58,7 @@ export const processedWebhookPayments = new Set<string>();
 export const auditLogStore: AuditEvent[] = [];
 export const deletionTombstonesStore: DeletionTombstone[] = [];
 export const passwordResetTokensStore = new Map<string, PasswordResetTokenRecord>();
+export const accountRestrictionsStore = new Map<string, AccountRestrictionRecord>();
 
 export const runtimeState: PersistedRuntimeState = {
   claimedAdminPasskeyHash: null,
@@ -137,7 +140,33 @@ export function markMessageDirty(appId: string, msg: ServerAppMessage): void {
 }
 
 export function markTicketDirty(ticket: ServerSupportTicket): void {
-  queueSet('tickets', ticket.id, ticket as unknown as Record<string, unknown>);
+  // Defense-in-depth (Stage 6.1.1-B): parent Firestore ticket doc MUST never contain internal notes.
+  const allMessages = Array.isArray(ticket.messages) ? ticket.messages : [];
+  const publicMessages = allMessages.filter((m) => m.visibility !== 'internal');
+  const internalNotes = allMessages.filter((m) => m.visibility === 'internal');
+  const safeParent: ServerSupportTicket = Array.isArray(ticket.messages)
+    ? { ...ticket, messages: publicMessages }
+    : { ...ticket };
+  queueSet('tickets', ticket.id, safeParent as unknown as Record<string, unknown>);
+  for (const note of internalNotes) {
+    queueSet(
+      `tickets/${ticket.id}/internalNotes`,
+      note.id,
+      { ...note, visibility: 'internal' } as unknown as Record<string, unknown>
+    );
+  }
+}
+
+export function markAccountRestrictionDirty(record: AccountRestrictionRecord): void {
+  queueSet('accountRestrictions', record.uid, record as unknown as Record<string, unknown>);
+}
+
+export function deleteAccountRestrictionDirty(uid: string): void {
+  queueDelete('accountRestrictions', uid);
+}
+
+export function markPasswordResetTokenDirty(record: PasswordResetTokenRecord): void {
+  queueSet('passwordResetTokens', record.tokenHash, record as unknown as Record<string, unknown>);
 }
 
 export function markNotificationDirty(notif: ServerNotification): void {
@@ -212,6 +241,68 @@ export function getDeletedApplicationIds(): string[] {
   return Array.from(seen);
 }
 
+export function isUserDeletionRestricted(uid: string): boolean {
+  const restriction = accountRestrictionsStore.get(uid);
+  if (restriction && restriction.status === 'deletion_requested') return true;
+  const user = usersStore.get(uid);
+  if (user && user.status === 'deletion_requested') return true;
+  return deletionTombstonesStore.some(
+    (tb) => tb.collectionPath === 'users' && tb.docId === uid
+  );
+}
+
+/**
+ * Authoritative account lookup for Firebase & sensitive lifecycle paths.
+ * In `firestore` mode, queries `users/{uid}` and `accountRestrictions/{uid}` directly
+ * from Firestore and FAILS CLOSED if the read fails (preventing stale-instance bypass).
+ */
+export async function resolveAuthoritativeUserRecord(uid: string): Promise<
+  | { ok: true; user: ServerUser | null; restriction: AccountRestrictionRecord | null; deletedTombstone: boolean }
+  | { ok: false; error: string }
+> {
+  if (!uid) {
+    return { ok: true, user: null, restriction: null, deletedTombstone: false };
+  }
+  const hasTombstone = deletionTombstonesStore.some(
+    (tb) => tb.collectionPath === 'users' && tb.docId === uid
+  );
+  if (getPersistenceBackendMode() !== 'firestore') {
+    return {
+      ok: true,
+      user: usersStore.get(uid) ?? null,
+      restriction: accountRestrictionsStore.get(uid) ?? null,
+      deletedTombstone: hasTombstone,
+    };
+  }
+  try {
+    const driver = getActiveFirestoreDriver();
+    const [rawUser, rawRestriction] = await Promise.all([
+      driver.getDocument('users', uid),
+      driver.getDocument('accountRestrictions', uid),
+    ]);
+    const user = rawUser ? (rawUser as unknown as ServerUser) : null;
+    const restriction = rawRestriction
+      ? (rawRestriction as unknown as AccountRestrictionRecord)
+      : null;
+    if (user) {
+      usersStore.set(uid, user);
+      if (user.email) usersByEmailStore.set(user.email.trim().toLowerCase(), uid);
+    }
+    if (restriction) {
+      accountRestrictionsStore.set(uid, restriction);
+    } else if (accountRestrictionsStore.has(uid)) {
+      accountRestrictionsStore.delete(uid);
+    }
+    return { ok: true, user, restriction, deletedTombstone: hasTombstone };
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    return {
+      ok: false,
+      error: 'Unable to verify account status right now. Please try again.',
+    };
+  }
+}
+
 export function revokeAllSessionsForUser(userId: string): number {
   let count = 0;
   for (const s of sessionsStore.values()) {
@@ -251,6 +342,8 @@ export function buildSnapshot(): PersistedStateSnapshot {
     auditLogs: auditLogStore.slice(0, 500),
     runtimeState: { ...runtimeState },
     deletionTombstones: deletionTombstonesStore.slice(0, 500),
+    accountRestrictions: Array.from(accountRestrictionsStore.values()),
+    passwordResetTokens: Array.from(passwordResetTokensStore.values()),
   };
 }
 
@@ -321,6 +414,16 @@ export function applySnapshot(snapshot: PersistedStateSnapshot): void {
   deletionTombstonesStore.length = 0;
   for (const tb of snapshot.deletionTombstones || []) {
     deletionTombstonesStore.push(tb);
+  }
+
+  accountRestrictionsStore.clear();
+  for (const r of snapshot.accountRestrictions || []) {
+    if (r && r.uid) accountRestrictionsStore.set(r.uid, r);
+  }
+
+  passwordResetTokensStore.clear();
+  for (const tok of snapshot.passwordResetTokens || []) {
+    if (tok && tok.tokenHash) passwordResetTokensStore.set(tok.tokenHash, tok);
   }
 
   if (snapshot.runtimeState) {

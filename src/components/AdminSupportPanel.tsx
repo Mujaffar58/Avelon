@@ -9,12 +9,6 @@ import {
 } from 'lucide-react';
 import { SupportTicket, SupportTicketStatus } from '../types/avelon';
 import {
-  createNotificationInFirestore,
-  loadAllTicketsFromFirestore,
-  loadAllUsersForAdmin,
-  updateTicketInFirestore,
-} from '../services/firestoreSync';
-import {
   fetchAdminTickets,
   postAdminTicketMessage,
   sendAdminBroadcast,
@@ -38,7 +32,7 @@ const TICKET_STATUS_OPTIONS: SupportTicketStatus[] = [
 
 export function AdminSupportPanel({
   cardSurface,
-  isFirebaseAdmin = false,
+  isFirebaseAdmin: _isFirebaseAdmin = false,
   hasServerAdminSession = false,
   onRefreshParent,
 }: AdminSupportPanelProps) {
@@ -72,50 +66,48 @@ export function AdminSupportPanel({
   );
 
   const loadTickets = useCallback(async () => {
+    if (!hasServerAdminSession) {
+      setTickets([]);
+      setCounts({
+        open: 0,
+        inProgress: 0,
+        waitingForCustomer: 0,
+        resolved: 0,
+        closed: 0,
+      });
+      setTicketFeedback({
+        kind: 'err',
+        text: 'Server Admin session required to view or manage support tickets.',
+      });
+      setLoading(false);
+      return;
+    }
     setLoading(true);
-    const mergedMap = new Map<string, SupportTicket>();
-    let serverCounts: {
-      open: number;
-      inProgress: number;
-      waitingForCustomer: number;
-      resolved: number;
-      closed: number;
-    } | null = null;
-    if (hasServerAdminSession) {
-      const res = await fetchAdminTickets();
-      if (res.ok) {
-        for (const item of res.data.tickets) mergedMap.set(item.id, item);
-        if (res.data.counts) {
-          serverCounts = {
-            open: res.data.counts.open,
-            inProgress: res.data.counts.inProgress,
-            waitingForCustomer: res.data.counts.waitingForCustomer ?? 0,
-            resolved: res.data.counts.resolved,
-            closed: res.data.counts.closed ?? 0,
-          };
-        }
-      }
-    }
-    if (isFirebaseAdmin) {
-      try {
-        const cloud = await loadAllTicketsFromFirestore();
-        for (const item of cloud) {
-          if (!mergedMap.has(item.id)) mergedMap.set(item.id, item);
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    }
+    const res = await fetchAdminTickets();
     setLoading(false);
-    const list = Array.from(mergedMap.values()).sort(
+    if (!res.ok) {
+      setTickets([]);
+      setTicketFeedback({
+        kind: 'err',
+        text: res.err.error || 'Unable to load support tickets from the server.',
+      });
+      return;
+    }
+    const list = [...res.data.tickets].sort(
       (a, b) =>
         (b.updatedAtMs ?? Date.parse(b.updatedAt)) -
         (a.updatedAtMs ?? Date.parse(a.updatedAt))
     );
     setTickets(list);
     setCounts(
-      serverCounts && !isFirebaseAdmin
-        ? serverCounts
+      res.data.counts
+        ? {
+            open: res.data.counts.open,
+            inProgress: res.data.counts.inProgress,
+            waitingForCustomer: res.data.counts.waitingForCustomer ?? 0,
+            resolved: res.data.counts.resolved,
+            closed: res.data.counts.closed ?? 0,
+          }
         : {
             open: list.filter((i) => i.status === 'Open').length,
             inProgress: list.filter((i) => i.status === 'In Progress').length,
@@ -129,62 +121,56 @@ export function AdminSupportPanel({
       nextStatuses[item.id] = item.status;
     }
     setStatusDrafts(nextStatuses);
-  }, [hasServerAdminSession, isFirebaseAdmin]);
+  }, [hasServerAdminSession]);
 
   useEffect(() => {
     void loadTickets();
   }, [loadTickets]);
 
   const handleSaveTicket = async (ticket: SupportTicket) => {
+    if (!hasServerAdminSession) {
+      setTicketFeedback({
+        kind: 'err',
+        text: 'Server Admin session required to update support tickets.',
+      });
+      return;
+    }
     const nextStatus = statusDrafts[ticket.id] || ticket.status;
     const reply = (replyDrafts[ticket.id] || '').trim();
     const visibility = visibilityDrafts[ticket.id] || 'public';
     setBusyTicketId(ticket.id);
     setTicketFeedback(null);
     let saved = false;
+    let errText = '';
     let notificationWarning = false;
 
-    if (hasServerAdminSession) {
-      if (reply) {
-        const msgRes = await postAdminTicketMessage(ticket.id, {
-          body: reply,
-          visibility,
-          status: nextStatus,
-          idempotencyKey: `adm-${ticket.id}-${Date.now()}`,
-        });
-        if (msgRes.ok) {
-          saved = true;
-          if (visibility === 'public' && msgRes.data.notificationSent === false) {
-            notificationWarning = true;
-          }
+    if (reply) {
+      const msgRes = await postAdminTicketMessage(ticket.id, {
+        body: reply,
+        visibility,
+        status: nextStatus,
+        idempotencyKey: `adm-${ticket.id}-${Date.now()}`,
+      });
+      if (msgRes.ok) {
+        saved = true;
+        if (visibility === 'public' && msgRes.data.notificationSent === false) {
+          notificationWarning = true;
         }
       } else {
-        const res = await updateAdminTicketStatus(ticket.id, nextStatus);
-        if (res.ok) {
-          saved = true;
-          if (res.data.notificationSent === false) notificationWarning = true;
-        }
+        errText = msgRes.err.error;
       }
-    }
-    if (isFirebaseAdmin && visibility === 'public') {
-      try {
-        await updateTicketInFirestore(ticket.id, nextStatus, reply || undefined);
-        if (ticket.ownerId) {
-          void createNotificationInFirestore(ticket.ownerId, {
-            kind: 'status',
-            title: `Support Ticket ${ticket.id} Updated`,
-            message: reply ? reply.slice(0, 200) : `Marked as ${nextStatus}.`,
-            targetScreen: 'help',
-          }).catch(() => undefined);
-        }
+    } else {
+      const res = await updateAdminTicketStatus(ticket.id, nextStatus);
+      if (res.ok) {
         saved = true;
-      } catch (err) {
-        console.error(err);
+        if (res.data.notificationSent === false) notificationWarning = true;
+      } else {
+        errText = res.err.error;
       }
     }
     setBusyTicketId(null);
     if (!saved) {
-      setTicketFeedback({ kind: 'err', text: 'Could not update ticket right now.' });
+      setTicketFeedback({ kind: 'err', text: errText || 'Could not update ticket right now.' });
       return;
     }
     setReplyDrafts((prev) => ({ ...prev, [ticket.id]: '' }));
@@ -205,39 +191,23 @@ export function AdminSupportPanel({
   const handleSendBroadcast = async (e: FormEvent) => {
     e.preventDefault();
     setBFeedback(null);
-    setBSending(true);
-    let sent = false;
-    if (hasServerAdminSession) {
-      const res = await sendAdminBroadcast({
-        title: bTitle.trim(),
-        message: bMessage.trim(),
-        audience: bAudience,
-        targetScreen: bTarget,
+    if (!hasServerAdminSession) {
+      setBFeedback({
+        kind: 'err',
+        text: 'Server Admin session required to publish broadcasts.',
       });
-      if (res.ok) sent = true;
+      return;
     }
-    if (isFirebaseAdmin) {
-      try {
-        const users = await loadAllUsersForAdmin();
-        const targets = users.filter(
-          (u) => bAudience === 'all' || u.role === bAudience
-        );
-        for (const u of targets.slice(0, 50)) {
-          await createNotificationInFirestore(u.uid, {
-            kind: 'status',
-            title: bTitle.trim(),
-            message: bMessage.trim(),
-            targetScreen: bTarget,
-          });
-        }
-        sent = true;
-      } catch (err) {
-        console.error(err);
-      }
-    }
+    setBSending(true);
+    const res = await sendAdminBroadcast({
+      title: bTitle.trim(),
+      message: bMessage.trim(),
+      audience: bAudience,
+      targetScreen: bTarget,
+    });
     setBSending(false);
-    if (!sent) {
-      setBFeedback({ kind: 'err', text: 'Unable to publish broadcast right now.' });
+    if (!res.ok) {
+      setBFeedback({ kind: 'err', text: res.err.error || 'Unable to publish broadcast right now.' });
       return;
     }
     setBTitle('');
@@ -254,6 +224,14 @@ export function AdminSupportPanel({
 
   return (
     <div className="space-y-5">
+      {!hasServerAdminSession && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-amber-300 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/30 p-4 text-xs text-amber-900 dark:text-amber-200"
+        >
+          Server Admin session is required to read support tickets, manage internal notes, or send broadcasts. Direct Firestore ticket access is disabled to protect internal notes.
+        </div>
+      )}
       {/* KPI Counters */}
       <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className={`${cardSurface} rounded-2xl p-4`}>

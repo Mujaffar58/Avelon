@@ -429,22 +429,37 @@ export async function revealApplicationContact(
   });
 }
 
-export async function fetchTickets() {
+export async function fetchTickets(options?: { firebaseIdToken?: string }) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{ tickets: import('../types/avelon').SupportTicket[] }>(
-    '/api/tickets'
+    '/api/tickets',
+    Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}
   );
 }
 
-export async function createSupportTicket(input: {
-  subject: string;
-  category: import('../types/avelon').SupportTicketCategory;
-  relatedAppId?: string;
-  message: string;
-}) {
+export async function createSupportTicket(
+  input: {
+    subject: string;
+    category: import('../types/avelon').SupportTicketCategory;
+    relatedAppId?: string;
+    message: string;
+  },
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{ ticket: import('../types/avelon').SupportTicket }>(
     '/api/tickets',
     {
       method: 'POST',
+      headers: extraHeaders,
       body: JSON.stringify(input),
     }
   );
@@ -472,8 +487,14 @@ export async function updateAdminTicketStatus(
 export async function postCustomerTicketMessage(
   ticketId: string,
   body: string,
-  idempotencyKey?: string
+  idempotencyKey?: string,
+  options?: { firebaseIdToken?: string }
 ) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return workflowRequest<{
     ticket: import('../types/avelon').SupportTicket;
     message: import('../types/avelon').SupportTicketMessage;
@@ -481,6 +502,7 @@ export async function postCustomerTicketMessage(
     notificationSent?: boolean;
   }>(`/api/tickets/${encodeURIComponent(ticketId)}/messages`, {
     method: 'POST',
+    headers: extraHeaders,
     body: JSON.stringify({ body, ...(idempotencyKey ? { idempotencyKey } : {}) }),
   });
 }

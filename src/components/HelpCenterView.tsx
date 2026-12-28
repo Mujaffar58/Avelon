@@ -12,10 +12,6 @@ import {
 import { useLanguage } from '../i18n/LanguageContext';
 import { useFirebase } from '../context/FirebaseProvider';
 import {
-  loadMyFirestoreTickets,
-  syncSupportTicketToFirestore,
-} from '../services/firestoreSync';
-import {
   ApplicationRecord,
   SupportTicket,
   SupportTicketCategory,
@@ -123,10 +119,12 @@ export function HelpCenterView({
     if (body.length < 2) return;
     setReplyBusyId(ticketId);
     setReplyError((prev) => ({ ...prev, [ticketId]: '' }));
+    const firebaseIdToken = firebaseUser ? await firebaseUser.getIdToken().catch(() => undefined) : undefined;
     const res = await postCustomerTicketMessage(
       ticketId,
       body,
-      `cust-${ticketId}-${Date.now()}`
+      `cust-${ticketId}-${Date.now()}`,
+      firebaseIdToken ? { firebaseIdToken } : undefined
     );
     setReplyBusyId(null);
     if (!res.ok) {
@@ -149,21 +147,14 @@ export function HelpCenterView({
       return;
     }
     setLoadingTickets(true);
-    const res = await fetchTickets();
-    let merged: SupportTicket[] = res.ok ? res.data.tickets : [];
-    if (firebaseUser) {
-      try {
-        const cloud = await loadMyFirestoreTickets();
-        const byId = new Map(merged.map((item) => [item.id, item]));
-        for (const item of cloud) {
-          if (!byId.has(item.id)) byId.set(item.id, item);
-        }
-        merged = Array.from(byId.values());
-      } catch {
-        // Keep server tickets visible if cloud sync isn't populated yet
-      }
+    const firebaseIdToken = firebaseUser ? await firebaseUser.getIdToken().catch(() => undefined) : undefined;
+    const res = await fetchTickets(firebaseIdToken ? { firebaseIdToken } : undefined);
+    if (res.ok) {
+      setTickets(res.data.tickets);
+    } else {
+      setTickets([]);
+      setError(res.err.error || 'Unable to load support tickets right now.');
     }
-    setTickets(merged);
     setLoadingTickets(false);
   }, [firebaseUser, isSignedIn]);
 
@@ -189,48 +180,25 @@ export function HelpCenterView({
     setFeedback(null);
     setSubmitting(true);
 
-    const res = await createSupportTicket({
-      subject: subject.trim(),
-      category,
-      relatedAppId: relatedAppId || undefined,
-      message: message.trim(),
-    });
-
-    let created: SupportTicket | null = res.ok ? res.data.ticket : null;
-    let savedToCloud = false;
-
-    if (!created && firebaseUser?.emailVerified) {
-      const nowIso = new Date().toISOString();
-      created = {
-        id: `TKT-${Date.now().toString(36).toUpperCase().slice(-6)}`,
-        ownerId: firebaseUser.uid,
+    const firebaseIdToken = firebaseUser ? await firebaseUser.getIdToken().catch(() => undefined) : undefined;
+    const res = await createSupportTicket(
+      {
         subject: subject.trim(),
         category,
         relatedAppId: relatedAppId || undefined,
         message: message.trim(),
-        status: 'Open',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-    }
+      },
+      firebaseIdToken ? { firebaseIdToken } : undefined
+    );
 
-    if (created && firebaseUser?.emailVerified) {
-      try {
-        await syncSupportTicketToFirestore(created);
-        savedToCloud = true;
-      } catch {
-        // Non-blocking mirror fallback
-      }
-    }
-
-    if (created && (res.ok || savedToCloud)) {
-      setTickets((prev) => [created!, ...prev]);
+    if (res.ok) {
+      setTickets((prev) => [res.data.ticket, ...prev]);
       setSubject('');
       setRelatedAppId('');
       setMessage('');
       setFeedback(t.ticketSubmittedMsg);
     } else {
-      setError(!res.ok ? res.err.error : 'Unable to save ticket. Please try again.');
+      setError(res.err.error || 'Unable to save ticket. Please try again.');
     }
     setSubmitting(false);
   };
