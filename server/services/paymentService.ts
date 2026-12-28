@@ -38,8 +38,50 @@ const INELIGIBLE_PAYMENT_STATUSES = new Set<WorkflowStatus>([
   'Refunded',
 ]);
 
+const SUPPORTED_PAYMENT_CURRENCY = 'INR';
+
 // In-process concurrency guard to prevent racing verify calls on the same order
 const verifyingOrders = new Set<string>();
+
+function describeCurrencyForAudit(rawCurrency: unknown): string {
+  if (rawCurrency === undefined) return 'missing';
+  if (rawCurrency === null) return 'null';
+  if (typeof rawCurrency !== 'string') return `type:${typeof rawCurrency}`;
+  if (rawCurrency.length === 0) return 'empty';
+  const cleaned = rawCurrency.replace(/[\r\n\t]+/g, ' ').slice(0, 16);
+  return `"${cleaned}"`;
+}
+
+function validateWebhookCurrency(
+  rawCurrency: unknown,
+  expectedTxCurrency: string
+): { ok: true; currency: 'INR' } | { ok: false; error: string } {
+  if (typeof rawCurrency !== 'string' || rawCurrency.length === 0) {
+    return {
+      ok: false,
+      error: 'Webhook payload is missing required currency field.',
+    };
+  }
+  if (rawCurrency !== rawCurrency.trim() || !/^[A-Z]{3}$/.test(rawCurrency)) {
+    return {
+      ok: false,
+      error: 'Webhook payment currency is malformed.',
+    };
+  }
+  if (expectedTxCurrency !== SUPPORTED_PAYMENT_CURRENCY) {
+    return {
+      ok: false,
+      error: 'Stored transaction currency is unsupported.',
+    };
+  }
+  if (rawCurrency !== expectedTxCurrency) {
+    return {
+      ok: false,
+      error: 'Webhook payment currency does not match expected transaction currency.',
+    };
+  }
+  return { ok: true, currency: SUPPORTED_PAYMENT_CURRENCY };
+}
 
 function isPaymentIdBoundToOtherOrder(paymentId: string, expectedOrderId: string): boolean {
   if (!paymentId) return false;
@@ -662,19 +704,15 @@ export function verifyRazorpayPayment(
 
     const validSig = verifyHmacSha256(`${orderId}|${paymentId}`, rzp.keySecret, signature);
     if (!validSig) {
-      tx.status = 'failed';
-      tx.failureReason = 'Invalid payment signature';
-      tx.updatedAtIso = new Date().toISOString();
-      markPaymentDirty(tx);
-      if (getPersistenceBackendMode() === 'local_journal') {
-        flushOperationalState();
-      }
+      // Finding 5.2-B: An invalid client verification signature does NOT prove gateway failure.
+      // Leave transaction, paymentId, order binding, and application state completely unchanged
+      // so legitimate verification or retry can still succeed.
       logAudit({
         actorId: caller.id,
         actorLabel: 'Payment Verification',
         actorRole: caller.role,
-        action: 'payment_failed',
-        targetSummary: `${orderId} rejected (invalid signature)`,
+        action: 'payment_conflict',
+        targetSummary: `${orderId} rejected (invalid client signature; state unchanged)`,
         outcome: 'blocked',
       });
       return {
@@ -743,7 +781,7 @@ export function processRazorpayWebhook(
   const paymentId = typeof entity?.id === 'string' ? entity.id.trim() : '';
   const orderId = typeof entity?.order_id === 'string' ? entity.order_id.trim() : '';
   const amountPaise = Number(entity?.amount || 0);
-  const currencyRaw = typeof entity?.currency === 'string' ? entity.currency.trim().toUpperCase() : undefined;
+  const rawCurrency = entity?.currency;
   const idempotencyKey = `${event}:${paymentId}`;
 
   if (!paymentId) {
@@ -797,16 +835,19 @@ export function processRazorpayWebhook(
       };
     }
 
-    if (currencyRaw && currencyRaw !== tx.currency) {
+    // Finding 5.2-A: Require explicit, exact INR currency matching the stored transaction.
+    // Never infer currency from defaults, application records, or client requests.
+    const currencyCheck = validateWebhookCurrency(rawCurrency, tx.currency);
+    if (!currencyCheck.ok) {
       logAudit({
         actorId: 'webhook',
         actorLabel: 'Razorpay Webhook',
         actorRole: 'system',
         action: 'webhook_rejected',
-        targetSummary: `${orderId} currency mismatch (${currencyRaw} vs ${tx.currency})`,
+        targetSummary: `${orderId} invalid currency (${describeCurrencyForAudit(rawCurrency)} vs ${tx.currency})`,
         outcome: 'blocked',
       });
-      return { ok: false as const, status: 400, error: 'Webhook payment currency mismatch.' };
+      return { ok: false as const, status: 400, error: currencyCheck.error };
     }
 
     if (!Number.isInteger(amountPaise) || amountPaise !== tx.expectedAmountPaise) {
@@ -883,13 +924,48 @@ export function processRazorpayWebhook(
       markApplicationPaymentVerified(boundApp, tx, orderId, paymentId, 'Razorpay Webhook');
     }
   } else if (event === 'payment.failed') {
+    if (!orderId || !tx) {
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'webhook_rejected',
+        targetSummary: `Rejected payment.failed for untracked order ${orderId || 'missing'}`,
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 400,
+        error: 'Webhook references an unknown or untracked payment order.',
+      };
+    }
+    const currencyCheck = validateWebhookCurrency(rawCurrency, tx.currency);
+    if (!currencyCheck.ok) {
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'webhook_rejected',
+        targetSummary: `${orderId} payment.failed invalid currency (${describeCurrencyForAudit(rawCurrency)} vs ${tx.currency})`,
+        outcome: 'blocked',
+      });
+      return { ok: false as const, status: 400, error: currencyCheck.error };
+    }
     processedWebhookPayments.add(idempotencyKey);
     markWebhookProcessedDirty(idempotencyKey);
-    if (tx && tx.status !== 'successful' && tx.status !== 'verified') {
+    if (tx.status !== 'successful' && tx.status !== 'verified') {
       tx.status = 'failed';
-      tx.failureReason = String(entity?.error_description || 'Payment failed');
+      tx.failureReason = String(entity?.error_description || 'Payment failed').slice(0, 240);
       tx.updatedAtIso = new Date().toISOString();
       markPaymentDirty(tx);
+      logAudit({
+        actorId: 'webhook',
+        actorLabel: 'Razorpay Webhook',
+        actorRole: 'system',
+        action: 'payment_failed',
+        targetSummary: `${orderId} marked failed via authenticated gateway webhook`,
+        outcome: 'warning',
+      });
     }
   } else if (event === 'refund.processed') {
     processedWebhookPayments.add(idempotencyKey);

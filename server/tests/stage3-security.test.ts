@@ -678,7 +678,7 @@ async function runMain() {
 
       const mismatchBody = JSON.stringify({
         event: 'payment.captured',
-        payload: { payment: { entity: { id: webhookPaymentId, order_id: orderId, amount: 100 } } },
+        payload: { payment: { entity: { id: webhookPaymentId, order_id: orderId, amount: 100, currency: 'INR' } } },
       });
       const mismatchSig = crypto.createHmac('sha256', webhookSecret).update(mismatchBody).digest('hex');
       const mismatchRes = await apiFetch(baseUrl, '/api/payments/webhook', {

@@ -39,8 +39,6 @@ export async function handleVerifyPayment(req: AuthedRequest, res: Response) {
   });
   if (result.ok && !result.data.duplicate) {
     await flushOperationalStateAsync();
-  } else if (!result.ok && result.status !== 409 && result.status !== 403) {
-    await flushOperationalStateAsync();
   }
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json(result.data);
@@ -53,7 +51,9 @@ export async function handlePaymentWebhook(req: AuthedRequest, res: Response) {
     sig,
     (req.body || {}) as Record<string, unknown>
   );
-  await flushOperationalStateAsync();
+  if (result.ok && !result.duplicate) {
+    await flushOperationalStateAsync();
+  }
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ received: true, duplicate: result.duplicate });
 }
