@@ -8,6 +8,7 @@ import {
 import {
   applicationsStore,
   flushOperationalState,
+  isApplicationDeleted,
   logAudit,
   markApplicationDirty,
   markMessageDirty,
@@ -16,6 +17,7 @@ import {
 } from '../repositories/store.js';
 import type {
   CallerIdentity,
+  ContactFollowUpConsent,
   RequestMode,
   ServerAppMessage,
   ServerApplication,
@@ -23,7 +25,13 @@ import type {
   ServerUser,
   WorkflowStatus,
 } from '../types/index.js';
-import { generateAppRefId, maskIdRef, maskPhone, maskUpiRef } from '../utils/crypto.js';
+import {
+  encryptBuffer,
+  generateAppRefId,
+  maskIdRef,
+  maskPhone,
+  maskUpiRef,
+} from '../utils/crypto.js';
 import { displayDate, shortTimestamp } from '../utils/formatting.js';
 import {
   VALID_SERVICE_ROUTES,
@@ -34,13 +42,25 @@ import {
 } from '../validators/index.js';
 
 export function sanitizeForCustomer(app: ServerApplication) {
-  // Strictly strip internalNotes and admin-only internal metadata from customer payloads
-  const { internalNotes: _hidden, ...rest } = app;
-  return rest;
+  // Strictly strip internalNotes AND server-only encryptedContactPhone from customer payloads
+  const {
+    internalNotes: _hidden,
+    encryptedContactPhone: _encPhone,
+    ...rest
+  } = app;
+  return {
+    ...rest,
+    hasRevealableContact: Boolean(_encPhone && app.contactConsent?.granted),
+  };
 }
 
 export function sanitizeForTeam(app: ServerApplication) {
-  return app;
+  // Never leak raw encryptedContactPhone envelope in list/queue payloads; use audited reveal endpoint
+  const { encryptedContactPhone: _encPhone, ...rest } = app;
+  return {
+    ...rest,
+    hasRevealableContact: Boolean(_encPhone && app.contactConsent?.granted),
+  };
 }
 
 export function isPartnerAuthorizedForApp(user: ServerUser, app: ServerApplication): boolean {
@@ -193,6 +213,40 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
         ? 'Pay Now (₹0 Assistance)'
         : 'Pay Now (Payment Pending)';
 
+  const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  const followUpGranted = body.contactFollowUpConsent === true;
+  const contactChannel: ContactFollowUpConsent['channel'] =
+    body.contactFollowUpChannel === 'phone_manual' ? 'phone_manual' : 'whatsapp_manual';
+  const contactConsent: ContactFollowUpConsent = followUpGranted
+    ? {
+        granted: true,
+        status: 'granted',
+        purpose: 'Application status follow-up via Avelon Services manual desk',
+        channel: contactChannel,
+        consentedAtIso: now.toISOString(),
+        source: 'service_request_form',
+      }
+    : {
+        granted: false,
+        status: 'not_asked',
+        purpose: 'Application status follow-up via Avelon Services manual desk',
+        channel: contactChannel,
+        source: 'service_request_form',
+      };
+  const phoneDigits = rawPhone.replace(/\D/g, '');
+  const encryptedContactPhone =
+    followUpGranted && phoneDigits.length >= 10 && phoneDigits.length <= 15
+      ? (() => {
+          const enc = encryptBuffer(Buffer.from(rawPhone.slice(0, 20), 'utf8'));
+          return {
+            iv: enc.iv.toString('base64'),
+            authTag: enc.authTag.toString('base64'),
+            ciphertext: enc.ciphertext.toString('base64'),
+            updatedAtIso: now.toISOString(),
+          };
+        })()
+      : undefined;
+
   const record: ServerApplication = {
     id,
     ownerId: caller.id,
@@ -200,7 +254,7 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     serviceTitle: fee.title,
     categoryLabel: fee.categoryLabel,
     applicantName,
-    mobileMasked: maskPhone(String(body.phone || '')),
+    mobileMasked: maskPhone(rawPhone),
     email: String(body.email || caller.email || '').trim().slice(0, 180),
     stateCity: String(body.stateCity || 'India').trim().slice(0, 120),
     idReferenceMasked: maskIdRef(String(body.idRef || '')),
@@ -220,6 +274,9 @@ export function submitApplication(caller: CallerIdentity, body: Record<string, u
     ...(upiRefRaw ? { upiRefMasked: maskUpiRef(upiRefRaw) } : {}),
     assignedTo: 'Unassigned',
     assignedTeamType: `Recommended: ${fee.recommendedAssignee}`,
+    assignmentHistory: [],
+    contactConsent,
+    ...(encryptedContactPhone ? { encryptedContactPhone } : {}),
     notes: typeof body.notes === 'string' ? body.notes.slice(0, 600) : undefined,
     submittedAt: displayDate(),
     updatedAt: displayDate(),
@@ -302,6 +359,9 @@ export function syncApplicationsBatch(caller: CallerIdentity, rawApps: unknown[]
     const obj = item as Record<string, unknown>;
     const id = typeof obj.id === 'string' ? obj.id.trim() : '';
     if (!id || !/^AVL-[A-Z0-9-]{4,32}$/i.test(id)) continue;
+
+    // Never resurrect deleted applications from stale mirrors
+    if (isApplicationDeleted(id)) continue;
 
     // Never allow cross-customer overwrite
     const existing = applicationsStore.get(id);
@@ -450,6 +510,7 @@ export function postApplicationMessage(
           : 'customer',
     body,
     timestamp: shortTimestamp(),
+    createdAtMs: Date.now(),
   };
   const thread = messagesStore.get(appId) || [];
   thread.push(msg);

@@ -3,24 +3,32 @@ import {
   clearScopedSessionCookies,
   findActiveSession,
   isSameOriginMutation,
+  revokeFirebaseRefreshTokensIfSupported,
   roleToScope,
   setScopedSessionCookie,
+  verifyFirebaseIdToken,
 } from '../middleware/auth.js';
 import {
   flushOperationalStateAsync,
   logAudit,
   markSessionDirty,
   markUserDirty,
+  revokeAllSessionsForUser,
   sessionsStore,
+  usersStore,
 } from '../repositories/store.js';
 import {
   applyAsPartner,
+  buildDeletionRetentionMap,
+  cancelDeletionWithPassword,
   claimFirstRunAdmin,
+  confirmPasswordReset,
   exportUserPrivacyData,
   getAdminSetupStatus,
   loginAdminWithPasscode,
   loginWithPassword,
   registerCustomer,
+  requestPasswordReset,
   serializeUser,
   setupUserMpin,
   verifyUserMpin,
@@ -195,35 +203,101 @@ export async function handlePrivacyDeleteRequest(req: AuthedRequest, res: Respon
     });
   }
   const reason = String(req.body?.reason || 'User requested DPDP deletion').slice(0, 300);
+  const nowIso = new Date().toISOString();
   req.user!.status = 'deletion_requested';
-  req.user!.consent.deletionRequestedAt = new Date().toISOString();
+  req.user!.consent.deletionRequestedAt = nowIso;
   req.user!.consent.deletionReason = reason;
+  req.user!.consent.deletionState = 'pending_retention';
+  req.user!.consent.deletionRetentionDays = 30;
   markUserDirty(req.user!);
+
+  const revokedSessions = revokeAllSessionsForUser(req.user!.id);
+  const firebaseRevocation = await revokeFirebaseRefreshTokensIfSupported(req.user!.id);
+  const dataRetentionSummary = buildDeletionRetentionMap(req.user!.id);
+
   logAudit({
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
     actorRole: req.user!.role,
     action: 'deletion_requested',
-    targetSummary: 'DPDP account deletion scheduled',
+    targetSummary: `DPDP deletion requested; ${revokedSessions} session(s) revoked; irreversible purge disabled`,
     outcome: 'warning',
   });
   await flushOperationalStateAsync();
-  return res.json({ user: serializeUser(req.user!) });
+  clearScopedSessionCookies(res, req, roleToScope(req.user!.role));
+  return res.json({
+    user: serializeUser(req.user!),
+    revokedSessions,
+    firebaseRevocation,
+    lifecycleState: 'pending_retention',
+    irreversiblePurgeEnabled: false,
+    dataRetentionSummary,
+  });
 }
 
 export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Response) {
-  req.user!.status = 'active';
-  delete req.user!.consent.deletionRequestedAt;
-  delete req.user!.consent.deletionReason;
-  markUserDirty(req.user!);
-  logAudit({
-    actorId: req.user!.id,
-    actorLabel: req.user!.fullName,
-    actorRole: req.user!.role,
-    action: 'deletion_cancelled',
-    targetSummary: 'DPDP account deletion cancelled',
-    outcome: 'success',
-  });
+  // Never rely on a revoked session cookie/bearer token; require fresh identity verification.
+  const authHeader = String(req.headers.authorization || '').trim();
+  const authType = String(req.headers['x-avelon-auth-type'] || '').trim().toLowerCase();
+  if (authHeader.startsWith('Bearer ') && authType === 'firebase') {
+    const token = authHeader.slice('Bearer '.length).trim();
+    const verified = await verifyFirebaseIdToken(token);
+    if (!verified) {
+      return res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    }
+    const target = usersStore.get(verified.uid);
+    if (!target || target.status !== 'deletion_requested') {
+      return res.status(409).json({ error: 'No pending deletion request found for this account.' });
+    }
+    target.status = 'active';
+    target.consent.deletionState = 'none';
+    target.consent.deletionCancelledAt = new Date().toISOString();
+    markUserDirty(target);
+    logAudit({
+      actorId: target.id,
+      actorLabel: target.fullName,
+      actorRole: target.role,
+      action: 'deletion_cancelled',
+      targetSummary: 'DPDP account deletion cancelled via verified Firebase identity',
+      outcome: 'success',
+    });
+    await flushOperationalStateAsync();
+    return res.json({ user: serializeUser(target) });
+  }
+
+  const email = String(req.body?.email || '').trim();
+  const password = String(req.body?.password || '');
+  if (!email || !password) {
+    return res.status(401).json({
+      error: 'Please re-verify your email and password to cancel the pending deletion request.',
+    });
+  }
+  const result = cancelDeletionWithPassword(email, password, req);
   await flushOperationalStateAsync();
-  return res.json({ user: serializeUser(req.user!) });
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error });
+  }
+  setScopedSessionCookie(res, req, result.user.role, result.rawToken);
+  return res.json({ user: serializeUser(result.user), token: result.rawToken });
+}
+
+export async function handleForgotPassword(req: AuthedRequest, res: Response) {
+  const result = requestPasswordReset(String(req.body?.email || ''));
+  await flushOperationalStateAsync();
+  return res.status(200).json(result);
+}
+
+export async function handleResetPassword(req: AuthedRequest, res: Response) {
+  const result = confirmPasswordReset(
+    String(req.body?.token || ''),
+    String(req.body?.newPassword || req.body?.password || '')
+  );
+  await flushOperationalStateAsync();
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error });
+  }
+  return res.json({
+    ok: true,
+    message: 'Password updated successfully. Please sign in with your new password.',
+  });
 }

@@ -106,6 +106,37 @@ export async function verifyFirebaseIdToken(
   }
 }
 
+/**
+ * Best-effort Firebase refresh-token revocation.
+ * Note: requires Firebase Admin IAM credentials (ADC / service account); returns structured
+ * diagnostics rather than silently pretending revocation succeeded when IAM is absent.
+ */
+export async function revokeFirebaseRefreshTokensIfSupported(uid: string): Promise<{
+  attempted: boolean;
+  revoked: boolean;
+  reason?: string;
+}> {
+  if (!firebaseAdminApp || !uid) {
+    return { attempted: false, revoked: false, reason: 'firebase_admin_not_initialized' };
+  }
+  try {
+    await getAdminAuth(firebaseAdminApp).revokeRefreshTokens(uid);
+    return { attempted: true, revoked: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.warn('firebase_refresh_revoke_unavailable', {
+      reason: msg.slice(0, 160),
+    });
+    return {
+      attempted: true,
+      revoked: false,
+      reason: msg.toLowerCase().includes('credential') || msg.toLowerCase().includes('permission')
+        ? 'iam_credentials_required'
+        : 'provider_error',
+    };
+  }
+}
+
 export function roleToScope(role: AccountRole): SessionScope {
   if (role === 'admin' || role === 'staff') return 'admin';
   if (role === 'partner') return 'partner';
@@ -264,6 +295,11 @@ function lookupSessionByToken(rawToken: string): { user: ServerUser; session: Se
       }
       const user = usersStore.get(s.userId);
       if (!user) return null;
+      if (user.status === 'deletion_requested') {
+        s.revoked = true;
+        markSessionDirty(s);
+        return null;
+      }
       s.lastActiveAt = formatTimeAgo(new Date());
       return { user, session: s };
     }
@@ -351,6 +387,13 @@ export async function authenticateRequest(req: AuthedRequest): Promise<AuthResol
         return { ok: false, status: 401, error: 'Invalid or expired authentication token.' };
       }
       const user = synthesizeFirebaseUser(verified);
+      if (user.status === 'deletion_requested') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Account deletion request is pending. Use the cancellation flow to restore access.',
+        };
+      }
       return {
         ok: true,
         user,

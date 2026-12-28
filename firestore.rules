@@ -154,6 +154,9 @@ service cloud.firestore {
           'serviceModule', 'serviceOption', 'serviceRoute',
           'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
           'docVersion', 'updatedAtMs', 'catalogueVersion', 'serviceConfigSnapshot',
+          'requestMode', 'standardBaseFee', 'selectedBaseFee', 'currency',
+          'feeCalculationVersion', 'calculatedAtIso',
+          'assignmentHistory', 'contactConsent',
           'razorpayOrderId', 'razorpayPaymentId',
           'createdAt', 'updatedAt'
         ])
@@ -225,6 +228,15 @@ service cloud.firestore {
         && (!('updatedAtMs' in data) || (data.updatedAtMs is number && data.updatedAtMs >= 0))
         && (!('catalogueVersion' in data) || (data.catalogueVersion is number && data.catalogueVersion >= 0))
         && (!('serviceConfigSnapshot' in data) || (data.serviceConfigSnapshot is map))
+        && (!('requestMode' in data) || data.requestMode in ['pay_now', 'consult_first'])
+        && isOptNumber(data, 'standardBaseFee', 500000)
+        && isOptNumber(data, 'selectedBaseFee', 500000)
+        && (!('currency' in data) || data.currency == 'INR')
+        && isOptString(data, 'feeCalculationVersion', 40)
+        && isOptString(data, 'calculatedAtIso', 64)
+        && (!('assignmentHistory' in data) || (data.assignmentHistory is list && data.assignmentHistory.size() <= 50))
+        && (!('contactConsent' in data) || (data.contactConsent is map))
+        && !('encryptedContactPhone' in data)
         && isOptString(data, 'razorpayOrderId', 80)
         && isOptString(data, 'razorpayPaymentId', 80);
     }
@@ -251,6 +263,7 @@ service cloud.firestore {
           'panDetailsJson',
           'serviceModule', 'serviceOption', 'serviceRoute',
           'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
+          'requestMode', 'contactConsent',
           'createdAt', 'updatedAt'
         ])
         && data.id == appId
@@ -259,6 +272,9 @@ service cloud.firestore {
         && data.escalated == false
         && !('assignedPartnerUserId' in data)
         && !('adminRemarks' in data)
+        && !('encryptedContactPhone' in data)
+        && (!('requestMode' in data) || data.requestMode in ['pay_now', 'consult_first'])
+        && (!('contactConsent' in data) || (data.contactConsent is map))
         && (!('payoutStatus' in data) || data.payoutStatus == 'not_applicable')
         && (
           data.paymentStatus in ['upi_pending_verify', 'initiated', 'pending']
@@ -310,15 +326,19 @@ service cloud.firestore {
 
     function isValidSupportTicket(data, ticketId) {
       return data.keys().hasAll(['id', 'ownerId', 'subject', 'category', 'message', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'subject', 'category', 'relatedAppId', 'message', 'status', 'adminReply', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'subject', 'category', 'relatedAppId', 'message', 'status', 'adminReply', 'assignedStaffId', 'assignedStaffName', 'createdAt', 'updatedAt', 'createdAtMs', 'updatedAtMs'])
         && data.id is string && data.id == ticketId && isShortId(data.id)
         && data.ownerId is string && isValidId(data.ownerId)
         && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 140
         && data.category in ['Application', 'Payment', 'Document Vault', 'Account', 'Other']
         && isOptString(data, 'relatedAppId', 64)
         && data.message is string && data.message.size() >= 5 && data.message.size() <= 1500
-        && data.status in ['Open', 'In Progress', 'Resolved']
+        && data.status in ['Open', 'In Progress', 'Waiting for Customer', 'Resolved', 'Closed']
         && isOptString(data, 'adminReply', 600)
+        && isOptString(data, 'assignedStaffId', 128)
+        && isOptString(data, 'assignedStaffName', 120)
+        && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
+        && (!('updatedAtMs' in data) || (data.updatedAtMs is number && data.updatedAtMs >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -366,13 +386,17 @@ service cloud.firestore {
 
     function isValidAuditLog(data, logId) {
       return data.keys().hasAll(['id', 'actorId', 'actorLabel', 'action', 'targetSummary', 'outcome', 'createdAt'])
-        && data.keys().hasOnly(['id', 'actorId', 'actorLabel', 'action', 'targetSummary', 'outcome', 'createdAt'])
+        && data.keys().hasOnly(['id', 'actorId', 'actorLabel', 'actorRole', 'action', 'targetSummary', 'outcome', 'timestamp', 'createdAtMs', 'createdAtIso', 'createdAt'])
         && data.id is string && data.id == logId && isShortId(data.id)
         && data.actorId is string && isValidId(data.actorId)
         && data.actorLabel is string && data.actorLabel.size() <= 120
+        && isOptString(data, 'actorRole', 40)
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
         && data.targetSummary is string && data.targetSummary.size() >= 1 && data.targetSummary.size() <= 240
         && data.outcome in ['success', 'blocked', 'warning']
+        && isOptString(data, 'timestamp', 64)
+        && (!('createdAtMs' in data) || (data.createdAtMs is number && data.createdAtMs >= 0))
+        && isOptString(data, 'createdAtIso', 64)
         && data.createdAt is timestamp;
     }
 
@@ -432,6 +456,18 @@ service cloud.firestore {
     }
 
     match /sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /serverSessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /serverNotifications/{notifId} {
+      allow read, write: if false;
+    }
+
+    match /passwordResetTokens/{tokenId} {
       allow read, write: if false;
     }
 
@@ -726,12 +762,46 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
-          (existing().status != 'Resolved'
+          (!(existing().status in ['Resolved', 'Closed'])
             && existing().ownerId == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly(['message', 'updatedAt']))
         );
 
       allow delete: if isAdmin();
+
+      // ---- Multi-Message Support Ticket Thread (Internal notes strictly Admin-only) ----
+      match /messages/{messageId} {
+        allow get: if isShortId(ticketId) && isValidId(messageId) && isSignedIn() && (
+          isAdmin() ||
+          (get(/databases/$(database)/documents/tickets/$(ticketId)).data.ownerId == request.auth.uid
+            && existing().visibility == 'public')
+        );
+
+        allow list: if isSignedIn() && (
+          isAdmin() ||
+          (get(/databases/$(database)/documents/tickets/$(ticketId)).data.ownerId == request.auth.uid
+            && existing().visibility == 'public')
+        );
+
+        allow create: if isVerified()
+          && isShortId(ticketId) && isValidId(messageId)
+          && incoming().keys().hasAll(['id', 'ticketId', 'senderId', 'senderName', 'senderRole', 'visibility', 'body', 'createdAt'])
+          && incoming().keys().hasOnly(['id', 'ticketId', 'senderId', 'senderName', 'senderRole', 'visibility', 'body', 'createdAt', 'createdAtMs'])
+          && incoming().id == messageId
+          && incoming().ticketId == ticketId
+          && incoming().senderId == request.auth.uid
+          && incoming().body is string && incoming().body.size() >= 1 && incoming().body.size() <= 1500
+          && incoming().createdAt == request.time
+          && (
+            (isAdmin() && incoming().visibility in ['public', 'internal'] && incoming().senderRole in ['admin', 'staff']) ||
+            (get(/databases/$(database)/documents/tickets/$(ticketId)).data.ownerId == request.auth.uid
+              && get(/databases/$(database)/documents/tickets/$(ticketId)).data.status != 'Closed'
+              && incoming().visibility == 'public'
+              && incoming().senderRole in ['customer', 'partner'])
+          );
+
+        allow update, delete: if false;
+      }
     }
   }
 }

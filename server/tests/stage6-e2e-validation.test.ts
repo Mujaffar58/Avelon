@@ -344,23 +344,40 @@ async function run() {
       assert.equal(res.status, 401);
     });
 
-    await test('DPDP', 'Data export, deletion request, and cancel deletion work end-to-end', async () => {
+    await test('DPDP', 'Data export, deletion request revokes session, and re-auth cancel deletion works end-to-end', async () => {
       const exp = await apiFetch(baseUrl, '/api/privacy/export', { token: custB.token });
       assert.equal(exp.status, 200);
       assert.ok(exp.json.user || exp.json.profile || exp.json.exportedAt);
 
+      const oldToken = custB.token;
       const del = await apiFetch(baseUrl, '/api/privacy/delete-request', {
         method: 'POST',
-        token: custB.token,
+        token: oldToken,
         body: { reason: 'Stage 6 synthetic DPDP test' },
       });
       assert.equal(del.status, 200);
+      assert.equal(del.json.lifecycleState, 'pending_retention');
+      assert.equal(del.json.irreversiblePurgeEnabled, false);
 
+      // Old revoked token must be rejected everywhere
+      const meAfter = await apiFetch(baseUrl, '/api/auth/me', { token: oldToken });
+      assert.ok(meAfter.status === 401 || meAfter.status === 403);
+
+      // Cancel using revoked token alone (without credentials) must fail
+      const badCancel = await apiFetch(baseUrl, '/api/privacy/cancel-deletion', {
+        method: 'POST',
+        token: oldToken,
+      });
+      assert.equal(badCancel.status, 401);
+
+      // Cancel using fresh email + password succeeds and issues new session
       const cancel = await apiFetch(baseUrl, '/api/privacy/cancel-deletion', {
         method: 'POST',
-        token: custB.token,
+        body: { email: 'meera.s6@example.com', password: PASS_B },
       });
       assert.equal(cancel.status, 200);
+      assert.ok(cancel.json.token);
+      custB.token = cancel.json.token;
     });
 
     // -----------------------------------------------------------------------

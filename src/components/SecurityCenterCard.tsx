@@ -119,16 +119,19 @@ export function SecurityCenterCard({
       setNotice(res.err.error);
       return;
     }
-    onUpdateAuthUser(res.data.user);
     setConfirmDeleteOpen(false);
     setDeleteReason('');
-    setNotice('Account deletion request logged and queued for review.');
+    onUpdateAuthUser(res.data.user);
+    onForceLogout();
   };
 
   const handleCancelDeletion = async () => {
     const res = await cancelAccountDeletion();
     if (!res.ok) {
-      setNotice(res.err.error);
+      setNotice(
+        res.err.error ||
+          'Please re-verify your email and password on the Sign In screen to cancel deletion.'
+      );
       return;
     }
     onUpdateAuthUser(res.data.user);
@@ -412,11 +415,11 @@ export function SecurityCenterCard({
             <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
-                Deletion request submitted on{' '}
+                Pending retention (30 days) — requested on{' '}
                 {authUser.consent.deletionRequestedAt
                   ? new Date(authUser.consent.deletionRequestedAt).toLocaleDateString()
                   : 'today'}
-                . Our Admin team will review erasure.
+                . All sessions are signed out and irreversible purge remains disabled pending legal review. To cancel, re-verify credentials on the Sign In screen.
               </span>
             </div>
             <button

@@ -11,6 +11,7 @@ import {
 import {
   applicationsStore,
   flushOperationalStateAsync,
+  getDeletedApplicationIds,
   logAudit,
   markApplicationDirty,
   messagesStore,
@@ -26,7 +27,8 @@ import {
   submitApplication,
   syncApplicationsBatch,
 } from '../services/applicationService.js';
-import type { AuthedRequest, WorkflowStatus } from '../types/index.js';
+import type { AuthedRequest, ContactFollowUpConsent, WorkflowStatus } from '../types/index.js';
+import { decryptBuffer, encryptBuffer, maskPhone } from '../utils/crypto.js';
 import { displayDate, shortTimestamp } from '../utils/formatting.js';
 import {
   VALID_WORKFLOW_STATUSES,
@@ -199,15 +201,26 @@ export function handleAdminListApplications(_req: AuthedRequest, res: Response) 
   const all = Array.from(applicationsStore.values())
     .sort((a, b) => b.createdAtMs - a.createdAtMs)
     .map(sanitizeForTeam);
+  // Only return active, approved partner accounts for operational assignment
   const approvedPartners = Array.from(usersStore.values())
-    .filter((u) => u.role === 'partner')
+    .filter(
+      (u) =>
+        u.role === 'partner' &&
+        u.status === 'active' &&
+        u.partnerDetails?.status === 'approved'
+    )
     .map((u) => ({
       id: u.id,
       fullName: u.fullName,
       businessName: u.partnerDetails?.businessName || u.fullName,
       specialty: u.partnerDetails?.specialty || 'Cyber Cafe Agent',
+      city: u.partnerDetails?.city || 'India',
     }));
-  return res.json({ applications: all, approvedPartners });
+  return res.json({
+    applications: all,
+    approvedPartners,
+    deletedIds: getDeletedApplicationIds(),
+  });
 }
 
 export async function handleAdminAssignApplication(req: AuthedRequest, res: Response) {
@@ -223,38 +236,100 @@ export async function handleAdminAssignApplication(req: AuthedRequest, res: Resp
       : typeof req.body?.assignedPartnerUserId === 'string'
         ? req.body.assignedPartnerUserId.trim()
         : '';
-  const assignedTo = String(req.body?.assignedTo || '').trim().slice(0, 120);
+  const requestedAssignedTo = String(req.body?.assignedTo || '').trim().slice(0, 120);
   const assignedTeamType =
     typeof req.body?.assignedTeamType === 'string' && req.body.assignedTeamType.trim()
       ? req.body.assignedTeamType.trim().slice(0, 80)
       : '';
 
+  const previousAssignedTo = app.assignedTo;
+  const previousPartnerUserId = app.assignedPartnerUserId;
+  const isUnassign =
+    !rawPartnerId &&
+    (!requestedAssignedTo || requestedAssignedTo.toLowerCase() === 'unassigned');
+  const isInternalOps =
+    !rawPartnerId && requestedAssignedTo.toLowerCase() === 'internal ops';
+
+  let historyAction: 'assigned' | 'reassigned' | 'unassigned' = 'assigned';
+
   if (rawPartnerId) {
     const partner = usersStore.get(rawPartnerId);
-    if (!partner || partner.role !== 'partner') {
-      return res.status(400).json({ error: 'Selected user is not an approved partner.' });
+    if (!partner) {
+      return res.status(400).json({ error: 'Selected partner account does not exist.' });
     }
+    if (partner.role !== 'partner') {
+      return res.status(400).json({ error: 'Selected user is not an approved partner account.' });
+    }
+    if (partner.status !== 'active') {
+      return res.status(400).json({
+        error: 'Selected partner account is not active and cannot receive new assignments.',
+      });
+    }
+    if (partner.partnerDetails?.status !== 'approved') {
+      return res.status(400).json({
+        error: 'Selected partner is not approved by Admin yet.',
+      });
+    }
+    historyAction = previousPartnerUserId || (previousAssignedTo && previousAssignedTo !== 'Unassigned')
+      ? 'reassigned'
+      : 'assigned';
     app.assignedPartnerUserId = partner.id;
-    app.assignedTo = assignedTo || partner.partnerDetails?.businessName || partner.fullName;
+    app.assignedTo =
+      requestedAssignedTo || `${partner.partnerDetails?.businessName || partner.fullName} (${partner.fullName})`;
     app.assignedTeamType = assignedTeamType || partner.partnerDetails?.specialty || 'partner';
     if (app.payoutStatus !== 'settled') {
       app.payoutStatus = 'on_hold';
     }
-  } else {
+  } else if (isUnassign) {
+    historyAction = 'unassigned';
     app.assignedPartnerUserId = undefined;
-    app.assignedTo = assignedTo || 'Internal Ops';
-    if (assignedTeamType) app.assignedTeamType = assignedTeamType;
-    app.payoutStatus = 'not_applicable';
+    app.assignedTo = 'Unassigned';
+    app.assignedTeamType = assignedTeamType || app.assignedTeamType || 'Internal Ops';
+    if (app.payoutStatus !== 'settled') {
+      app.payoutStatus = 'not_applicable';
+    }
+  } else if (isInternalOps) {
+    historyAction = previousAssignedTo && previousAssignedTo !== 'Unassigned' ? 'reassigned' : 'assigned';
+    app.assignedPartnerUserId = undefined;
+    app.assignedTo = 'Internal Ops';
+    app.assignedTeamType = assignedTeamType || 'Internal Ops';
+    if (app.payoutStatus !== 'settled') {
+      app.payoutStatus = 'not_applicable';
+    }
+  } else {
+    return res.status(400).json({
+      error: 'Partner assignment requires a valid approved partnerUserId. Use "Unassigned" or "Internal Ops" otherwise.',
+    });
   }
 
-  app.status = app.status === 'Submitted' ? 'Assigned' : app.status;
+  if (historyAction !== 'unassigned' && app.status === 'Submitted') {
+    app.status = 'Assigned';
+  }
+  const nowIso = new Date().toISOString();
   app.updatedAt = displayDate();
+  if (!Array.isArray(app.assignmentHistory)) app.assignmentHistory = [];
+  app.assignmentHistory.push({
+    id: `ASN-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+    action: historyAction,
+    assignedTo: app.assignedTo,
+    assignedTeamType: app.assignedTeamType,
+    ...(app.assignedPartnerUserId ? { partnerUserId: app.assignedPartnerUserId } : {}),
+    previousAssignedTo,
+    ...(previousPartnerUserId ? { previousPartnerUserId } : {}),
+    assignedById: req.user!.id,
+    assignedByLabel: req.user!.fullName,
+    timestamp: shortTimestamp(),
+    atIso: nowIso,
+  });
   app.publicTimeline.push({
     id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
     authorRole: 'admin',
     authorLabel: req.user!.fullName,
     statusTag: app.status,
-    message: `Assigned to ${app.assignedTo}.`,
+    message:
+      historyAction === 'unassigned'
+        ? 'Case returned to Unassigned queue.'
+        : `Assigned to ${app.assignedTo}.`,
     timestamp: shortTimestamp(),
   });
   markApplicationDirty(app);
@@ -262,8 +337,8 @@ export async function handleAdminAssignApplication(req: AuthedRequest, res: Resp
     actorId: req.user!.id,
     actorLabel: req.user!.fullName,
     actorRole: 'admin',
-    action: 'app_assigned',
-    targetSummary: `${app.id} -> ${app.assignedTo}`,
+    action: historyAction === 'unassigned' ? 'app_unassigned' : 'app_assigned',
+    targetSummary: `${app.id} ${previousAssignedTo} -> ${app.assignedTo}`,
     outcome: 'success',
   });
   await flushOperationalStateAsync();
@@ -587,4 +662,157 @@ export async function handleEscalateApplication(req: AuthedRequest, res: Respons
   });
   await flushOperationalStateAsync();
   return res.json({ application: sanitizeForCustomer(app) });
+}
+
+export async function handleUpdateContactConsent(req: AuthedRequest, res: Response) {
+  const app = applicationsStore.get(String(req.params.id || ''));
+  if (!app) return res.status(404).json({ error: 'Application not found.' });
+  if (app.ownerId !== req.user!.id && req.user!.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the applicant can update follow-up contact consent.' });
+  }
+  const granted = req.body?.granted === true;
+  const channel: ContactFollowUpConsent['channel'] =
+    req.body?.channel === 'phone_manual' ? 'phone_manual' : 'whatsapp_manual';
+  const nowIso = new Date().toISOString();
+
+  if (granted) {
+    const rawPhone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+    const digits = rawPhone.replace(/\D/g, '');
+    if (rawPhone) {
+      if (digits.length < 10 || digits.length > 15) {
+        return res.status(400).json({ error: 'Please provide a valid 10-digit mobile number for follow-up.' });
+      }
+      const enc = encryptBuffer(Buffer.from(rawPhone.slice(0, 20), 'utf8'));
+      app.encryptedContactPhone = {
+        iv: enc.iv.toString('base64'),
+        authTag: enc.authTag.toString('base64'),
+        ciphertext: enc.ciphertext.toString('base64'),
+        updatedAtIso: nowIso,
+      };
+      app.mobileMasked = maskPhone(rawPhone);
+    }
+    app.contactConsent = {
+      granted: true,
+      status: 'granted',
+      purpose: 'Application status follow-up via Avelon Services manual desk',
+      channel,
+      consentedAtIso: nowIso,
+      source: typeof req.body?.source === 'string' ? req.body.source.slice(0, 64) : 'applications_view',
+    };
+  } else {
+    // Clean withdrawal: stop optional follow-up and drop encrypted revealable phone while preserving required legal/service records
+    app.contactConsent = {
+      granted: false,
+      status: 'withdrawn',
+      purpose: 'Application status follow-up via Avelon Services manual desk',
+      channel,
+      consentedAtIso: app.contactConsent?.consentedAtIso,
+      withdrawnAtIso: nowIso,
+      source: typeof req.body?.source === 'string' ? req.body.source.slice(0, 64) : 'applications_view',
+    };
+    delete app.encryptedContactPhone;
+  }
+
+  app.updatedAt = displayDate();
+  markApplicationDirty(app);
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'contact_consent_updated',
+    targetSummary: `${app.id} follow-up consent ${granted ? 'granted' : 'withdrawn'}`,
+    outcome: 'success',
+  });
+  await flushOperationalStateAsync();
+  return res.json({ application: sanitizeForCustomer(app) });
+}
+
+export async function handleRevealContact(req: AuthedRequest, res: Response) {
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('Pragma', 'no-cache');
+
+  const app = applicationsStore.get(String(req.params.id || ''));
+  if (!app) return res.status(404).json({ error: 'Application not found.' });
+
+  const isAdminUser = req.user!.role === 'admin';
+  const isAssignedActivePartner =
+    req.user!.role === 'partner' &&
+    req.user!.status === 'active' &&
+    req.user!.partnerDetails?.status === 'approved' &&
+    isPartnerAssignedToApplication(req.user!, app);
+
+  if (!isAdminUser && !isAssignedActivePartner) {
+    logAudit({
+      actorId: req.user!.id,
+      actorLabel: req.user!.fullName,
+      actorRole: req.user!.role,
+      action: 'contact_reveal_denied',
+      targetSummary: `${app.id} unauthorized contact reveal attempt`,
+      outcome: 'blocked',
+    });
+    await flushOperationalStateAsync();
+    return res.status(403).json({
+      error: 'Only Admin or the assigned active approved partner may access follow-up contact details.',
+    });
+  }
+
+  const purpose = String(req.body?.purpose || '').trim().slice(0, 160);
+  if (purpose.length < 4) {
+    return res.status(400).json({
+      error: 'Please enter a brief operational reason (min 4 characters) before revealing customer contact details.',
+    });
+  }
+
+  if (!app.contactConsent?.granted || app.contactConsent.status !== 'granted') {
+    logAudit({
+      actorId: req.user!.id,
+      actorLabel: req.user!.fullName,
+      actorRole: req.user!.role,
+      action: 'contact_reveal_denied',
+      targetSummary: `${app.id} follow-up consent not granted or withdrawn`,
+      outcome: 'blocked',
+    });
+    await flushOperationalStateAsync();
+    return res.status(403).json({
+      error: 'Customer has not granted or has withdrawn manual follow-up contact consent.',
+    });
+  }
+
+  if (!app.encryptedContactPhone) {
+    return res.status(404).json({
+      error: 'No revealable mobile number is stored for this application.',
+    });
+  }
+
+  let phone: string;
+  try {
+    const plainBuf = decryptBuffer(
+      Buffer.from(app.encryptedContactPhone.iv, 'base64'),
+      Buffer.from(app.encryptedContactPhone.authTag, 'base64'),
+      Buffer.from(app.encryptedContactPhone.ciphertext, 'base64')
+    );
+    phone = plainBuf.toString('utf8');
+  } catch {
+    return res.status(500).json({
+      error: 'Unable to decrypt stored contact number with the active encryption key.',
+    });
+  }
+
+  // Strictly NEVER log the actual phone number in audit logs or server logs!
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'contact_revealed',
+    targetSummary: `${app.id} revealed for manual follow-up (${purpose.slice(0, 80)})`,
+    outcome: 'success',
+  });
+  await flushOperationalStateAsync();
+  return res.json({
+    applicationId: app.id,
+    phone,
+    channel: app.contactConsent.channel,
+    deskDisplayName: 'Avelon Services',
+    consentedAtIso: app.contactConsent.consentedAtIso,
+  });
 }

@@ -16,6 +16,7 @@ import {
 } from '../services/firestoreSync';
 import {
   fetchAdminTickets,
+  postAdminTicketMessage,
   sendAdminBroadcast,
   updateAdminTicketStatus,
 } from '../utils/workflowApi';
@@ -30,7 +31,9 @@ interface AdminSupportPanelProps {
 const TICKET_STATUS_OPTIONS: SupportTicketStatus[] = [
   'Open',
   'In Progress',
+  'Waiting for Customer',
   'Resolved',
+  'Closed',
 ];
 
 export function AdminSupportPanel({
@@ -40,11 +43,18 @@ export function AdminSupportPanel({
   onRefreshParent,
 }: AdminSupportPanelProps) {
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
-  const [counts, setCounts] = useState({ open: 0, inProgress: 0, resolved: 0 });
+  const [counts, setCounts] = useState({
+    open: 0,
+    inProgress: 0,
+    waitingForCustomer: 0,
+    resolved: 0,
+    closed: 0,
+  });
   const [filter, setFilter] = useState<'All' | SupportTicketStatus>('All');
   const [loading, setLoading] = useState(true);
   const [busyTicketId, setBusyTicketId] = useState<string | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [visibilityDrafts, setVisibilityDrafts] = useState<Record<string, 'public' | 'internal'>>({});
   const [statusDrafts, setStatusDrafts] = useState<Record<string, SupportTicketStatus>>({});
   const [ticketFeedback, setTicketFeedback] = useState<{
     kind: 'ok' | 'err';
@@ -64,7 +74,13 @@ export function AdminSupportPanel({
   const loadTickets = useCallback(async () => {
     setLoading(true);
     const mergedMap = new Map<string, SupportTicket>();
-    let serverCounts: { open: number; inProgress: number; resolved: number } | null = null;
+    let serverCounts: {
+      open: number;
+      inProgress: number;
+      waitingForCustomer: number;
+      resolved: number;
+      closed: number;
+    } | null = null;
     if (hasServerAdminSession) {
       const res = await fetchAdminTickets();
       if (res.ok) {
@@ -73,7 +89,9 @@ export function AdminSupportPanel({
           serverCounts = {
             open: res.data.counts.open,
             inProgress: res.data.counts.inProgress,
+            waitingForCustomer: res.data.counts.waitingForCustomer ?? 0,
             resolved: res.data.counts.resolved,
+            closed: res.data.counts.closed ?? 0,
           };
         }
       }
@@ -90,7 +108,9 @@ export function AdminSupportPanel({
     }
     setLoading(false);
     const list = Array.from(mergedMap.values()).sort(
-      (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+      (a, b) =>
+        (b.updatedAtMs ?? Date.parse(b.updatedAt)) -
+        (a.updatedAtMs ?? Date.parse(a.updatedAt))
     );
     setTickets(list);
     setCounts(
@@ -99,17 +119,16 @@ export function AdminSupportPanel({
         : {
             open: list.filter((i) => i.status === 'Open').length,
             inProgress: list.filter((i) => i.status === 'In Progress').length,
+            waitingForCustomer: list.filter((i) => i.status === 'Waiting for Customer').length,
             resolved: list.filter((i) => i.status === 'Resolved').length,
+            closed: list.filter((i) => i.status === 'Closed').length,
           }
     );
     const nextStatuses: Record<string, SupportTicketStatus> = {};
-    const nextReplies: Record<string, string> = {};
     for (const item of list) {
       nextStatuses[item.id] = item.status;
-      nextReplies[item.id] = item.adminReply || '';
     }
     setStatusDrafts(nextStatuses);
-    setReplyDrafts(nextReplies);
   }, [hasServerAdminSession, isFirebaseAdmin]);
 
   useEffect(() => {
@@ -119,18 +138,35 @@ export function AdminSupportPanel({
   const handleSaveTicket = async (ticket: SupportTicket) => {
     const nextStatus = statusDrafts[ticket.id] || ticket.status;
     const reply = (replyDrafts[ticket.id] || '').trim();
+    const visibility = visibilityDrafts[ticket.id] || 'public';
     setBusyTicketId(ticket.id);
     setTicketFeedback(null);
     let saved = false;
+    let notificationWarning = false;
+
     if (hasServerAdminSession) {
-      const res = await updateAdminTicketStatus(
-        ticket.id,
-        nextStatus,
-        reply || undefined
-      );
-      if (res.ok) saved = true;
+      if (reply) {
+        const msgRes = await postAdminTicketMessage(ticket.id, {
+          body: reply,
+          visibility,
+          status: nextStatus,
+          idempotencyKey: `adm-${ticket.id}-${Date.now()}`,
+        });
+        if (msgRes.ok) {
+          saved = true;
+          if (visibility === 'public' && msgRes.data.notificationSent === false) {
+            notificationWarning = true;
+          }
+        }
+      } else {
+        const res = await updateAdminTicketStatus(ticket.id, nextStatus);
+        if (res.ok) {
+          saved = true;
+          if (res.data.notificationSent === false) notificationWarning = true;
+        }
+      }
     }
-    if (isFirebaseAdmin) {
+    if (isFirebaseAdmin && visibility === 'public') {
       try {
         await updateTicketInFirestore(ticket.id, nextStatus, reply || undefined);
         if (ticket.ownerId) {
@@ -151,9 +187,16 @@ export function AdminSupportPanel({
       setTicketFeedback({ kind: 'err', text: 'Could not update ticket right now.' });
       return;
     }
+    setReplyDrafts((prev) => ({ ...prev, [ticket.id]: '' }));
     setTicketFeedback({
       kind: 'ok',
-      text: `Ticket ${ticket.id} saved as ${nextStatus}${reply ? ' with reply sent to citizen.' : '.'}`,
+      text: `Ticket ${ticket.id} updated (${nextStatus})${
+        reply
+          ? visibility === 'internal'
+            ? ' · internal admin note saved (hidden from customer).'
+            : ' · reply sent to customer.'
+          : '.'
+      }${notificationWarning ? ' (Notification alert delayed.)' : ''}`,
     });
     await loadTickets();
     onRefreshParent?.();
@@ -212,27 +255,36 @@ export function AdminSupportPanel({
   return (
     <div className="space-y-5">
       {/* KPI Counters */}
-      <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className={`${cardSurface} rounded-2xl p-4`}>
-          <p className="text-xs text-slate-500 dark:text-slate-400">Open Tickets</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Open</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-accent tabular-nums">
             {counts.open}
           </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">Awaiting first response</p>
         </div>
         <div className={`${cardSurface} rounded-2xl p-4`}>
           <p className="text-xs text-slate-500 dark:text-slate-400">In Progress</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-amber-700 dark:text-amber-400 tabular-nums">
             {counts.inProgress}
           </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">Being investigated</p>
+        </div>
+        <div className={`${cardSurface} rounded-2xl p-4`}>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Waiting</p>
+          <p className="mt-1.5 font-mono text-2xl font-semibold text-sky-700 dark:text-sky-400 tabular-nums">
+            {counts.waitingForCustomer}
+          </p>
         </div>
         <div className={`${cardSurface} rounded-2xl p-4`}>
           <p className="text-xs text-slate-500 dark:text-slate-400">Resolved</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
             {counts.resolved}
           </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">Closed with citizen alert</p>
+        </div>
+        <div className={`${cardSurface} rounded-2xl p-4`}>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Closed</p>
+          <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+            {counts.closed}
+          </p>
         </div>
       </section>
 
@@ -378,7 +430,7 @@ export function AdminSupportPanel({
           </h2>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {(['All', 'Open', 'In Progress', 'Resolved'] as const).map((st) => (
+            {(['All', ...TICKET_STATUS_OPTIONS] as const).map((st) => (
               <button
                 key={st}
                 type="button"
@@ -457,9 +509,35 @@ export function AdminSupportPanel({
                     </span>
                   </div>
 
-                  <p className="text-slate-700 dark:text-slate-300 leading-relaxed bg-slate-50 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800 rounded-lg p-2.5">
-                    {ticket.message}
-                  </p>
+                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                    {Array.isArray(ticket.messages) && ticket.messages.length > 0 ? (
+                      ticket.messages.map((msg) => (
+                        <div
+                          key={msg.id}
+                          className={`rounded-lg border p-2.5 space-y-1 ${
+                            msg.visibility === 'internal'
+                              ? 'bg-amber-50/70 dark:bg-amber-950/40 border-amber-300/70 dark:border-amber-800 text-amber-950 dark:text-amber-100'
+                              : msg.senderRole === 'admin' || msg.senderRole === 'staff'
+                                ? 'bg-emerald-50/60 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-slate-800 dark:text-slate-100'
+                                : 'bg-slate-50 dark:bg-slate-950/60 border-slate-200/70 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="font-semibold">
+                              {msg.senderName} · {msg.senderRole}
+                              {msg.visibility === 'internal' ? ' (Internal Note — hidden from customer)' : ''}
+                            </span>
+                            <span className="font-mono text-slate-400">{msg.createdAt}</span>
+                          </div>
+                          <p className="leading-relaxed">{msg.body}</p>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-slate-700 dark:text-slate-300 leading-relaxed bg-slate-50 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800 rounded-lg p-2.5">
+                        {ticket.message}
+                      </p>
+                    )}
+                  </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1">
                     <select
@@ -480,9 +558,24 @@ export function AdminSupportPanel({
                       ))}
                     </select>
 
+                    <select
+                      aria-label={`Message visibility for ${ticket.id}`}
+                      value={visibilityDrafts[ticket.id] || 'public'}
+                      onChange={(e) =>
+                        setVisibilityDrafts((prev) => ({
+                          ...prev,
+                          [ticket.id]: e.target.value as 'public' | 'internal',
+                        }))
+                      }
+                      className="sm:col-span-2 min-h-[36px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-medium text-slate-900 dark:text-white"
+                    >
+                      <option value="public">Public</option>
+                      <option value="internal">Internal</option>
+                    </select>
+
                     <input
                       type="text"
-                      maxLength={600}
+                      maxLength={1500}
                       value={replyDrafts[ticket.id] ?? ''}
                       onChange={(e) =>
                         setReplyDrafts((prev) => ({
@@ -490,8 +583,12 @@ export function AdminSupportPanel({
                           [ticket.id]: e.target.value,
                         }))
                       }
-                      placeholder="Optional admin reply (visible in Help Center)…"
-                      className="sm:col-span-7 min-h-[36px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                      placeholder={
+                        (visibilityDrafts[ticket.id] || 'public') === 'internal'
+                          ? 'Add private internal admin note…'
+                          : 'Reply to customer (visible in Help Center)…'
+                      }
+                      className="sm:col-span-5 min-h-[36px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
                     />
 
                     <button

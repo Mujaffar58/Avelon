@@ -3,6 +3,8 @@ import type { Response } from 'express';
 import { canAccessNotification } from '../middleware/authorization.js';
 import {
   getAdminPersistenceDiagnostics,
+  paginateRecords,
+  sortRecordsDescending,
 } from '../repositories/persistence.js';
 import {
   applicationsStore,
@@ -24,23 +26,73 @@ import {
 } from '../repositories/store.js';
 import { computeAdminAnalytics } from '../services/adminOpsService.js';
 import { decidePartnerApplicant, serializeUser } from '../services/authService.js';
-import type { AuditAction, AuthedRequest, ServerSupportTicket } from '../types/index.js';
+import type {
+  AuditAction,
+  AuthedRequest,
+  ServerSupportTicket,
+  SupportTicketMessage,
+  SupportTicketStatus,
+} from '../types/index.js';
 import { buildPayoutRow, displayDate, formatTimeAgo } from '../utils/formatting.js';
 import { VALID_TICKET_CATEGORIES } from '../validators/index.js';
 
 const ALLOWED_CLIENT_AUDIT_ACTIONS = new Set<AuditAction>([
   'app_assigned',
+  'app_unassigned',
   'status_updated',
   'remark_added',
   'internal_note_added',
   'commission_updated',
   'payout_settled',
   'ticket_updated',
+  'ticket_message_added',
+  'ticket_internal_note_added',
+  'ticket_assigned',
   'broadcast_sent',
 ]);
 
-export function handleAdminAudit(_req: AuthedRequest, res: Response) {
-  return res.json({ events: auditLogStore.slice(0, 120) });
+const VALID_TICKET_STATUSES = new Set<SupportTicketStatus>([
+  'Open',
+  'In Progress',
+  'Waiting for Customer',
+  'Resolved',
+  'Closed',
+]);
+
+function getRecordTimestampMs(item: { createdAtMs?: number; updatedAtMs?: number }): number {
+  return item.updatedAtMs ?? item.createdAtMs ?? 0;
+}
+
+export function sanitizeTicketForCustomer(ticket: ServerSupportTicket): ServerSupportTicket {
+  const publicMessages = Array.isArray(ticket.messages)
+    ? ticket.messages.filter((m) => m.visibility === 'public')
+    : [];
+  return {
+    ...ticket,
+    messages: publicMessages,
+  };
+}
+
+function safePushTicketNotification(params: Parameters<typeof pushNotification>[0]): boolean {
+  try {
+    pushNotification(params);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function handleAdminAudit(req: AuthedRequest, res: Response) {
+  const sorted = sortRecordsDescending(auditLogStore);
+  const limit = Number(req.query.limit ?? 120);
+  const offset = Number(req.query.offset ?? 0);
+  const page = paginateRecords(sorted, { limit, offset });
+  return res.json({
+    events: page.items,
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  });
 }
 
 export async function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
@@ -228,20 +280,31 @@ export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
 
 export function handleListNotifications(req: AuthedRequest, res: Response) {
   const user = req.user!;
-  const visible = notificationsStore
-    .filter((n) => canAccessNotification(user, n))
-    .slice(0, 50)
-    .map((n) => ({
-      id: n.id,
-      kind: n.kind,
-      title: n.title,
-      message: n.message,
-      targetScreen: n.targetScreen,
-      timestamp: n.timestamp,
-      read: n.readBy.has(user.id),
-    }));
-  const unreadCount = visible.filter((n) => !n.read).length;
-  return res.json({ notifications: visible, unreadCount });
+  const accessible = sortRecordsDescending(
+    notificationsStore.filter((n) => canAccessNotification(user, n))
+  );
+  const unreadCount = accessible.filter((n) => !n.readBy.has(user.id)).length;
+  const limit = Number(req.query.limit ?? 50);
+  const offset = Number(req.query.offset ?? 0);
+  const page = paginateRecords(accessible, { limit, offset });
+  const visible = page.items.map((n) => ({
+    id: n.id,
+    kind: n.kind,
+    title: n.title,
+    message: n.message,
+    targetScreen: n.targetScreen,
+    timestamp: n.timestamp,
+    createdAtMs: n.createdAtMs,
+    createdAtIso: n.createdAtIso,
+    read: n.readBy.has(user.id),
+  }));
+  return res.json({
+    notifications: visible,
+    unreadCount,
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  });
 }
 
 export async function handleMarkNotificationRead(req: AuthedRequest, res: Response) {
@@ -269,8 +332,47 @@ export async function handleMarkAllNotificationsRead(req: AuthedRequest, res: Re
   return res.json({ ok: true });
 }
 
+function ensureTicketMessages(ticket: ServerSupportTicket): SupportTicketMessage[] {
+  if (Array.isArray(ticket.messages) && ticket.messages.length > 0) {
+    return ticket.messages;
+  }
+  const seeded: SupportTicketMessage[] = [];
+  const baseMs = ticket.createdAtMs ?? Date.now();
+  if (ticket.message) {
+    seeded.push({
+      id: `${ticket.id}-MSG-1`,
+      ticketId: ticket.id,
+      senderId: ticket.ownerId,
+      senderName: ticket.ownerName,
+      senderRole: 'customer',
+      visibility: 'public',
+      body: ticket.message,
+      createdAt: ticket.createdAt,
+      createdAtMs: baseMs,
+    });
+  }
+  if (ticket.adminReply) {
+    seeded.push({
+      id: `${ticket.id}-MSG-2`,
+      ticketId: ticket.id,
+      senderId: ticket.assignedStaffId || 'admin',
+      senderName: ticket.assignedStaffName || 'Avelon Support',
+      senderRole: 'admin',
+      visibility: 'public',
+      body: ticket.adminReply,
+      createdAt: ticket.updatedAt,
+      createdAtMs: ticket.updatedAtMs ?? baseMs + 1,
+    });
+  }
+  ticket.messages = seeded;
+  return seeded;
+}
+
 export function handleListTickets(req: AuthedRequest, res: Response) {
-  const mine = Array.from(ticketsStore.values()).filter((t) => t.ownerId === req.user!.id);
+  const mine = Array.from(ticketsStore.values())
+    .filter((t) => t.ownerId === req.user!.id)
+    .sort((a, b) => getRecordTimestampMs(b) - getRecordTimestampMs(a))
+    .map((t) => sanitizeTicketForCustomer(t));
   return res.json({ tickets: mine });
 }
 
@@ -284,9 +386,23 @@ export async function handleCreateTicket(req: AuthedRequest, res: Response) {
   if (subject.length < 3 || message.length < 5) {
     return res.status(400).json({ error: 'Please provide a clear subject and message.' });
   }
-  const now = formatTimeAgo(new Date());
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const now = formatTimeAgo(nowDate);
+  const ticketId = `TKT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const firstMessage: SupportTicketMessage = {
+    id: `TMSG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    ticketId,
+    senderId: req.user!.id,
+    senderName: req.user!.fullName,
+    senderRole: 'customer',
+    visibility: 'public',
+    body: message,
+    createdAt: now,
+    createdAtMs: nowMs,
+  };
   const ticket: ServerSupportTicket = {
-    id: `TKT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+    id: ticketId,
     ownerId: req.user!.id,
     ownerName: req.user!.fullName,
     ownerEmail: req.user!.email,
@@ -294,16 +410,19 @@ export async function handleCreateTicket(req: AuthedRequest, res: Response) {
     category,
     relatedAppId:
       typeof req.body?.relatedAppId === 'string'
-        ? req.body.relatedAppId.trim().slice(0, 64)
+        ? req.body.relatedAppId.trim().slice(0, 64) || undefined
         : undefined,
     message,
     status: 'Open',
+    messages: [firstMessage],
     createdAt: now,
     updatedAt: now,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
   };
   ticketsStore.set(ticket.id, ticket);
   markTicketDirty(ticket);
-  pushNotification({
+  safePushTicketNotification({
     recipientScope: 'role:admin',
     kind: 'status',
     title: `Support ticket · ${ticket.id}`,
@@ -319,15 +438,19 @@ export async function handleCreateTicket(req: AuthedRequest, res: Response) {
     outcome: 'success',
   });
   await flushOperationalStateAsync();
-  return res.status(201).json({ ticket });
+  return res.status(201).json({ ticket: sanitizeTicketForCustomer(ticket) });
 }
 
 export function handleAdminListTickets(_req: AuthedRequest, res: Response) {
-  const tickets = Array.from(ticketsStore.values());
+  const tickets = Array.from(ticketsStore.values()).sort(
+    (a, b) => getRecordTimestampMs(b) - getRecordTimestampMs(a)
+  );
   const counts = {
     open: tickets.filter((t) => t.status === 'Open').length,
     inProgress: tickets.filter((t) => t.status === 'In Progress').length,
+    waitingForCustomer: tickets.filter((t) => t.status === 'Waiting for Customer').length,
     resolved: tickets.filter((t) => t.status === 'Resolved').length,
+    closed: tickets.filter((t) => t.status === 'Closed').length,
     total: tickets.length,
   };
   return res.json({ tickets, counts });
@@ -336,21 +459,71 @@ export function handleAdminListTickets(_req: AuthedRequest, res: Response) {
 export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response) {
   const ticket = ticketsStore.get(String(req.params.id || ''));
   if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
-  const status = String(req.body?.status || '') as ServerSupportTicket['status'];
-  if (status !== 'Open' && status !== 'In Progress' && status !== 'Resolved') {
-    return res.status(400).json({ error: 'Invalid ticket status.' });
+  const status = String(req.body?.status || '') as SupportTicketStatus;
+  if (!VALID_TICKET_STATUSES.has(status)) {
+    return res.status(400).json({
+      error:
+        'Invalid ticket status. Allowed values: Open, In Progress, Waiting for Customer, Resolved, Closed.',
+    });
   }
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const now = formatTimeAgo(nowDate);
   ticket.status = status;
-  if (typeof req.body?.adminReply === 'string') {
-    ticket.adminReply = req.body.adminReply.trim().slice(0, 600);
+
+  const assignedStaffIdRaw =
+    typeof req.body?.assignedStaffId === 'string' ? req.body.assignedStaffId.trim() : undefined;
+  if (assignedStaffIdRaw !== undefined) {
+    if (!assignedStaffIdRaw) {
+      ticket.assignedStaffId = undefined;
+      ticket.assignedStaffName = undefined;
+    } else {
+      const staffUser = usersStore.get(assignedStaffIdRaw);
+      if (
+        !staffUser ||
+        staffUser.status !== 'active' ||
+        (staffUser.role !== 'admin' && staffUser.role !== 'staff')
+      ) {
+        return res.status(400).json({ error: 'Assigned staff member must be an active admin or staff account.' });
+      }
+      ticket.assignedStaffId = staffUser.id;
+      ticket.assignedStaffName = staffUser.fullName;
+    }
   }
-  ticket.updatedAt = formatTimeAgo(new Date());
+
+  let notificationSent = true;
+  if (typeof req.body?.adminReply === 'string') {
+    const trimmedReply = req.body.adminReply.trim().slice(0, 1500);
+    if (trimmedReply) {
+      ticket.adminReply = trimmedReply.slice(0, 600);
+      const msgs = ensureTicketMessages(ticket);
+      const lastMsg = msgs[msgs.length - 1];
+      if (!lastMsg || lastMsg.body !== trimmedReply || lastMsg.visibility !== 'public') {
+        msgs.push({
+          id: `TMSG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+          ticketId: ticket.id,
+          senderId: req.user!.id,
+          senderName: req.user!.fullName,
+          senderRole: req.user!.role === 'staff' ? 'staff' : 'admin',
+          visibility: 'public',
+          body: trimmedReply,
+          createdAt: now,
+          createdAtMs: nowMs,
+        });
+      }
+    }
+  }
+  ticket.updatedAt = now;
+  ticket.updatedAtMs = nowMs;
   markTicketDirty(ticket);
-  pushNotification({
+  notificationSent = safePushTicketNotification({
     recipientScope: `user:${ticket.ownerId}`,
     kind: 'status',
     title: `Ticket ${ticket.id} · ${status}`,
-    message: ticket.adminReply || `Your support ticket status changed to ${status}.`,
+    message:
+      typeof req.body?.adminReply === 'string' && req.body.adminReply.trim()
+        ? req.body.adminReply.trim().slice(0, 200)
+        : `Your support ticket status changed to ${status}.`,
     targetScreen: 'help',
   });
   logAudit({
@@ -359,6 +532,199 @@ export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Res
     actorRole: req.user!.role,
     action: 'ticket_updated',
     targetSummary: `${ticket.id} -> ${status}`,
+    outcome: 'success',
+  });
+  await flushOperationalStateAsync();
+  return res.json({ ticket, notificationSent });
+}
+
+export async function handlePostCustomerTicketMessage(req: AuthedRequest, res: Response) {
+  const ticket = ticketsStore.get(String(req.params.id || ''));
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+  if (ticket.ownerId !== req.user!.id) {
+    return res.status(403).json({ error: 'Not authorized to reply to this support ticket.' });
+  }
+  if (req.body?.visibility === 'internal') {
+    return res.status(403).json({ error: 'Customers cannot create internal admin notes.' });
+  }
+  if (ticket.status === 'Closed') {
+    return res.status(409).json({
+      error: 'This support ticket is closed. Please open a new support ticket for further help.',
+    });
+  }
+  const body = String(req.body?.body ?? req.body?.message ?? '').trim().slice(0, 1500);
+  if (body.length < 2) {
+    return res.status(400).json({ error: 'Reply message cannot be empty.' });
+  }
+  const idempotencyKey =
+    typeof req.body?.idempotencyKey === 'string'
+      ? req.body.idempotencyKey.trim().slice(0, 100)
+      : undefined;
+
+  const msgs = ensureTicketMessages(ticket);
+  if (idempotencyKey) {
+    const duplicate = msgs.find((m) => m.idempotencyKey === idempotencyKey);
+    if (duplicate) {
+      return res.json({
+        ticket: sanitizeTicketForCustomer(ticket),
+        message: duplicate,
+        duplicate: true,
+      });
+    }
+  }
+
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const now = formatTimeAgo(nowDate);
+  const msg: SupportTicketMessage = {
+    id: `TMSG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    ticketId: ticket.id,
+    senderId: req.user!.id,
+    senderName: req.user!.fullName,
+    senderRole: 'customer',
+    visibility: 'public',
+    body,
+    idempotencyKey,
+    createdAt: now,
+    createdAtMs: nowMs,
+  };
+  msgs.push(msg);
+  if (ticket.status === 'Waiting for Customer') {
+    ticket.status = 'In Progress';
+  }
+  ticket.updatedAt = now;
+  ticket.updatedAtMs = nowMs;
+  markTicketDirty(ticket);
+
+  const notificationSent = safePushTicketNotification({
+    recipientScope: 'role:admin',
+    kind: 'status',
+    title: `Customer reply · ${ticket.id}`,
+    message: `${req.user!.fullName}: ${body.slice(0, 120)}`,
+    targetScreen: 'admin',
+  });
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'ticket_message_added',
+    targetSummary: `${ticket.id} customer reply`,
+    outcome: 'success',
+  });
+  await flushOperationalStateAsync();
+  return res.status(201).json({
+    ticket: sanitizeTicketForCustomer(ticket),
+    message: msg,
+    notificationSent,
+  });
+}
+
+export async function handlePostAdminTicketMessage(req: AuthedRequest, res: Response) {
+  const ticket = ticketsStore.get(String(req.params.id || ''));
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+  const visibility: 'public' | 'internal' =
+    req.body?.visibility === 'internal' ? 'internal' : 'public';
+  const body = String(req.body?.body ?? req.body?.message ?? '').trim().slice(0, 1500);
+  if (body.length < 2) {
+    return res.status(400).json({ error: 'Message cannot be empty.' });
+  }
+  const idempotencyKey =
+    typeof req.body?.idempotencyKey === 'string'
+      ? req.body.idempotencyKey.trim().slice(0, 100)
+      : undefined;
+
+  const msgs = ensureTicketMessages(ticket);
+  if (idempotencyKey) {
+    const duplicate = msgs.find((m) => m.idempotencyKey === idempotencyKey);
+    if (duplicate) {
+      return res.json({ ticket, message: duplicate, duplicate: true });
+    }
+  }
+
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const now = formatTimeAgo(nowDate);
+  const msg: SupportTicketMessage = {
+    id: `TMSG-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    ticketId: ticket.id,
+    senderId: req.user!.id,
+    senderName: req.user!.fullName,
+    senderRole: req.user!.role === 'staff' ? 'staff' : 'admin',
+    visibility,
+    body,
+    idempotencyKey,
+    createdAt: now,
+    createdAtMs: nowMs,
+  };
+  msgs.push(msg);
+  if (visibility === 'public') {
+    ticket.adminReply = body.slice(0, 600);
+  }
+  const requestedStatus =
+    typeof req.body?.status === 'string' ? (req.body.status as SupportTicketStatus) : undefined;
+  if (requestedStatus && VALID_TICKET_STATUSES.has(requestedStatus)) {
+    ticket.status = requestedStatus;
+  }
+  ticket.updatedAt = now;
+  ticket.updatedAtMs = nowMs;
+  markTicketDirty(ticket);
+
+  let notificationSent = false;
+  if (visibility === 'public') {
+    // Internal admin notes MUST NEVER trigger customer notifications.
+    notificationSent = safePushTicketNotification({
+      recipientScope: `user:${ticket.ownerId}`,
+      kind: 'status',
+      title: `Support reply · ${ticket.id}`,
+      message: body.slice(0, 160),
+      targetScreen: 'help',
+    });
+  }
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: visibility === 'internal' ? 'ticket_internal_note_added' : 'ticket_message_added',
+    targetSummary:
+      visibility === 'internal'
+        ? `${ticket.id} internal note added`
+        : `${ticket.id} public support reply`,
+    outcome: 'success',
+  });
+  await flushOperationalStateAsync();
+  return res.status(201).json({ ticket, message: msg, notificationSent });
+}
+
+export async function handleAdminAssignTicket(req: AuthedRequest, res: Response) {
+  const ticket = ticketsStore.get(String(req.params.id || ''));
+  if (!ticket) return res.status(404).json({ error: 'Ticket not found.' });
+  const staffId = String(req.body?.assignedStaffId || '').trim();
+  if (!staffId) {
+    ticket.assignedStaffId = undefined;
+    ticket.assignedStaffName = undefined;
+  } else {
+    const staffUser = usersStore.get(staffId);
+    if (
+      !staffUser ||
+      staffUser.status !== 'active' ||
+      (staffUser.role !== 'admin' && staffUser.role !== 'staff')
+    ) {
+      return res.status(400).json({
+        error: 'Assigned staff member must be an active admin or staff account.',
+      });
+    }
+    ticket.assignedStaffId = staffUser.id;
+    ticket.assignedStaffName = staffUser.fullName;
+  }
+  ticket.updatedAt = formatTimeAgo(new Date());
+  ticket.updatedAtMs = Date.now();
+  markTicketDirty(ticket);
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'ticket_assigned',
+    targetSummary: `${ticket.id} -> ${ticket.assignedStaffName || 'Unassigned'}`,
     outcome: 'success',
   });
   await flushOperationalStateAsync();

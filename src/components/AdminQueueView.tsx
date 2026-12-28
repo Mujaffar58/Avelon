@@ -12,8 +12,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { INITIAL_PARTNERS } from '../data/appAssets';
 import { ALL_LEGACY_AND_CURRENT_STATUSES } from '../utils/statusStyles';
+import { mergeCanonicalApplications } from '../utils/applicationMerge';
 import { useLanguage } from '../i18n/LanguageContext';
 import {
   ApplicationRecord,
@@ -151,11 +151,12 @@ export function AdminQueueView({
   const [statusFilter, setStatusFilter] = useState<'All' | ApplicationStatus>('All');
   const [serviceFilter, setServiceFilter] = useState<string>('all');
   const [serverApps, setServerApps] = useState<ApplicationRecord[]>([]);
+  const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const [cloudApps, setCloudApps] = useState<ApplicationRecord[]>([]);
   const [cloudError, setCloudError] = useState<string>('');
   const [hasLoadedQueue, setHasLoadedQueue] = useState(false);
   const [approvedPartners, setApprovedPartners] = useState<
-    { id: string; fullName: string; businessName: string; specialty: string }[]
+    { id: string; fullName: string; businessName: string; specialty: string; city?: string }[]
   >([]);
   const [inspectedApp, setInspectedApp] = useState<ApplicationRecord | null>(null);
   const [auditEvents, setAuditEvents] = useState<SecurityAuditEvent[]>([]);
@@ -184,12 +185,15 @@ export function AdminQueueView({
       const res = await fetchAdminApplications();
       if (res.ok) {
         setServerApps(res.data.applications);
+        setDeletedIds(res.data.deletedIds || []);
         setApprovedPartners(res.data.approvedPartners);
       } else {
         setCloudError(res.err.error || 'Unable to sync applications from the server queue.');
       }
     } else {
       setServerApps([]);
+      setDeletedIds([]);
+      setApprovedPartners([]);
     }
 
     if (isFirebaseAdmin) {
@@ -238,20 +242,19 @@ export function AdminQueueView({
 
   const activeList = useMemo(() => {
     if (!isAuthenticatedAdmin) return applications;
-    const mergedMap = new Map<string, ApplicationRecord>();
-    for (const a of serverApps) mergedMap.set(a.id, a);
-    // Firestore records always win so PAN details, status, and cloud-only submissions are preserved
-    for (const a of cloudApps) {
-      const existing = mergedMap.get(a.id);
-      mergedMap.set(a.id, existing ? { ...existing, ...a } : a);
+    if (hasServerAdminSession) {
+      const merged = mergeCanonicalApplications(serverApps, cloudApps, { deletedIds });
+      if (merged.length === 0 && !hasLoadedQueue && applications.length > 0) {
+        return applications;
+      }
+      return merged;
     }
-    if (mergedMap.size === 0 && !hasLoadedQueue && applications.length > 0) {
+    const cloudOnly = mergeCanonicalApplications([], cloudApps, { deletedIds });
+    if (cloudOnly.length === 0 && !hasLoadedQueue && applications.length > 0) {
       return applications;
     }
-    return Array.from(mergedMap.values()).sort(
-      (a, b) => Date.parse(b.createdAtIso || '') - Date.parse(a.createdAtIso || '')
-    );
-  }, [isAuthenticatedAdmin, serverApps, cloudApps, hasLoadedQueue, applications]);
+    return cloudOnly;
+  }, [isAuthenticatedAdmin, hasServerAdminSession, serverApps, cloudApps, deletedIds, hasLoadedQueue, applications]);
 
   useEffect(() => {
     setInspectedApp((prev) =>
@@ -312,22 +315,39 @@ export function AdminQueueView({
   });
 
   const handleAssignSelect = async (appId: string, selectedName: string) => {
+    setCloudError('');
+    setFeedback('');
     const targetApp = activeList.find((a) => a.id === appId);
+    const isUnassign = selectedName === 'Unassigned';
+    const isInternalOps = selectedName === 'Internal Ops';
     const approvedMatch = approvedPartners.find(
       (p) => `${p.businessName} (${p.fullName})` === selectedName
     );
-    const staticMatch = INITIAL_PARTNERS.find((p) => p.name === selectedName);
-    const assignedTeamType =
-      approvedMatch?.specialty || staticMatch?.type || 'Internal Ops';
+    if (!isUnassign && !isInternalOps && !approvedMatch) {
+      setCloudError(
+        'Only active, Admin-approved partner accounts, "Internal Ops", or "Unassigned" can be assigned.'
+      );
+      return;
+    }
+    const assignedTeamType = isUnassign
+      ? 'Unassigned'
+      : isInternalOps
+        ? 'Internal Ops'
+        : approvedMatch?.specialty || 'Partner';
 
     let saved = false;
     if (hasServerAdminSession) {
       const res = await assignApplicationHandler(appId, {
         assignedTo: selectedName,
         assignedTeamType,
-        partnerUserId: approvedMatch?.id,
+        ...(approvedMatch?.id ? { partnerUserId: approvedMatch.id } : {}),
       });
-      if (res.ok) saved = true;
+      if (res.ok) {
+        saved = true;
+      } else {
+        setCloudError(res.err.error || `Failed to assign ${appId}.`);
+        return;
+      }
     }
 
     if (isFirebaseAdmin) {
@@ -335,33 +355,43 @@ export function AdminQueueView({
         await updateApplicationInFirestore(appId, {
           assignedTo: selectedName,
           assignedTeamType,
-          status: targetApp?.status === 'Submitted' ? 'Assigned' : targetApp?.status,
-          ...(approvedMatch?.id ? { assignedPartnerUserId: approvedMatch.id } : {}),
+          status:
+            !isUnassign && targetApp?.status === 'Submitted'
+              ? 'Assigned'
+              : targetApp?.status,
+          ...(approvedMatch?.id
+            ? { assignedPartnerUserId: approvedMatch.id }
+            : { assignedPartnerUserId: '' }),
         });
         if (targetApp?.ownerId) {
           void createNotificationInFirestore(targetApp.ownerId, {
             kind: 'assignment',
-            title: `Application ${appId} Assigned`,
-            message: `Assigned to ${selectedName} (${assignedTeamType}).`,
+            title: isUnassign
+              ? `Application ${appId} Unassigned`
+              : `Application ${appId} Assigned`,
+            message: isUnassign
+              ? 'Your application returned to the Avelon Admin queue.'
+              : `Assigned to ${selectedName} (${assignedTeamType}).`,
             targetScreen: 'applications',
           }).catch(() => undefined);
         }
         saved = true;
       } catch (err) {
         console.error(err);
+        if (!saved) {
+          setCloudError(`Cloud sync failed while assigning ${appId}. Please retry.`);
+          return;
+        }
       }
     }
 
     if (saved) {
-      setFeedback(`Assigned ${appId} to ${selectedName}.`);
+      setFeedback(
+        isUnassign ? `Unassigned ${appId}.` : `Assigned ${appId} to ${selectedName}.`
+      );
       onAssignPartner(appId, selectedName, assignedTeamType);
       void loadAdminQueue();
       onRefreshParent();
-      return;
-    }
-
-    if (staticMatch) {
-      onAssignPartner(appId, staticMatch.name, staticMatch.type);
     }
   };
 
@@ -862,13 +892,16 @@ export function AdminQueueView({
                             className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
                           >
                             <option value="Unassigned">Unassigned</option>
+                            <option value="Internal Ops">Internal Ops</option>
                             {app.assignedTo &&
                               app.assignedTo !== 'Unassigned' &&
+                              app.assignedTo !== 'Internal Ops' &&
                               !approvedPartners.some(
                                 (p) => `${p.businessName} (${p.fullName})` === app.assignedTo
-                              ) &&
-                              !INITIAL_PARTNERS.some((p) => p.name === app.assignedTo) && (
-                                <option value={app.assignedTo}>{app.assignedTo}</option>
+                              ) && (
+                                <option value={app.assignedTo} disabled>
+                                  {app.assignedTo} (Historical)
+                                </option>
                               )}
                             {approvedPartners.map((p) => {
                               const label = `${p.businessName} (${p.fullName})`;
@@ -878,12 +911,12 @@ export function AdminQueueView({
                                 </option>
                               );
                             })}
-                            {INITIAL_PARTNERS.map((p) => (
-                              <option key={p.id} value={p.name}>
-                                {p.name} ({p.type})
-                              </option>
-                            ))}
                           </select>
+                          {approvedPartners.length === 0 && (
+                            <p className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                              No approved active partners yet.
+                            </p>
+                          )}
                         </td>
                         <td className="py-3.5 px-4 align-middle">
                           <select

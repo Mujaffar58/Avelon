@@ -82,7 +82,82 @@ export interface PersistedNotification {
   message: string;
   targetScreen: ServerNotification['targetScreen'];
   timestamp: string;
+  createdAtMs?: number;
+  createdAtIso?: string;
   readBy: string[];
+}
+
+export const MESSAGE_HYDRATION_CONCURRENCY = 10;
+export const MAX_NOTIFICATIONS_HYDRATE = 200;
+export const MAX_AUDIT_LOGS_HYDRATE = 500;
+
+export interface ColdStartMetrics {
+  measuredAtIso: string;
+  durationMs: number;
+  collectionReads: number;
+  messageThreadQueries: number;
+  totalDocsRead: number;
+  messageThreadsLoaded: number;
+  messageThreadsFailed: number;
+  missingOptionalCollections: string[];
+  heapUsedBytes: number;
+  rssBytes: number;
+  concurrencyLimit: number;
+  orderingApplied: boolean;
+}
+
+export interface PaginatedSlice<T> {
+  items: T[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+function extractSortTimestampMs(record: Record<string, unknown>, fallbackId?: string): number {
+  if (typeof record.createdAtMs === 'number' && Number.isFinite(record.createdAtMs)) {
+    return record.createdAtMs;
+  }
+  if (typeof record.createdAtIso === 'string') {
+    const parsed = Date.parse(record.createdAtIso);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof record.timestamp === 'string') {
+    const parsed = Date.parse(record.timestamp);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof fallbackId === 'string') {
+    return 0;
+  }
+  return 0;
+}
+
+export function sortRecordsDescending<T extends object>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const recA = a as Record<string, unknown>;
+    const recB = b as Record<string, unknown>;
+    const ta = extractSortTimestampMs(recA, typeof recA.id === 'string' ? recA.id : undefined);
+    const tb = extractSortTimestampMs(recB, typeof recB.id === 'string' ? recB.id : undefined);
+    if (tb !== ta) return tb - ta;
+    const idA = String(recA.id ?? '');
+    const idB = String(recB.id ?? '');
+    return idB.localeCompare(idA);
+  });
+}
+
+export function paginateRecords<T>(
+  items: T[],
+  options?: { limit?: number; offset?: number }
+): PaginatedSlice<T> {
+  const limit = Math.min(200, Math.max(1, Math.floor(options?.limit ?? 50)));
+  const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+  const slice = items.slice(offset, offset + limit);
+  const nextOffset = offset + slice.length < items.length ? offset + slice.length : null;
+  return {
+    items: slice,
+    total: items.length,
+    hasMore: nextOffset !== null,
+    nextOffset,
+  };
 }
 
 export interface PersistedVaultMeta {
@@ -228,6 +303,12 @@ export function resetPersistenceMetricsForTest(): void {
     totalCommits: 0,
     totalBatchesCommitted: 0,
   };
+}
+
+let lastColdStartMetrics: ColdStartMetrics | null = null;
+
+export function getLastColdStartMetrics(): ColdStartMetrics | null {
+  return lastColdStartMetrics ? { ...lastColdStartMetrics } : null;
 }
 
 export function markPersistenceHydrated(hydrated: boolean): void {
@@ -596,6 +677,7 @@ export async function getAdminPersistenceDiagnostics() {
       lastSuccessfulCommitIso: persistenceMetrics.lastSuccessfulCommitIso,
       lastFailedCommitIso: persistenceMetrics.lastFailedCommitIso,
       lastError: persistenceMetrics.lastError,
+      coldStart: getLastColdStartMetrics(),
     },
     warnings: [
       ...(getPersistenceBackendMode() === 'local_journal'
@@ -718,8 +800,34 @@ export function savePersistedStateSync(snapshot: PersistedStateSnapshot): void {
 
 // ---- Complete Firestore Hydration, Targeted Commits & Deletions ----
 
-export async function loadPersistedStateFromFirestore(): Promise<PersistedStateSnapshot> {
+async function safeListOptionalCollection(
+  driver: FirestoreDriver,
+  collectionPath: string,
+  missingTracker: string[]
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  try {
+    return await driver.listCollection(collectionPath);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (msg.includes('not_found') || msg.includes('not found') || msg.includes('missing')) {
+      missingTracker.push(collectionPath);
+      return [];
+    }
+    throw err;
+  }
+}
+
+export async function loadPersistedStateFromFirestore(options?: {
+  messageConcurrency?: number;
+}): Promise<PersistedStateSnapshot> {
   const driver = getActiveFirestoreDriver();
+  const startedAt = Date.now();
+  const concurrency = Math.min(
+    25,
+    Math.max(1, Math.floor(options?.messageConcurrency ?? MESSAGE_HYDRATION_CONCURRENCY))
+  );
+  const missingOptionalCollections: string[] = [];
+
   try {
     const [
       usersDocs,
@@ -737,31 +845,61 @@ export async function loadPersistedStateFromFirestore(): Promise<PersistedStateS
       driver.listCollection('users'),
       driver.listCollection('serverSessions'),
       driver.listCollection('applications'),
-      driver.listCollection('tickets'),
-      driver.listCollection('serverNotifications'),
-      driver.listCollection('payments'),
-      driver.listCollection('webhookEvents'),
-      driver.listCollection('auditLogs'),
+      safeListOptionalCollection(driver, 'tickets', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'serverNotifications', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'payments', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'webhookEvents', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'auditLogs', missingOptionalCollections),
       driver.getDocument('systemConfig', 'runtime'),
-      driver.listCollection('vaultMeta'),
-      driver.listCollection('deletionTombstones'),
+      safeListOptionalCollection(driver, 'vaultMeta', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'deletionTombstones', missingOptionalCollections),
     ]);
 
+    // Bounded batched concurrent reads for per-application message threads (eliminates sequential N+1 loop)
     const messages: Record<string, ServerAppMessage[]> = {};
-    for (const appDoc of appsDocs) {
-      const msgDocs = await driver.listCollection(`applications/${appDoc.id}/messages`);
-      if (msgDocs.length > 0) {
-        messages[appDoc.id] = msgDocs.map((d) => d.data as unknown as ServerAppMessage);
+    let messageThreadsFailed = 0;
+    let messageDocsCount = 0;
+    for (let i = 0; i < appsDocs.length; i += concurrency) {
+      const batch = appsDocs.slice(i, i + concurrency);
+      const settled = await Promise.allSettled(
+        batch.map(async (appDoc) => {
+          const msgDocs = await driver.listCollection(`applications/${appDoc.id}/messages`);
+          return { appId: appDoc.id, msgDocs };
+        })
+      );
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          const { appId, msgDocs } = result.value;
+          if (msgDocs.length > 0) {
+            messageDocsCount += msgDocs.length;
+            const ordered = msgDocs
+              .map((d) => d.data as unknown as ServerAppMessage)
+              .sort((a, b) => {
+                const ta = a.createdAtMs ?? (Date.parse(a.timestamp) || 0);
+                const tb = b.createdAtMs ?? (Date.parse(b.timestamp) || 0);
+                if (ta !== tb) return ta - tb;
+                return String(a.id || '').localeCompare(String(b.id || ''));
+              });
+            messages[appId] = ordered;
+          }
+        } else {
+          messageThreadsFailed += 1;
+          logger.warn('message_thread_hydration_partial_failure', {
+            error: redactPersistenceError(result.reason),
+          });
+        }
       }
     }
 
-    const notifications = notifsDocs
-      .map((d) => d.data as unknown as PersistedNotification)
-      .slice(0, 200);
+    // Always sort notifications & audit logs descending by timestamp BEFORE bounding
+    // so the newest operational and security records are NEVER silently dropped.
+    const notifications = sortRecordsDescending(
+      notifsDocs.map((d) => d.data as unknown as PersistedNotification)
+    ).slice(0, MAX_NOTIFICATIONS_HYDRATE);
 
-    const auditLogs = auditDocs
-      .map((d) => d.data as unknown as AuditEvent)
-      .slice(0, 500);
+    const auditLogs = sortRecordsDescending(
+      auditDocs.map((d) => d.data as unknown as AuditEvent)
+    ).slice(0, MAX_AUDIT_LOGS_HYDRATE);
 
     const defaultRuntime: PersistedRuntimeState = {
       claimedAdminPasskeyHash: null,
@@ -775,12 +913,46 @@ export async function loadPersistedStateFromFirestore(): Promise<PersistedStateS
       docVersion: 0,
     };
 
+    const mem = process.memoryUsage();
+    const totalDocsRead =
+      usersDocs.length +
+      sessionsDocs.length +
+      appsDocs.length +
+      ticketsDocs.length +
+      notifsDocs.length +
+      paymentsDocs.length +
+      webhooksDocs.length +
+      auditDocs.length +
+      (runtimeData ? 1 : 0) +
+      vaultMetaDocs.length +
+      tombstoneDocs.length +
+      messageDocsCount;
+
+    lastColdStartMetrics = {
+      measuredAtIso: new Date().toISOString(),
+      durationMs: Math.max(0, Date.now() - startedAt),
+      collectionReads: 11,
+      messageThreadQueries: appsDocs.length,
+      totalDocsRead,
+      messageThreadsLoaded: Object.keys(messages).length,
+      messageThreadsFailed,
+      missingOptionalCollections,
+      heapUsedBytes: mem.heapUsed,
+      rssBytes: mem.rss,
+      concurrencyLimit: concurrency,
+      orderingApplied: true,
+    };
+
     return {
       users: usersDocs.map((d) => d.data as unknown as ServerUser),
       sessions: sessionsDocs.map((d) => d.data as unknown as ServerSession),
-      applications: appsDocs.map((d) => d.data as unknown as ServerApplication),
+      applications: sortRecordsDescending(
+        appsDocs.map((d) => d.data as unknown as ServerApplication)
+      ),
       messages,
-      tickets: ticketsDocs.map((d) => d.data as unknown as ServerSupportTicket),
+      tickets: sortRecordsDescending(
+        ticketsDocs.map((d) => d.data as unknown as ServerSupportTicket)
+      ),
       notifications,
       vaultMeta: vaultMetaDocs.map((d) => d.data as unknown as PersistedVaultMeta),
       payments: paymentsDocs.map((d) => d.data as unknown as PaymentTransaction),

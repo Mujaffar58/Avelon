@@ -5,12 +5,55 @@ export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
 export type SessionScope = 'customer' | 'partner' | 'admin';
 export type RequestMode = 'pay_now' | 'consult_first';
 
+export type AccountDeletionLifecycleState =
+  | 'none'
+  | 'deletion_requested'
+  | 'pending_retention'
+  | 'eligible'
+  | 'processing'
+  | 'completed'
+  | 'blocked_retention';
+
 export interface ConsentRecord {
   policyVersion: string;
   purposes: string[];
   acceptedAt: string;
   deletionRequestedAt?: string;
   deletionReason?: string;
+  deletionState?: AccountDeletionLifecycleState;
+  deletionCancelledAt?: string;
+  deletionRetentionDays?: number;
+}
+
+export interface ContactFollowUpConsent {
+  granted: boolean;
+  status: 'granted' | 'withdrawn' | 'not_asked';
+  purpose: string;
+  channel: 'whatsapp_manual' | 'phone_manual';
+  consentedAtIso?: string;
+  withdrawnAtIso?: string;
+  source: string;
+}
+
+export interface EncryptedContactPhoneEnvelope {
+  iv: string;
+  authTag: string;
+  ciphertext: string;
+  updatedAtIso: string;
+}
+
+export interface AssignmentHistoryEntry {
+  id: string;
+  action: 'assigned' | 'reassigned' | 'unassigned';
+  assignedTo: string;
+  assignedTeamType: string;
+  partnerUserId?: string;
+  previousAssignedTo: string;
+  previousPartnerUserId?: string;
+  assignedById: string;
+  assignedByLabel: string;
+  timestamp: string;
+  atIso: string;
 }
 
 export interface PartnerDetails {
@@ -106,7 +149,17 @@ export type AuditAction =
   | 'record_deleted'
   | 'data_exported'
   | 'deletion_requested'
-  | 'deletion_cancelled';
+  | 'deletion_cancelled'
+  | 'contact_revealed'
+  | 'contact_reveal_denied'
+  | 'contact_consent_updated'
+  | 'password_reset_requested'
+  | 'password_reset_completed'
+  | 'password_reset_failed'
+  | 'ticket_message_added'
+  | 'ticket_internal_note_added'
+  | 'ticket_assigned'
+  | 'app_unassigned';
 
 export interface AuditEvent {
   id: string;
@@ -117,6 +170,8 @@ export interface AuditEvent {
   targetSummary: string;
   outcome: 'success' | 'blocked' | 'warning';
   timestamp: string;
+  createdAtMs?: number;
+  createdAtIso?: string;
 }
 
 export type WorkflowStatus =
@@ -218,6 +273,10 @@ export interface ServerApplication {
   assignedTo: string;
   assignedTeamType: string;
   assignedPartnerUserId?: string;
+  assignmentHistory?: AssignmentHistoryEntry[];
+  contactConsent?: ContactFollowUpConsent;
+  /** Server-only AES-256-GCM encrypted phone; MUST be stripped from all serializers except audited reveal endpoint. */
+  encryptedContactPhone?: EncryptedContactPhoneEnvelope;
   actionRequiredDocLabel?: string;
   notes?: string;
   submittedAt: string;
@@ -300,6 +359,8 @@ export interface ServerNotification {
   message: string;
   targetScreen: 'home' | 'services' | 'applications' | 'profile' | 'admin' | 'partner' | 'help';
   timestamp: string;
+  createdAtMs?: number;
+  createdAtIso?: string;
   readBy: Set<string>;
 }
 
@@ -311,6 +372,34 @@ export interface ServerAppMessage {
   senderRole: 'customer' | 'partner' | 'admin';
   body: string;
   timestamp: string;
+  createdAtMs?: number;
+}
+
+export type SupportTicketStatus =
+  | 'Open'
+  | 'In Progress'
+  | 'Waiting for Customer'
+  | 'Resolved'
+  | 'Closed';
+
+export interface SupportTicketMessageAttachment {
+  label: string;
+  fileName: string;
+  vaultFileId?: string;
+}
+
+export interface SupportTicketMessage {
+  id: string;
+  ticketId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'customer' | 'admin' | 'staff';
+  visibility: 'public' | 'internal';
+  body: string;
+  attachments?: SupportTicketMessageAttachment[];
+  createdAt: string;
+  createdAtMs: number;
+  idempotencyKey?: string;
 }
 
 export interface ServerSupportTicket {
@@ -322,10 +411,25 @@ export interface ServerSupportTicket {
   category: 'Application' | 'Payment' | 'Document Vault' | 'Account' | 'Other';
   relatedAppId?: string;
   message: string;
-  status: 'Open' | 'In Progress' | 'Resolved';
+  status: SupportTicketStatus;
   adminReply?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
+  messages?: SupportTicketMessage[];
   createdAt: string;
   updatedAt: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export interface PasswordResetTokenRecord {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  email: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  usedAtMs?: number;
 }
 
 export interface EncryptedVaultFile {

@@ -1,6 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import {
   handleAdminAnalytics,
+  handleAdminAssignTicket,
   handleAdminAudit,
   handleAdminAuditEvent,
   handleAdminBroadcast,
@@ -15,6 +16,8 @@ import {
   handleMarkAllNotificationsRead,
   handleMarkNotificationRead,
   handlePartnerPayouts,
+  handlePostAdminTicketMessage,
+  handlePostCustomerTicketMessage,
   handleSettlePayout,
   handleUpdateCommissionRate,
 } from '../controllers/adminController.js';
@@ -33,13 +36,16 @@ import {
   handlePostMessage,
   handlePreviewApplications,
   handleResubmitDocument,
+  handleRevealContact,
   handleSubmitApplication,
   handleSyncApplications,
+  handleUpdateContactConsent,
 } from '../controllers/applicationController.js';
 import {
   handleAdminClaim,
   handleAdminPasscodeLogin,
   handleAdminStatus,
+  handleForgotPassword,
   handleListSessions,
   handleLogin,
   handleLogout,
@@ -51,6 +57,7 @@ import {
   handlePrivacyDeleteRequest,
   handlePrivacyExport,
   handleRegister,
+  handleResetPassword,
   handleRevokeOtherSessions,
   handleRevokeSession,
 } from '../controllers/authController.js';
@@ -160,6 +167,8 @@ apiRouter.post('/auth/admin/passcode-login', adminAuthRateLimit, asyncHandler(ha
 apiRouter.post('/auth/register', authRateLimit, asyncHandler(handleRegister));
 apiRouter.post('/auth/partner-apply', authRateLimit, asyncHandler(handlePartnerApply));
 apiRouter.post('/auth/login', authRateLimit, asyncHandler(handleLogin));
+apiRouter.post('/auth/forgot-password', authRateLimit, asyncHandler(handleForgotPassword));
+apiRouter.post('/auth/reset-password', authRateLimit, asyncHandler(handleResetPassword));
 apiRouter.post('/auth/logout', asyncHandler(handleLogout));
 apiRouter.get('/auth/me', requireAuth, asyncHandler(handleMe));
 apiRouter.post('/auth/mpin/setup', requireAuth, mpinRateLimit, asyncHandler(handleMpinSetup));
@@ -171,7 +180,7 @@ apiRouter.post('/sessions/:id/revoke', requireAuth, asyncHandler(handleRevokeSes
 apiRouter.post('/sessions/revoke-others', requireAuth, asyncHandler(handleRevokeOtherSessions));
 apiRouter.get('/privacy/export', requireAuth, asyncHandler(handlePrivacyExport));
 apiRouter.post('/privacy/delete-request', requireAuth, asyncHandler(handlePrivacyDeleteRequest));
-apiRouter.post('/privacy/cancel-deletion', requireAuth, asyncHandler(handlePrivacyCancelDeletion));
+apiRouter.post('/privacy/cancel-deletion', authRateLimit, asyncHandler(handlePrivacyCancelDeletion));
 
 // --- Service Catalogue & Admin Service Studio ---
 apiRouter.get('/catalogue', asyncHandler(handleGetCatalogue));
@@ -194,6 +203,8 @@ apiRouter.post('/applications/:id/resubmit', requireAuth, asyncHandler(handleRes
 apiRouter.get('/applications/:id/messages', requireAuth, asyncHandler(handleGetMessages));
 apiRouter.post('/applications/:id/messages', requireAuth, asyncHandler(handlePostMessage));
 apiRouter.post('/applications/:id/escalate', requireAuth, asyncHandler(handleEscalateApplication));
+apiRouter.post('/applications/:id/contact-consent', requireAuth, asyncHandler(handleUpdateContactConsent));
+apiRouter.post('/applications/:id/reveal-contact', requireAuth, requirePartnerOrAdmin, asyncHandler(handleRevealContact));
 apiRouter.post('/applications/:id/link-vault-file', requireAuth, asyncHandler(handleLinkVaultFile));
 
 // --- Admin Operations (staff limited strictly to review/read/ticket-support routes) ---
@@ -214,6 +225,8 @@ apiRouter.post('/admin/commission-rate', requireAuth, requireAdmin, asyncHandler
 apiRouter.post('/admin/payouts/:id/settle', requireAuth, requireAdmin, asyncHandler(handleSettlePayout));
 apiRouter.get('/admin/tickets', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminListTickets));
 apiRouter.post('/admin/tickets/:id/status', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminUpdateTicketStatus));
+apiRouter.post('/admin/tickets/:id/messages', requireAuth, requireStaffOrAdmin, asyncHandler(handlePostAdminTicketMessage));
+apiRouter.post('/admin/tickets/:id/assign', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminAssignTicket));
 apiRouter.post('/admin/broadcast', requireAuth, requireAdmin, asyncHandler(handleAdminBroadcast));
 
 // --- Partner Desk ---
@@ -229,6 +242,7 @@ apiRouter.post('/notifications/:id/read', requireAuth, asyncHandler(handleMarkNo
 apiRouter.post('/notifications/read-all', requireAuth, asyncHandler(handleMarkAllNotificationsRead));
 apiRouter.get('/tickets', requireAuth, asyncHandler(handleListTickets));
 apiRouter.post('/tickets', requireAuth, enquiryRateLimit, asyncHandler(handleCreateTicket));
+apiRouter.post('/tickets/:id/messages', requireAuth, enquiryRateLimit, asyncHandler(handlePostCustomerTicketMessage));
 
 // --- Encrypted Document Vault ---
 apiRouter.get('/vault/status', requireAuth, asyncHandler(handleVaultStatus));

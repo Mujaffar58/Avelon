@@ -330,15 +330,66 @@ export async function exportPrivacyData() {
 }
 
 export async function requestAccountDeletion(reason: string) {
-  return request<{ user: AuthUser }>('/api/privacy/delete-request', {
+  const result = await request<{
+    user: AuthUser;
+    revokedSessions?: number;
+    lifecycleState?: string;
+    irreversiblePurgeEnabled?: boolean;
+    dataRetentionSummary?: Record<string, unknown>;
+  }>('/api/privacy/delete-request', {
     method: 'POST',
     body: JSON.stringify({ reason }),
   });
+  if (result.ok) {
+    setAuthToken(null);
+    setSessionContext(null);
+    clearLastScopeHint();
+  }
+  return result;
 }
 
-export async function cancelAccountDeletion() {
-  return request<{ user: AuthUser }>('/api/privacy/cancel-deletion', {
+export async function cancelAccountDeletion(input?: {
+  email?: string;
+  password?: string;
+  firebaseIdToken?: string;
+}) {
+  const extraHeaders: Record<string, string> = {};
+  if (input?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${input.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
+  const result = await request<{ user: AuthUser; token?: string }>(
+    '/api/privacy/cancel-deletion',
+    {
+      method: 'POST',
+      headers: extraHeaders,
+      body: JSON.stringify({
+        ...(input?.email ? { email: input.email } : {}),
+        ...(input?.password ? { password: input.password } : {}),
+      }),
+    }
+  );
+  if (result.ok && result.data.token) {
+    setAuthToken(result.data.token);
+    setSessionContext(result.data.user);
+  }
+  return result;
+}
+
+export async function requestBackendPasswordReset(email: string) {
+  return request<{ ok: boolean; message: string; deliveryStatus: string }>(
+    '/api/auth/forgot-password',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }
+  );
+}
+
+export async function confirmBackendPasswordReset(token: string, newPassword: string) {
+  return request<{ ok: boolean; message: string }>('/api/auth/reset-password', {
     method: 'POST',
+    body: JSON.stringify({ token, newPassword }),
   });
 }
 

@@ -15,7 +15,9 @@ import {
   markRuntimeStateDirty,
   markSessionDirty,
   markUserDirty,
+  passwordResetTokensStore,
   pushNotification,
+  revokeAllSessionsForUser,
   runtimeState,
   sessionsStore,
   ticketsStore,
@@ -579,6 +581,21 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
       error: 'Invalid email or password.',
     };
   }
+  if (user.status === 'deletion_requested') {
+    logAudit({
+      actorId: user.id,
+      actorLabel: user.fullName,
+      actorRole: user.role,
+      action: 'login_failed',
+      targetSummary: 'Blocked login for deletion_requested account',
+      outcome: 'blocked',
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Your account is scheduled for deletion. Cancel the deletion request to restore sign-in access.',
+    };
+  }
   if (user.lockedUntil && Date.now() < user.lockedUntil) {
     const retryAfterSeconds = Math.ceil((user.lockedUntil - Date.now()) / 1000);
     return {
@@ -807,4 +824,217 @@ export function decidePartnerApplicant(
     outcome: 'success',
   });
   return { ok: true as const, partner: serializeUser(target) };
+}
+
+// ---- Workstream G: Secure Customer Password Recovery (No enumeration, hashed single-use expiring tokens) ----
+
+const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000; // 30 minutes
+let lastTestResetToken: { email: string; token: string } | null = null;
+
+/** Strictly for automated test assertions when NODE_ENV=test or AVELON_TEST_MODE=1. Never exposed via HTTP. */
+export function getLastResetTokenForTest(email: string): string | null {
+  if (process.env.NODE_ENV !== 'test' && process.env.AVELON_TEST_MODE !== '1') {
+    return null;
+  }
+  if (!lastTestResetToken) return null;
+  return lastTestResetToken.email === email.trim().toLowerCase()
+    ? lastTestResetToken.token
+    : null;
+}
+
+export function isPasswordResetEmailConfigured(): boolean {
+  return Boolean((process.env.SMTP_HOST || process.env.RESEND_API_KEY || '').trim());
+}
+
+export function requestPasswordReset(emailRaw: string) {
+  const email = (emailRaw || '').trim().toLowerCase();
+  const genericMessage =
+    'If an eligible account matches that email address, password reset instructions have been prepared.';
+  if (!isValidEmail(email)) {
+    return {
+      ok: true as const,
+      message: genericMessage,
+      deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+    };
+  }
+
+  const userId = usersByEmailStore.get(email);
+  const user = userId ? usersStore.get(userId) : undefined;
+  if (!user || !user.passwordHash) {
+    // Non-enumerating: identical response even when email does not exist
+    return {
+      ok: true as const,
+      message: genericMessage,
+      deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+    };
+  }
+
+  if (user.status === 'deletion_requested') {
+    // Never let password reset bypass deletion_requested state
+    logAudit({
+      actorId: user.id,
+      actorLabel: user.fullName,
+      actorRole: user.role,
+      action: 'password_reset_failed',
+      targetSummary: 'Ignored password reset for deletion_requested account',
+      outcome: 'blocked',
+    });
+    return {
+      ok: true as const,
+      message: genericMessage,
+      deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+    };
+  }
+
+  // Invalidate any prior unused reset tokens for this user
+  const nowMs = Date.now();
+  for (const rec of passwordResetTokensStore.values()) {
+    if (rec.userId === user.id && !rec.usedAtMs) {
+      rec.usedAtMs = nowMs;
+    }
+  }
+
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = sha256Hex(rawToken);
+  const recordId = `PWR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  passwordResetTokensStore.set(tokenHash, {
+    id: recordId,
+    tokenHash,
+    userId: user.id,
+    email: user.email,
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + PASSWORD_RESET_TTL_MS,
+  });
+
+  if (process.env.NODE_ENV === 'test' || process.env.AVELON_TEST_MODE === '1') {
+    lastTestResetToken = { email: user.email, token: rawToken };
+  }
+
+  // Never log raw token!
+  logAudit({
+    actorId: user.id,
+    actorLabel: user.fullName,
+    actorRole: user.role,
+    action: 'password_reset_requested',
+    targetSummary: `Reset token generated (${recordId}, email provider ${isPasswordResetEmailConfigured() ? 'configured' : 'not configured'})`,
+    outcome: 'success',
+  });
+
+  return {
+    ok: true as const,
+    message: genericMessage,
+    deliveryStatus: isPasswordResetEmailConfigured() ? 'queued' : 'provider_not_configured',
+  };
+}
+
+export function confirmPasswordReset(rawToken: string, newPassword: string) {
+  const token = (rawToken || '').trim();
+  const pw = newPassword || '';
+  if (token.length < 20) {
+    return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
+  }
+  if (pw.length < 8) {
+    return { ok: false as const, status: 400, error: 'New password must be at least 8 characters.' };
+  }
+  const tokenHash = sha256Hex(token);
+  const rec = passwordResetTokensStore.get(tokenHash);
+  const nowMs = Date.now();
+  if (!rec || rec.usedAtMs || nowMs > rec.expiresAtMs) {
+    logAudit({
+      actorId: 'anonymous',
+      actorLabel: 'Password Reset',
+      actorRole: 'anonymous',
+      action: 'password_reset_failed',
+      targetSummary: 'Rejected invalid, expired, or reused reset token',
+      outcome: 'blocked',
+    });
+    return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
+  }
+
+  const user = usersStore.get(rec.userId);
+  if (!user) {
+    rec.usedAtMs = nowMs;
+    return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
+  }
+  if (user.status === 'deletion_requested') {
+    rec.usedAtMs = nowMs;
+    logAudit({
+      actorId: user.id,
+      actorLabel: user.fullName,
+      actorRole: user.role,
+      action: 'password_reset_failed',
+      targetSummary: 'Blocked reset confirmation on deletion_requested account',
+      outcome: 'blocked',
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Account deletion is pending. Cancel deletion before resetting your password.',
+    };
+  }
+
+  rec.usedAtMs = nowMs;
+  user.passwordHash = hashSecret(pw);
+  user.failedPasswordAttempts = 0;
+  user.lockedUntil = 0;
+  if (user.status === 'locked') user.status = 'active';
+  revokeAllSessionsForUser(user.id);
+  markUserDirty(user);
+  flushIfLocalJournal();
+
+  logAudit({
+    actorId: user.id,
+    actorLabel: user.fullName,
+    actorRole: user.role,
+    action: 'password_reset_completed',
+    targetSummary: 'Password reset completed and prior sessions revoked',
+    outcome: 'success',
+  });
+  return { ok: true as const };
+}
+
+export function buildDeletionRetentionMap(userId: string) {
+  return {
+    applications: Array.from(applicationsStore.values()).filter((a) => a.ownerId === userId).length,
+    tickets: Array.from(ticketsStore.values()).filter((t) => t.ownerId === userId).length,
+    activeSessions: Array.from(sessionsStore.values()).filter((s) => s.userId === userId && !s.revoked).length,
+    partnerAssignments: Array.from(applicationsStore.values()).filter(
+      (a) => a.assignedPartnerUserId === userId
+    ).length,
+    retentionPolicy: {
+      financialAndPaymentRecords: 'retained_for_statutory_compliance',
+      auditLogs: 'retained_append_only',
+      applications: 'retained_until_legal_approval',
+      vaultDocuments: 'retained_encrypted_until_purge_approved',
+      sessions: 'revoked_immediately',
+      irreversiblePurgeEnabled: false,
+    },
+  };
+}
+
+export function cancelDeletionWithPassword(emailRaw: string, password: string, req: Request) {
+  const email = (emailRaw || '').trim().toLowerCase();
+  const userId = usersByEmailStore.get(email);
+  const user = userId ? usersStore.get(userId) : undefined;
+  if (!user || !user.passwordHash || !verifySecret(password || '', user.passwordHash)) {
+    return { ok: false as const, status: 401, error: 'Invalid email or password.' };
+  }
+  if (user.status !== 'deletion_requested') {
+    return { ok: false as const, status: 409, error: 'No pending deletion request found for this account.' };
+  }
+  user.status = 'active';
+  user.consent.deletionState = 'none';
+  user.consent.deletionCancelledAt = new Date().toISOString();
+  markUserDirty(user);
+  flushIfLocalJournal();
+  const { rawToken } = createSessionForUser(user, req);
+  logAudit({
+    actorId: user.id,
+    actorLabel: user.fullName,
+    actorRole: user.role,
+    action: 'deletion_cancelled',
+    targetSummary: 'DPDP account deletion cancelled after credential re-verification',
+    outcome: 'success',
+  });
+  return { ok: true as const, user, rawToken };
 }

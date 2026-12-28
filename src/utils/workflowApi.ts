@@ -103,7 +103,8 @@ export async function syncApplicationsToServer(
 export async function fetchAdminApplications() {
   return workflowRequest<{
     applications: ApplicationRecord[];
-    approvedPartners: { id: string; fullName: string; businessName: string; specialty: string }[];
+    deletedIds?: string[];
+    approvedPartners: { id: string; fullName: string; businessName: string; specialty: string; city?: string }[];
   }>('/api/admin/applications');
 }
 
@@ -140,6 +141,8 @@ export interface SubmitApplicationPayload {
   officialRefNumber?: string;
   appointmentDetails?: string;
   requestMode?: 'pay_now' | 'consult_first';
+  contactFollowUpConsent?: boolean;
+  contactFollowUpChannel?: 'whatsapp_manual' | 'phone_manual';
   serviceDetails?: Record<string, unknown>;
 }
 
@@ -384,6 +387,48 @@ export async function escalateApplication(appId: string, reason?: string) {
   );
 }
 
+export async function updateContactConsent(
+  appId: string,
+  input: {
+    granted: boolean;
+    channel?: 'whatsapp_manual' | 'phone_manual';
+    phone?: string;
+  },
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
+  return workflowRequest<{ application: ApplicationRecord }>(
+    `/api/applications/${encodeURIComponent(appId)}/contact-consent`,
+    {
+      method: 'POST',
+      headers: extraHeaders,
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function revealApplicationContact(
+  appId: string,
+  purpose: string,
+  roleScope?: 'admin' | 'partner'
+) {
+  return workflowRequest<{
+    applicationId: string;
+    phone: string;
+    channel: 'whatsapp_manual' | 'phone_manual';
+    deskDisplayName: string;
+    consentedAtIso?: string;
+  }>(`/api/applications/${encodeURIComponent(appId)}/reveal-contact`, {
+    method: 'POST',
+    headers: roleScope ? { 'X-Avelon-Scope': roleScope } : undefined,
+    body: JSON.stringify({ purpose }),
+  });
+}
+
 export async function fetchTickets() {
   return workflowRequest<{ tickets: import('../types/avelon').SupportTicket[] }>(
     '/api/tickets'
@@ -408,13 +453,64 @@ export async function createSupportTicket(input: {
 export async function updateAdminTicketStatus(
   ticketId: string,
   status: import('../types/avelon').SupportTicketStatus,
-  adminReply?: string
+  adminReply?: string,
+  assignedStaffId?: string
 ) {
+  return workflowRequest<{
+    ticket: import('../types/avelon').SupportTicket;
+    notificationSent?: boolean;
+  }>(`/api/admin/tickets/${encodeURIComponent(ticketId)}/status`, {
+    method: 'POST',
+    body: JSON.stringify({
+      status,
+      adminReply,
+      ...(assignedStaffId !== undefined ? { assignedStaffId } : {}),
+    }),
+  });
+}
+
+export async function postCustomerTicketMessage(
+  ticketId: string,
+  body: string,
+  idempotencyKey?: string
+) {
+  return workflowRequest<{
+    ticket: import('../types/avelon').SupportTicket;
+    message: import('../types/avelon').SupportTicketMessage;
+    duplicate?: boolean;
+    notificationSent?: boolean;
+  }>(`/api/tickets/${encodeURIComponent(ticketId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ body, ...(idempotencyKey ? { idempotencyKey } : {}) }),
+  });
+}
+
+export async function postAdminTicketMessage(
+  ticketId: string,
+  input: {
+    body: string;
+    visibility: 'public' | 'internal';
+    status?: import('../types/avelon').SupportTicketStatus;
+    idempotencyKey?: string;
+  }
+) {
+  return workflowRequest<{
+    ticket: import('../types/avelon').SupportTicket;
+    message: import('../types/avelon').SupportTicketMessage;
+    duplicate?: boolean;
+    notificationSent?: boolean;
+  }>(`/api/admin/tickets/${encodeURIComponent(ticketId)}/messages`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function assignAdminTicket(ticketId: string, assignedStaffId: string) {
   return workflowRequest<{ ticket: import('../types/avelon').SupportTicket }>(
-    `/api/admin/tickets/${encodeURIComponent(ticketId)}/status`,
+    `/api/admin/tickets/${encodeURIComponent(ticketId)}/assign`,
     {
       method: 'POST',
-      body: JSON.stringify({ status, adminReply }),
+      body: JSON.stringify({ assignedStaffId }),
     }
   );
 }
@@ -422,7 +518,14 @@ export async function updateAdminTicketStatus(
 export async function fetchAdminTickets() {
   return workflowRequest<{
     tickets: import('../types/avelon').SupportTicket[];
-    counts: { open: number; inProgress: number; resolved: number; total?: number };
+    counts: {
+      open: number;
+      inProgress: number;
+      waitingForCustomer?: number;
+      resolved: number;
+      closed?: number;
+      total?: number;
+    };
   }>('/api/admin/tickets');
 }
 

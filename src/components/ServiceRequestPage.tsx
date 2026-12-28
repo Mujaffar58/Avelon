@@ -218,6 +218,10 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
     service.payNowEnabled ? 'pay_now' : 'consult_first'
   );
   const [extraNote, setExtraNote] = useState('');
+  const [contactFollowUpConsent, setContactFollowUpConsent] = useState(false);
+  const [contactFollowUpChannel, setContactFollowUpChannel] = useState<
+    'whatsapp_manual' | 'phone_manual'
+  >('whatsapp_manual');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -699,6 +703,8 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
           serviceOption: selectedOption?.id || 'default',
           serviceRoute: modeMeta.routeId,
           requestMode: chosenMode,
+          contactFollowUpConsent,
+          contactFollowUpChannel,
           serviceDetails,
         },
         idToken ? { firebaseIdToken: idToken } : undefined
@@ -2168,6 +2174,39 @@ export const ServiceRequestPage: React.FC<ServiceRequestPageProps> = ({
                     {submitError}
                   </div>
                 )}
+
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 space-y-2.5 text-xs">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={contactFollowUpConsent}
+                      onChange={(e) => setContactFollowUpConsent(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded shrink-0 accent-[#8e0f2d]"
+                    />
+                    <span className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                      <strong className="text-slate-900 dark:text-white">Optional:</strong> I agree to receive manual application follow-up from{' '}
+                      <strong>Avelon Services</strong> (you can withdraw consent anytime inside My Applications).
+                    </span>
+                  </label>
+                  {contactFollowUpConsent && (
+                    <div className="pl-6 flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] text-slate-500">Preferred channel:</span>
+                      <select
+                        aria-label="Preferred manual follow-up channel"
+                        value={contactFollowUpChannel}
+                        onChange={(e) =>
+                          setContactFollowUpChannel(
+                            e.target.value as 'whatsapp_manual' | 'phone_manual'
+                          )
+                        }
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-slate-900 dark:text-white"
+                      >
+                        <option value="whatsapp_manual">WhatsApp Business (Manual)</option>
+                        <option value="phone_manual">Phone Call (Manual)</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
 
                 {service.disclaimer && (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-start gap-1.5">

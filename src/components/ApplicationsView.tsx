@@ -33,6 +33,7 @@ import { formatFileSize, formatINR, validateUploadFile } from '../utils/security
 import {
   escalateApplication,
   resubmitApplicationDocument,
+  updateContactConsent,
   uploadEncryptedVaultFile,
 } from '../utils/workflowApi';
 import { downloadAcknowledgementPdf } from '../utils/receiptPdf';
@@ -97,6 +98,42 @@ export function ApplicationsView({
   const [reuploadError, setReuploadError] = useState('');
   const [reuploadSuccess, setReuploadSuccess] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [consentPhoneDrafts, setConsentPhoneDrafts] = useState<Record<string, string>>({});
+  const [consentNotice, setConsentNotice] = useState<Record<string, string>>({});
+
+  const handleToggleContactConsent = async (
+    app: ApplicationRecord,
+    grant: boolean
+  ) => {
+    setBusyId(app.id);
+    setConsentNotice((prev) => ({ ...prev, [app.id]: '' }));
+    const idToken = firebaseUser ? await firebaseUser.getIdToken() : undefined;
+    const phoneInput = (consentPhoneDrafts[app.id] || '').replace(/\D/g, '').slice(-10);
+    const res = await updateContactConsent(
+      app.id,
+      grant
+        ? {
+            granted: true,
+            channel: app.contactConsent?.channel || 'whatsapp_manual',
+            ...(phoneInput.length >= 10 ? { phone: phoneInput } : {}),
+          }
+        : { granted: false },
+      idToken ? { firebaseIdToken: idToken } : undefined
+    );
+    setBusyId(null);
+    if (!res.ok) {
+      setConsentNotice((prev) => ({ ...prev, [app.id]: res.err.error }));
+      return;
+    }
+    onApplicationUpdated(res.data.application);
+    setConsentPhoneDrafts((prev) => ({ ...prev, [app.id]: '' }));
+    setConsentNotice((prev) => ({
+      ...prev,
+      [app.id]: grant
+        ? 'Manual follow-up consent granted for Avelon Services.'
+        : 'Follow-up consent withdrawn. Stored contact number removed.',
+    }));
+  };
 
   const cardSurface =
     cardStyle === 'elevated'
@@ -871,6 +908,71 @@ export function ApplicationsView({
                             </div>
                           </div>
                         )}
+
+                        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="font-semibold text-slate-900 dark:text-white">
+                              Manual Follow-Up Consent · Avelon Services
+                            </p>
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                app.contactConsent?.status === 'granted'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {app.contactConsent?.status === 'granted'
+                                ? 'Opted In'
+                                : app.contactConsent?.status === 'withdrawn'
+                                  ? 'Withdrawn'
+                                  : 'Not Granted'}
+                            </span>
+                          </div>
+                          {app.contactConsent?.status === 'granted' ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] text-slate-600 dark:text-slate-400">
+                                Authorized for manual follow-up only ({app.contactConsent.channel.replace('_', ' ')}). No automated messages.
+                              </span>
+                              <button
+                                type="button"
+                                disabled={busyId === app.id}
+                                onClick={() => void handleToggleContactConsent(app, false)}
+                                className="min-h-[30px] px-3 rounded-full border border-rose-200 dark:border-rose-900 text-[11px] font-semibold text-rose-700 dark:text-rose-400 cursor-pointer disabled:opacity-50"
+                              >
+                                Withdraw Consent
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="tel"
+                                maxLength={14}
+                                value={consentPhoneDrafts[app.id] || ''}
+                                onChange={(e) =>
+                                  setConsentPhoneDrafts((prev) => ({
+                                    ...prev,
+                                    [app.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="10-digit mobile for follow-up"
+                                className="min-h-[32px] w-48 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyId === app.id}
+                                onClick={() => void handleToggleContactConsent(app, true)}
+                                className="min-h-[32px] px-3 rounded-full bg-accent text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Grant Follow-Up Consent
+                              </button>
+                            </div>
+                          )}
+                          {consentNotice[app.id] && (
+                            <p className="text-[11px] text-accent" role="status">
+                              {consentNotice[app.id]}
+                            </p>
+                          )}
+                        </div>
 
                         <CaseThreadPanel applicationId={app.id} />
                       </div>

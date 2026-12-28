@@ -28,6 +28,7 @@ import { formatFileSize, formatINR } from '../utils/security';
 import {
   postInternalNote,
   postPublicRemark,
+  revealApplicationContact,
   saveAdminPanDetails,
   updateWorkflowStatus,
   verifyApplicationPayment,
@@ -113,8 +114,19 @@ export function CaseInspectorDrawer({
     sha256Short?: string;
   } | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [revealPurpose, setRevealPurpose] = useState('Manual application follow-up via Avelon Services');
+  const [revealedContact, setRevealedContact] = useState<{
+    phone: string;
+    channel: string;
+    displayName: string;
+    revealedAt: string;
+  } | null>(null);
+  const [revealError, setRevealError] = useState('');
+  const [revealBusy, setRevealBusy] = useState(false);
 
   useEffect(() => {
+    setRevealedContact(null);
+    setRevealError('');
     if (application) {
       setStatusDraft(application.status);
       setActionDocLabel(
@@ -134,6 +146,29 @@ export function CaseInspectorDrawer({
       setFeedback(null);
     }
   }, [application]);
+
+  const handleRevealContact = async () => {
+    if (!application) return;
+    setRevealBusy(true);
+    setRevealError('');
+    setRevealedContact(null);
+    const res = await revealApplicationContact(
+      application.id,
+      revealPurpose.trim(),
+      roleScope
+    );
+    setRevealBusy(false);
+    if (!res.ok) {
+      setRevealError(res.err.error);
+      return;
+    }
+    setRevealedContact({
+      phone: res.data.phone,
+      channel: res.data.channel,
+      displayName: res.data.deskDisplayName,
+      revealedAt: res.data.consentedAtIso || new Date().toISOString(),
+    });
+  };
 
   const handleStatusSave = async () => {
     if (!application) return;
@@ -1016,6 +1051,102 @@ export function CaseInspectorDrawer({
                   >
                     Save Ref #, Appointment, Remarks &amp; Docs
                   </button>
+                </div>
+              )}
+
+              {/* Audited Manual Follow-Up Contact Reveal (Avelon Services) */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-accent" />
+                    Manual Follow-Up Contact · Avelon Services
+                  </p>
+                  <span
+                    className={`text-[10px] font-semibold uppercase tracking-wide ${
+                      application.contactConsent?.status === 'granted'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    Consent: {application.contactConsent?.status || 'none'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Every contact reveal is audit-logged. Numbers are never stored in browser storage, URLs, or logs. Manual WhatsApp Business follow-up only (no automated messaging).
+                </p>
+                {application.contactConsent?.status === 'granted' && application.hasRevealableContact ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="text"
+                        value={revealPurpose}
+                        onChange={(e) => setRevealPurpose(e.target.value)}
+                        placeholder="Reason for revealing contact"
+                        maxLength={200}
+                        className="flex-1 min-w-[180px] min-h-[34px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={revealBusy || !isServerAuthed || revealPurpose.trim().length < 5}
+                        onClick={() => void handleRevealContact()}
+                        className="min-h-[34px] px-3.5 rounded-lg bg-accent text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {revealBusy ? 'Verifying…' : 'Reveal Contact'}
+                      </button>
+                    </div>
+                    {revealError && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400" role="alert">
+                        {revealError}
+                      </p>
+                    )}
+                    {revealedContact && (
+                      <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 p-3 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            Authorized for {revealedContact.displayName} ({revealedContact.channel.replace('_', ' ')})
+                          </p>
+                          <p className="font-mono text-sm font-bold text-slate-900 dark:text-white select-all">
+                            +91 {revealedContact.phone}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setRevealedContact(null)}
+                          className="min-h-[28px] px-2.5 rounded-md border border-emerald-300 dark:border-emerald-800 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 cursor-pointer"
+                        >
+                          Hide
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500 italic">
+                    Customer has not opted in or no encrypted contact number is stored for reveal.
+                  </p>
+                )}
+              </div>
+
+              {/* Assignment History */}
+              {Array.isArray(application.assignmentHistory) && application.assignmentHistory.length > 0 && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 text-xs">
+                  <p className="font-semibold text-slate-900 dark:text-white">
+                    Assignment History ({application.assignmentHistory.length})
+                  </p>
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {application.assignmentHistory.map((h) => (
+                      <div
+                        key={h.id}
+                        className="flex flex-wrap items-center justify-between gap-2 text-[11px] border-b last:border-b-0 border-slate-100 dark:border-slate-800 pb-1.5 last:pb-0"
+                      >
+                        <span className="text-slate-700 dark:text-slate-300">
+                          <strong className="uppercase">{h.action}</strong>: {h.previousAssignedTo || 'Unassigned'} → <strong>{h.assignedTo}</strong>
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {h.assignedByLabel} · {new Date(h.atIso).toLocaleDateString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 

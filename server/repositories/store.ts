@@ -4,6 +4,7 @@ import type {
   AuditAction,
   AuditEvent,
   EncryptedVaultFile,
+  PasswordResetTokenRecord,
   PaymentTransaction,
   ServerAppMessage,
   ServerApplication,
@@ -54,6 +55,7 @@ export const paymentTransactionsStore = new Map<string, PaymentTransaction>(); /
 export const processedWebhookPayments = new Set<string>();
 export const auditLogStore: AuditEvent[] = [];
 export const deletionTombstonesStore: DeletionTombstone[] = [];
+export const passwordResetTokensStore = new Map<string, PasswordResetTokenRecord>();
 
 export const runtimeState: PersistedRuntimeState = {
   claimedAdminPasskeyHash: null,
@@ -85,6 +87,8 @@ function serializeNotification(n: ServerNotification): PersistedNotification {
     message: n.message,
     targetScreen: n.targetScreen,
     timestamp: n.timestamp,
+    createdAtMs: n.createdAtMs,
+    createdAtIso: n.createdAtIso,
     readBy: Array.from(n.readBy),
   };
 }
@@ -192,6 +196,34 @@ export function markRecordDeleted(
   return tombstone;
 }
 
+export function isApplicationDeleted(appId: string): boolean {
+  return deletionTombstonesStore.some(
+    (tb) => tb.collectionPath === 'applications' && tb.docId === appId
+  );
+}
+
+export function getDeletedApplicationIds(): string[] {
+  const seen = new Set<string>();
+  for (const tb of deletionTombstonesStore) {
+    if (tb.collectionPath === 'applications' && tb.docId) {
+      seen.add(tb.docId);
+    }
+  }
+  return Array.from(seen);
+}
+
+export function revokeAllSessionsForUser(userId: string): number {
+  let count = 0;
+  for (const s of sessionsStore.values()) {
+    if (s.userId === userId && !s.revoked) {
+      s.revoked = true;
+      markSessionDirty(s);
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function getPendingMutationCount(): number {
   return pendingMutations.size;
 }
@@ -260,6 +292,8 @@ export function applySnapshot(snapshot: PersistedStateSnapshot): void {
       message: n.message,
       targetScreen: n.targetScreen,
       timestamp: n.timestamp,
+      createdAtMs: n.createdAtMs,
+      createdAtIso: n.createdAtIso,
       readBy: new Set<string>(Array.isArray(n.readBy) ? n.readBy : []),
     });
   }
@@ -464,10 +498,13 @@ export function logAudit(entry: {
   targetSummary: string;
   outcome: AuditEvent['outcome'];
 }): AuditEvent {
+  const now = new Date();
   const event: AuditEvent = {
     id: generateRefId('AUD', 4),
     ...entry,
-    timestamp: formatTimeAgo(new Date()),
+    timestamp: formatTimeAgo(now),
+    createdAtMs: now.getTime(),
+    createdAtIso: now.toISOString(),
   };
   auditLogStore.unshift(event);
   if (auditLogStore.length > 500) {
@@ -508,10 +545,13 @@ export async function logAuditAsync(entry: {
 export function pushNotification(
   input: Omit<ServerNotification, 'id' | 'timestamp' | 'readBy'>
 ): ServerNotification {
+  const now = new Date();
   const item: ServerNotification = {
     ...input,
     id: `NTF-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
-    timestamp: formatTimeAgo(new Date()),
+    timestamp: formatTimeAgo(now),
+    createdAtMs: now.getTime(),
+    createdAtIso: now.toISOString(),
     readBy: new Set<string>(),
   };
   notificationsStore.unshift(item);

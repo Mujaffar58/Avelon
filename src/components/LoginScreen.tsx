@@ -16,10 +16,13 @@ import { useFirebase } from '../context/FirebaseProvider';
 import { AuthUser, PartnerDetails, UserRole } from '../types/avelon';
 import {
   applyAsPartner,
+  cancelAccountDeletion,
+  confirmBackendPasswordReset,
   evaluatePasswordStrength,
   loginWithPassword,
   logoutSession,
   registerCustomer,
+  requestBackendPasswordReset,
 } from '../utils/authApi';
 import { MpinLockOverlay } from './MpinLockOverlay';
 import { AVELON_EASE, AVELON_SPRING } from './motion/AvelonMotion';
@@ -66,6 +69,10 @@ export function LoginScreen({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [resetNotice, setResetNotice] = useState('');
+  const [showTokenReset, setShowTokenReset] = useState(false);
+  const [resetTokenInput, setResetTokenInput] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [deletionPendingCancel, setDeletionPendingCancel] = useState(false);
   const [lockSeconds, setLockSeconds] = useState(0);
   const {
     signInWithGoogle,
@@ -91,21 +98,58 @@ export function LoginScreen({
   const resetMessages = () => {
     setError('');
     setResetNotice('');
+    setDeletionPendingCancel(false);
     setPassword('');
     clearAuthError();
   };
 
   const handlePasswordReset = async () => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setError('Enter your email address above first.');
+      return;
+    }
     setError('');
     setResetNotice('');
     setBusy(true);
-    const res = await sendPasswordReset(email);
+    await Promise.allSettled([
+      sendPasswordReset(cleanEmail),
+      requestBackendPasswordReset(cleanEmail),
+    ]);
     setBusy(false);
-    if (res.ok) {
-      setResetNotice('Password reset link sent to your email address.');
-    } else {
-      setError(res.error);
+    setResetNotice(
+      'If an eligible account matches that email address, password reset instructions have been prepared.'
+    );
+  };
+
+  const handleConfirmTokenReset = async () => {
+    setError('');
+    setResetNotice('');
+    setBusy(true);
+    const res = await confirmBackendPasswordReset(resetTokenInput.trim(), resetNewPassword);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.err.error);
+      return;
     }
+    setResetTokenInput('');
+    setResetNewPassword('');
+    setShowTokenReset(false);
+    setResetNotice(res.data.message);
+  };
+
+  const handleCancelPendingDeletion = async () => {
+    setError('');
+    setResetNotice('');
+    setBusy(true);
+    const res = await cancelAccountDeletion({ email: email.trim(), password });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.err.error);
+      return;
+    }
+    setDeletionPendingCancel(false);
+    onAuthSuccess(res.data.user);
   };
 
   const switchPortal = (next: PortalTab) => {
@@ -145,6 +189,12 @@ export function LoginScreen({
     const res = await loginWithPassword(email, password);
     setBusy(false);
     if (!res.ok) {
+      if (
+        res.err.status === 403 &&
+        res.err.error.toLowerCase().includes('deletion')
+      ) {
+        setDeletionPendingCancel(true);
+      }
       if (
         fbRes.code === 'auth/operation-not-allowed' ||
         fbRes.code === 'auth/too-many-requests'
@@ -533,9 +583,21 @@ export function LoginScreen({
                       </p>
                     )}
                     {visibleError && lockSeconds <= 0 && (
-                      <p className="text-xs font-medium text-rose-600 dark:text-rose-400" role="alert">
-                        {visibleError}
-                      </p>
+                      <div className="space-y-2">
+                        <p className="text-xs font-medium text-rose-600 dark:text-rose-400" role="alert">
+                          {visibleError}
+                        </p>
+                        {deletionPendingCancel && (
+                          <button
+                            type="button"
+                            disabled={busy || !email.trim() || !password}
+                            onClick={() => void handleCancelPendingDeletion()}
+                            className="min-h-[36px] px-4 rounded-full border border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-xs font-semibold text-amber-900 dark:text-amber-200 cursor-pointer disabled:opacity-50"
+                          >
+                            Cancel Deletion Request &amp; Sign In
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     <motion.button
@@ -548,7 +610,14 @@ export function LoginScreen({
                       <ArrowRight className="w-4 h-4" />
                     </motion.button>
 
-                    <div className="text-center pt-1">
+                    <div className="flex flex-col items-center gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowTokenReset((v) => !v)}
+                        className="text-[11px] font-medium text-slate-500 hover:text-accent cursor-pointer"
+                      >
+                        {showTokenReset ? 'Hide reset token form' : 'Have a password reset token?'}
+                      </button>
                       <button
                         type="button"
                         onClick={() => switchCustomerMode('register')}
@@ -557,6 +626,33 @@ export function LoginScreen({
                         New to Avelon? Register an account →
                       </button>
                     </div>
+
+                    {showTokenReset && (
+                      <div className="rounded-xl border avelon-border p-3 space-y-2 text-xs">
+                        <input
+                          type="text"
+                          value={resetTokenInput}
+                          onChange={(e) => setResetTokenInput(e.target.value)}
+                          placeholder="Paste reset token"
+                          className="w-full min-h-[38px] px-3 rounded-lg border avelon-border bg-white dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
+                        />
+                        <input
+                          type="password"
+                          value={resetNewPassword}
+                          onChange={(e) => setResetNewPassword(e.target.value)}
+                          placeholder="New password (min 8 characters)"
+                          className="w-full min-h-[38px] px-3 rounded-lg border avelon-border bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy || resetTokenInput.trim().length < 20 || resetNewPassword.length < 8}
+                          onClick={() => void handleConfirmTokenReset()}
+                          className="w-full min-h-[36px] rounded-lg bg-accent text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          Update Password
+                        </button>
+                      </div>
+                    )}
                   </motion.form>
                 )}
 

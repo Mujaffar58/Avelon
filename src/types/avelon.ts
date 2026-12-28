@@ -270,6 +270,9 @@ export interface ApplicationRecord {
   assignedTo: string;
   assignedTeamType: string;
   assignedPartnerUserId?: string;
+  assignmentHistory?: AssignmentHistoryEntry[];
+  contactConsent?: ContactFollowUpConsent;
+  hasRevealableContact?: boolean;
   actionRequiredDocLabel?: string;
   escalated?: boolean;
   escalatedAt?: string;
@@ -279,6 +282,9 @@ export interface ApplicationRecord {
   submittedAt: string;
   updatedAt: string;
   createdAtIso?: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  docVersion?: number;
   slaTargetHours?: number;
   slaState?: SlaState;
   ageHours?: number;
@@ -355,19 +361,74 @@ export type SupportTicketCategory =
   | 'Account'
   | 'Other';
 
-export type SupportTicketStatus = 'Open' | 'In Progress' | 'Resolved';
+export type SupportTicketStatus =
+  | 'Open'
+  | 'In Progress'
+  | 'Waiting for Customer'
+  | 'Resolved'
+  | 'Closed';
+
+export interface SupportTicketMessageAttachment {
+  label: string;
+  fileName: string;
+  vaultFileId?: string;
+}
+
+export interface SupportTicketMessage {
+  id: string;
+  ticketId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'customer' | 'admin' | 'staff';
+  visibility: 'public' | 'internal';
+  body: string;
+  attachments?: SupportTicketMessageAttachment[];
+  createdAt: string;
+  createdAtMs: number;
+}
 
 export interface SupportTicket {
   id: string;
   ownerId: string;
+  ownerName?: string;
+  ownerEmail?: string;
   subject: string;
   category: SupportTicketCategory;
   relatedAppId?: string;
   message: string;
   status: SupportTicketStatus;
   adminReply?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
+  messages?: SupportTicketMessage[];
   createdAt: string;
   updatedAt: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export interface ContactFollowUpConsent {
+  granted: boolean;
+  status: 'granted' | 'withdrawn' | 'not_asked';
+  purpose: string;
+  channel: 'whatsapp_manual' | 'phone_manual';
+  consentedAtIso?: string;
+  withdrawnAtIso?: string;
+  source: string;
+}
+
+export interface AssignmentHistoryEntry {
+  id: string;
+  action: 'assigned' | 'reassigned' | 'unassigned';
+  assignedTo: string;
+  assignedTeamType: string;
+  partnerUserId?: string;
+  previousAssignedTo: string;
+  previousPartnerUserId?: string;
+  assignedById: string;
+  assignedByLabel: string;
+  timestamp: string;
+  atIso: string;
 }
 
 export interface PaymentGatewayConfig {
@@ -538,12 +599,24 @@ export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
 
 export type AutoLockMinutes = 0 | 1 | 5 | 15;
 
+export type AccountDeletionLifecycleState =
+  | 'none'
+  | 'deletion_requested'
+  | 'pending_retention'
+  | 'eligible'
+  | 'processing'
+  | 'completed'
+  | 'blocked_retention';
+
 export interface ConsentRecord {
   policyVersion: string;
   purposes: string[];
   acceptedAt: string;
   deletionRequestedAt?: string;
   deletionReason?: string;
+  deletionState?: AccountDeletionLifecycleState;
+  deletionCancelledAt?: string;
+  deletionRetentionDays?: number;
 }
 
 export interface PartnerDetails {
@@ -611,7 +684,17 @@ export type AuditActionType =
   | 'razorpay_payment_verified'
   | 'data_exported'
   | 'deletion_requested'
-  | 'deletion_cancelled';
+  | 'deletion_cancelled'
+  | 'contact_revealed'
+  | 'contact_reveal_denied'
+  | 'contact_consent_updated'
+  | 'password_reset_requested'
+  | 'password_reset_completed'
+  | 'password_reset_failed'
+  | 'ticket_message_added'
+  | 'ticket_internal_note_added'
+  | 'ticket_assigned'
+  | 'app_unassigned';
 
 export interface SecurityAuditEvent {
   id: string;
