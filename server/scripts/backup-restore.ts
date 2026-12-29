@@ -4,7 +4,11 @@ import path from 'path';
 import {
   CURRENT_JOURNAL_SCHEMA_VERSION,
   clearJournalInitFailed,
+  fsyncParentDirectory,
+  markJournalInitFailed,
   migrateLocalJournalFile,
+  setJournalOperationInProgress,
+  validateSentinelFileNonDestructive,
   writeJournalSentinelAtomic,
   type PersistedStateSnapshot,
 } from '../repositories/persistence.js';
@@ -58,12 +62,124 @@ function ensureDir(dir: string): void {
   }
 }
 
+function fsyncDirBestCheck(dirPath: string): void {
+  fsyncParentDirectory(dirPath);
+}
+
 function copyFileAtomicSecure(src: string, dest: string): void {
-  ensureDir(path.dirname(dest));
-  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  const destDir = path.dirname(path.resolve(dest));
+  ensureDir(destDir);
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const tmp = `${dest}.${process.pid}.${Date.now()}.${nonce}.tmp`;
   const data = fs.readFileSync(src);
-  fs.writeFileSync(tmp, data, { mode: 0o600 });
-  fs.renameSync(tmp, dest);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, dest);
+    fsyncDirBestCheck(destDir);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export interface RestoreBackupOptions {
+  allowSecurityRollback?: boolean;
+  allowOverwriteInvalidSentinel?: boolean;
+}
+
+function assertNoSecurityRollback(
+  existing: PersistedStateSnapshot,
+  candidate: PersistedStateSnapshot,
+  allowSecurityRollback: boolean
+): void {
+  if (allowSecurityRollback) return;
+  const reasons: string[] = [];
+
+  const candidateUsersById = new Map((candidate.users || []).map((u) => [u.id, u]));
+  for (const existingUser of existing.users || []) {
+    const candidateUser = candidateUsersById.get(existingUser.id);
+    const existingVer =
+      typeof existingUser.authSecurityVersion === 'number' &&
+      Number.isFinite(existingUser.authSecurityVersion)
+        ? Math.floor(existingUser.authSecurityVersion)
+        : 0;
+    if (existingVer > 0) {
+      const candidateVer =
+        candidateUser &&
+        typeof candidateUser.authSecurityVersion === 'number' &&
+        Number.isFinite(candidateUser.authSecurityVersion)
+          ? Math.floor(candidateUser.authSecurityVersion)
+          : 0;
+      if (candidateVer < existingVer) {
+        reasons.push(
+          `authSecurityVersion downgrade detected for user ${existingUser.id} (${existingVer} -> ${candidateVer})`
+        );
+      }
+    }
+    if (
+      (existingUser.status === 'deletion_requested' || existingUser.status === 'disabled') &&
+      (!candidateUser || candidateUser.status !== existingUser.status)
+    ) {
+      reasons.push(
+        `restricted account status rollback detected for user ${existingUser.id} (${existingUser.status})`
+      );
+    }
+  }
+
+  const candidateSessionsById = new Map((candidate.sessions || []).map((s) => [s.id, s]));
+  for (const existingSession of existing.sessions || []) {
+    if (!existingSession.revoked) continue;
+    const candidateSession = candidateSessionsById.get(existingSession.id);
+    if (candidateSession && !candidateSession.revoked) {
+      reasons.push(`revoked session rollback detected for session ${existingSession.id}`);
+    }
+  }
+
+  const candidateRestrictionsByUid = new Map(
+    (candidate.accountRestrictions || []).map((r) => [r.uid, r])
+  );
+  for (const existingRestriction of existing.accountRestrictions || []) {
+    if (!existingRestriction?.uid) continue;
+    const candidateRestriction = candidateRestrictionsByUid.get(existingRestriction.uid);
+    if (!candidateRestriction || candidateRestriction.status !== existingRestriction.status) {
+      reasons.push(
+        `account restriction rollback detected for user ${existingRestriction.uid} (${existingRestriction.status})`
+      );
+    }
+  }
+
+  const candidateTombstoneKeys = new Set(
+    (candidate.deletionTombstones || [])
+      .filter((tb) => tb.collectionPath === 'users')
+      .map((tb) => tb.docId)
+  );
+  for (const existingTb of existing.deletionTombstones || []) {
+    if (existingTb.collectionPath === 'users' && !candidateTombstoneKeys.has(existingTb.docId)) {
+      reasons.push(`user deletion tombstone rollback detected for user ${existingTb.docId}`);
+    }
+  }
+
+  if (reasons.length > 0) {
+    throw new Error(
+      `Security rollback blocked during restore (${reasons.join('; ')}). Pass allowSecurityRollback=true only after explicit operator review.`
+    );
+  }
 }
 
 /**
@@ -249,28 +365,101 @@ export function verifyBackupBundle(backupDir: string): {
 }
 
 /**
- * Restores a verified backup bundle into targetDataDir (fails closed if verification fails).
+ * Restores a verified backup bundle into targetDataDir (fails closed if verification fails,
+ * if a security rollback would occur without explicit override, or if mandatory sentinel
+ * persistence/verification fails).
  */
-export function restoreBackupBundle(backupDir: string, targetDataDir: string): BackupManifest {
+export function restoreBackupBundle(
+  backupDir: string,
+  targetDataDir: string,
+  options?: RestoreBackupOptions
+): BackupManifest {
   const verification = verifyBackupBundle(backupDir);
   if (!verification.ok) {
     throw new Error(`Backup verification failed: ${verification.errors.join('; ')}`);
   }
-  ensureDir(targetDataDir);
-  for (const entry of verification.manifest.files) {
-    const src = path.resolve(backupDir, entry.relativePath);
-    const dest = path.resolve(targetDataDir, entry.relativePath);
-    if (!dest.startsWith(path.resolve(targetDataDir) + path.sep)) {
-      throw new Error(`Refusing unsafe restore path: ${entry.relativePath}`);
-    }
-    copyFileAtomicSecure(src, dest);
-  }
+
   const restoredStatePath = path.resolve(targetDataDir, STATE_FILE);
-  if (fs.existsSync(restoredStatePath)) {
-    clearJournalInitFailed(restoredStatePath);
-    writeJournalSentinelAtomic(restoredStatePath, { restoredFromBackup: true });
+  const backupStatePath = path.resolve(backupDir, STATE_FILE);
+  let candidateSchemaVersion = verification.manifest.journalSchemaVersion || CURRENT_JOURNAL_SCHEMA_VERSION;
+  let candidateIntegritySha256 = verification.manifest.journalChecksumSha256;
+  let candidateSnapshot: PersistedStateSnapshot | null = null;
+
+  if (fs.existsSync(backupStatePath)) {
+    const parsedCandidate = JSON.parse(fs.readFileSync(backupStatePath, 'utf8')) as {
+      schemaVersion?: number;
+      integritySha256?: string;
+      state?: PersistedStateSnapshot;
+    };
+    if (!parsedCandidate.state) {
+      throw new Error('Backup journal envelope missing state payload.');
+    }
+    candidateSnapshot = parsedCandidate.state;
+    candidateSchemaVersion = parsedCandidate.schemaVersion ?? candidateSchemaVersion;
+    candidateIntegritySha256 =
+      parsedCandidate.integritySha256 || sha256Json(parsedCandidate.state);
   }
-  return verification.manifest;
+
+  // If a readable existing journal is present, block silent security rollbacks unless explicitly approved.
+  if (candidateSnapshot && fs.existsSync(restoredStatePath)) {
+    try {
+      const existingRaw = JSON.parse(fs.readFileSync(restoredStatePath, 'utf8')) as {
+        state?: PersistedStateSnapshot;
+      };
+      if (existingRaw?.state) {
+        assertNoSecurityRollback(
+          existingRaw.state,
+          candidateSnapshot,
+          Boolean(options?.allowSecurityRollback)
+        );
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Security rollback blocked')) {
+        throw err;
+      }
+      // Existing journal is corrupt/unreadable — restoring from verified backup is the intended recovery path.
+    }
+  }
+
+  setJournalOperationInProgress(restoredStatePath, 'RECOVERY_IN_PROGRESS');
+  try {
+    ensureDir(targetDataDir);
+    for (const entry of verification.manifest.files) {
+      const src = path.resolve(backupDir, entry.relativePath);
+      const dest = path.resolve(targetDataDir, entry.relativePath);
+      if (!dest.startsWith(path.resolve(targetDataDir) + path.sep)) {
+        throw new Error(`Refusing unsafe restore path: ${entry.relativePath}`);
+      }
+      copyFileAtomicSecure(src, dest);
+    }
+
+    if (fs.existsSync(restoredStatePath)) {
+      const sentinel = writeJournalSentinelAtomic(restoredStatePath, {
+        restoredFromBackup: true,
+        journalSchemaVersion: candidateSchemaVersion,
+        integritySha256: candidateIntegritySha256,
+        allowOverwriteInvalidSentinel: options?.allowOverwriteInvalidSentinel ?? true,
+      });
+      const sentinelCheck = validateSentinelFileNonDestructive(
+        `${restoredStatePath}.initialized`,
+        path.basename(restoredStatePath),
+        candidateIntegritySha256
+      );
+      if (!sentinelCheck.valid || !sentinel.restoredFromBackupAtIso) {
+        throw new Error('Post-restore sentinel verification failed.');
+      }
+      clearJournalInitFailed(restoredStatePath);
+    }
+    setJournalOperationInProgress(restoredStatePath, null);
+    return verification.manifest;
+  } catch (err) {
+    setJournalOperationInProgress(restoredStatePath, null);
+    markJournalInitFailed(
+      err instanceof Error ? err.message : String(err),
+      restoredStatePath
+    );
+    throw err;
+  }
 }
 
 // --- CLI Entry Point ---
@@ -295,7 +484,8 @@ if (isMain) {
       console.log(JSON.stringify(result, null, 2));
       if (!result.ok) process.exit(1);
     } else if (command === 'restore') {
-      const manifest = restoreBackupBundle(backupDir, dataDir);
+      const allowSecurityRollback = process.argv.includes('--allow-security-rollback');
+      const manifest = restoreBackupBundle(backupDir, dataDir, { allowSecurityRollback });
       console.log(JSON.stringify({ ok: true, command: 'restore', recordCounts: manifest.recordCounts }, null, 2));
     } else if (command === 'migrate-v1-to-v2') {
       const stateFile = path.join(dataDir, STATE_FILE);

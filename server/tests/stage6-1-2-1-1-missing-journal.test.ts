@@ -311,7 +311,7 @@ async function run() {
       resetJournalLifecycleStateForTest();
       await initializePersistence();
 
-      assert.equal(getJournalLifecycleState(firstPath).state, 'never_initialized');
+      assert.equal(getJournalLifecycleState(firstPath).state, 'NEVER_INITIALIZED');
       const h0 = await httpReq(baseUrl, 'GET', '/api/health');
       assert.equal(h0.status, 200);
       const r0 = await httpReq(baseUrl, 'GET', '/api/ready');
@@ -330,7 +330,7 @@ async function run() {
       assert.ok(token.length > 20);
       assert.ok(fs.existsSync(firstPath), 'Journal file should be created on first legitimate write');
       assert.ok(fs.existsSync(getJournalSentinelPath(firstPath)), 'Durable .initialized sentinel must be written');
-      assert.equal(getJournalLifecycleState(firstPath).state, 'journal_present_valid');
+      assert.equal(getJournalLifecycleState(firstPath).state, 'INITIALIZED');
 
       const sentinel = JSON.parse(fs.readFileSync(getJournalSentinelPath(firstPath), 'utf8'));
       assert.equal(sentinel.schemaVersion, 1);
@@ -399,7 +399,7 @@ async function run() {
 
       // Delete the authoritative journal file (sentinel stays on disk!)
       fs.unlinkSync(stateFile);
-      assert.equal(getJournalLifecycleState(stateFile).state, 'journal_missing_after_init');
+      assert.equal(getJournalLifecycleState(stateFile).state, 'JOURNAL_MISSING_AFTER_INITIALIZATION');
 
       // Opaque bearer token -> 503
       assert.equal((await httpReq(baseUrl, 'GET', '/api/auth/me', undefined, { Authorization: `Bearer ${rawToken}` })).status, 503);
@@ -473,7 +473,7 @@ async function run() {
       assert.equal(readyRes.json.ready, false);
       assert.equal(
         (readyRes.json.checks as Record<string, unknown>).journalState,
-        'journal_missing_after_init'
+        'JOURNAL_MISSING_AFTER_INITIALIZATION'
       );
 
       // Journal MUST NOT have been silently recreated!
@@ -651,7 +651,7 @@ async function run() {
       const line = out.split('\n').find((l) => l.startsWith('CHILD_RESULT='));
       assert.ok(line, `Expected CHILD_RESULT in subprocess output, got: ${out}`);
       const parsed = JSON.parse(line.replace('CHILD_RESULT=', ''));
-      assert.equal(parsed.lifecycle, 'journal_missing_after_init');
+      assert.equal(parsed.lifecycle, 'JOURNAL_MISSING_AFTER_INITIALIZATION');
       assert.equal(parsed.journalRecreated, false, 'Restart MUST NOT recreate an empty journal');
       assert.equal(parsed.healthStatus, 503);
       assert.equal(parsed.readyStatus, 503);
@@ -685,7 +685,7 @@ async function run() {
       fs.writeFileSync(stateFile, corruptPayload, { mode: 0o600 });
 
       await initializePersistence();
-      assert.equal(getJournalLifecycleState(stateFile).state, 'journal_corrupt');
+      assert.equal(getJournalLifecycleState(stateFile).state, 'JOURNAL_CORRUPT');
       assert.equal(fs.readFileSync(stateFile, 'utf8'), corruptPayload, 'Original corrupt file must remain untouched');
 
       assert.equal((await httpReq(baseUrl, 'GET', '/api/auth/me', undefined, { Authorization: `Bearer ${token}` })).status, 503);
@@ -773,7 +773,7 @@ async function run() {
       assert.ok(sentinel.restoredFromBackupAtIso, 'Restore must stamp sentinel with restoredFromBackupAtIso');
 
       await initializePersistence();
-      assert.equal(getJournalLifecycleState(stateFile).state, 'journal_present_valid');
+      assert.equal(getJournalLifecycleState(stateFile).state, 'INITIALIZED');
       assert.equal((await httpReq(baseUrl, 'GET', '/api/health')).status, 200);
       assert.equal((await httpReq(baseUrl, 'GET', '/api/ready')).status, 200);
 

@@ -362,31 +362,74 @@ export function recordPersistenceCommitFailure(err: unknown): void {
 
 function redactPersistenceError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  // Strip any bearer tokens, private keys, or full absolute paths from diagnostic logs
+  // Strip any bearer tokens, private keys, email addresses, or full absolute paths from diagnostic logs
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/-----BEGIN[^-]+-----/g, '[KEY_REDACTED]')
-    .replace(/\/[^\s:]+\.json/g, '[FILE_PATH]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[EMAIL_REDACTED]')
+    .replace(/[A-Za-z]:\\[^\s:'"]+/g, '[FILE_PATH]')
+    .replace(/\/[^\s:'"]+\.(json|initialized|tmp|lock)/gi, '[FILE_PATH]')
+    .replace(/\/(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._-]+/g, '[FILE_PATH]')
     .slice(0, 280);
 }
 
 export type JournalLifecycleState =
-  | 'never_initialized'
-  | 'journal_present_valid'
-  | 'journal_missing_after_init'
-  | 'journal_corrupt'
-  | 'init_failed';
+  | 'NEVER_INITIALIZED'
+  | 'INITIALIZATION_IN_PROGRESS'
+  | 'INITIALIZED'
+  | 'INITIALIZATION_FAILED'
+  | 'JOURNAL_MISSING_AFTER_INITIALIZATION'
+  | 'JOURNAL_CORRUPT'
+  | 'SENTINEL_WRITE_FAILED'
+  | 'RECOVERY_IN_PROGRESS';
 
 export interface JournalInitializationSentinel {
   schemaVersion: 1;
+  journalSchemaVersion: number;
   initializedAtIso: string;
   lastJournalSavedAtIso: string;
   journalFileName: string;
+  integritySha256?: string;
   restoredFromBackupAtIso?: string;
+}
+
+export interface SentinelIoFaultHooksForTest {
+  onBeforeTempWrite?: (targetPath: string) => void;
+  onBeforeFileFsync?: (targetPath: string) => void;
+  onBeforeRename?: (targetPath: string) => void;
+  onBeforeDirFsync?: (dirPath: string) => void;
+  onAfterSentinelRenameBeforeVerify?: (sentinelPath: string) => void;
+}
+
+let testIoFaultHooks: SentinelIoFaultHooksForTest | null = null;
+
+function isTestFaultHooksAllowed(): boolean {
+  return process.env.NODE_ENV === 'test' || process.env.AVELON_ALLOW_TEST_FAULTS === '1';
+}
+
+export function setPersistenceIoFaultHooksForTest(hooks: SentinelIoFaultHooksForTest | null): void {
+  if (hooks !== null && !isTestFaultHooksAllowed()) {
+    throw new Error('Persistence I/O fault hooks are strictly disabled outside test environments.');
+  }
+  testIoFaultHooks = hooks;
+}
+
+function getActiveFaultHooks(): SentinelIoFaultHooksForTest | null {
+  return isTestFaultHooksAllowed() ? testIoFaultHooks : null;
 }
 
 const initializedJournalPaths = new Set<string>();
 const initFailedJournalPaths = new Map<string, string>();
+const sentinelWriteFailedJournalPaths = new Map<string, string>();
+const journalCorruptPaths = new Map<string, string>();
+const journalOperationStateMap = new Map<
+  string,
+  'INITIALIZATION_IN_PROGRESS' | 'RECOVERY_IN_PROGRESS'
+>();
+
+const STALE_TEMP_FILE_MS = 60_000;
+const SENTINEL_LOCK_STALE_MS = 15_000;
+const SENTINEL_LOCK_WAIT_MS = 5_000;
 
 export function getJournalFilePath(): string {
   return (process.env.AVELON_STATE_PATH || '').trim() || STATE_JOURNAL_FILE_PATH;
@@ -396,19 +439,54 @@ export function getJournalSentinelPath(filePath = getJournalFilePath()): string 
   return `${path.resolve(filePath)}.initialized`;
 }
 
+export function getJournalSentinelLockPath(filePath = getJournalFilePath()): string {
+  return `${getJournalSentinelPath(filePath)}.lock`;
+}
+
 export function markJournalInitialized(filePath = getJournalFilePath()): void {
   const resolved = path.resolve(filePath);
   initializedJournalPaths.add(resolved);
   initFailedJournalPaths.delete(resolved);
+  sentinelWriteFailedJournalPaths.delete(resolved);
+  journalCorruptPaths.delete(resolved);
+  journalOperationStateMap.delete(resolved);
 }
 
 export function markJournalInitFailed(reason: string, filePath = getJournalFilePath()): void {
   const resolved = path.resolve(filePath);
   initFailedJournalPaths.set(resolved, redactPersistenceError(reason));
+  journalOperationStateMap.delete(resolved);
 }
 
 export function clearJournalInitFailed(filePath = getJournalFilePath()): void {
-  initFailedJournalPaths.delete(path.resolve(filePath));
+  const resolved = path.resolve(filePath);
+  initFailedJournalPaths.delete(resolved);
+  sentinelWriteFailedJournalPaths.delete(resolved);
+  journalCorruptPaths.delete(resolved);
+}
+
+export function markSentinelWriteFailed(reason: string, filePath = getJournalFilePath()): void {
+  const resolved = path.resolve(filePath);
+  sentinelWriteFailedJournalPaths.set(resolved, redactPersistenceError(reason));
+  journalOperationStateMap.delete(resolved);
+}
+
+export function markJournalCorruptState(reason: string, filePath = getJournalFilePath()): void {
+  const resolved = path.resolve(filePath);
+  journalCorruptPaths.set(resolved, redactPersistenceError(reason));
+  journalOperationStateMap.delete(resolved);
+}
+
+export function setJournalOperationInProgress(
+  filePath: string,
+  op: 'INITIALIZATION_IN_PROGRESS' | 'RECOVERY_IN_PROGRESS' | null
+): void {
+  const resolved = path.resolve(filePath);
+  if (op === null) {
+    journalOperationStateMap.delete(resolved);
+    return;
+  }
+  journalOperationStateMap.set(resolved, op);
 }
 
 export function resetJournalLifecycleStateForTest(filePath?: string): void {
@@ -416,10 +494,17 @@ export function resetJournalLifecycleStateForTest(filePath?: string): void {
     const resolved = path.resolve(filePath);
     initializedJournalPaths.delete(resolved);
     initFailedJournalPaths.delete(resolved);
+    sentinelWriteFailedJournalPaths.delete(resolved);
+    journalCorruptPaths.delete(resolved);
+    journalOperationStateMap.delete(resolved);
     return;
   }
   initializedJournalPaths.clear();
   initFailedJournalPaths.clear();
+  sentinelWriteFailedJournalPaths.clear();
+  journalCorruptPaths.clear();
+  journalOperationStateMap.clear();
+  testIoFaultHooks = null;
 }
 
 export function resetPersistenceHealthAfterHydration(): void {
@@ -428,40 +513,287 @@ export function resetPersistenceHealthAfterHydration(): void {
   persistenceMetrics.lastError = null;
 }
 
-export function writeJournalSentinelAtomic(
-  filePath = getJournalFilePath(),
-  options?: { restoredFromBackup?: boolean }
-): void {
-  const resolved = path.resolve(filePath);
-  const sentinelPath = getJournalSentinelPath(resolved);
-  const nowIso = new Date().toISOString();
-  let initializedAtIso = nowIso;
-  if (fs.existsSync(sentinelPath)) {
-    try {
-      const existing = JSON.parse(
-        fs.readFileSync(sentinelPath, 'utf8')
-      ) as Partial<JournalInitializationSentinel>;
-      if (typeof existing.initializedAtIso === 'string' && existing.initializedAtIso) {
-        initializedAtIso = existing.initializedAtIso;
+function fsExistsSafe(filePath: string): boolean {
+  try {
+    return fs.existsSync(filePath);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Syncs parent directory entry metadata after an atomic rename on POSIX systems.
+ * On Windows (win32), directory-descriptor fsync is not supported by NTFS/Node;
+ * that platform limitation is documented explicitly in audit reports.
+ */
+export function fsyncParentDirectory(dirPath: string): void {
+  const hooks = getActiveFaultHooks();
+  hooks?.onBeforeDirFsync?.(dirPath);
+  if (process.platform === 'win32') {
+    return;
+  }
+  let dirFd: number | null = null;
+  try {
+    dirFd = fs.openSync(dirPath, 'r');
+    fs.fsyncSync(dirFd);
+  } finally {
+    if (dirFd !== null) {
+      try {
+        fs.closeSync(dirFd);
+      } catch {
+        // ignore close error after fsync outcome is captured
       }
-    } catch {
-      // Replace malformed non-sensitive sentinel safely while retaining current timestamp
     }
   }
-  const payload: JournalInitializationSentinel = {
-    schemaVersion: 1,
-    initializedAtIso,
-    lastJournalSavedAtIso: nowIso,
-    journalFileName: path.basename(resolved),
-    ...(options?.restoredFromBackup ? { restoredFromBackupAtIso: nowIso } : {}),
-  };
-  writeJsonAtomic(sentinelPath, payload);
-  markJournalInitialized(resolved);
+}
+
+function sleepSyncMs(ms: number): void {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // Minimal bounded wait for synchronous sentinel lock contention
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(25, Math.max(1, end - Date.now())));
+  }
+}
+
+export function cleanupStaleTempFilesSafe(targetFilePath: string): number {
+  const resolved = path.resolve(targetFilePath);
+  const dir = path.dirname(resolved);
+  const prefix = `${path.basename(resolved)}.`;
+  let removed = 0;
+  try {
+    if (!fsExistsSafe(dir)) return 0;
+    const now = Date.now();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && now - stat.mtimeMs > STALE_TEMP_FILE_MS) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // Another process may have renamed/removed the temp file
+      }
+    }
+  } catch {
+    // Best-effort stale temp sweep must never hide primary I/O failure
+  }
+  return removed;
+}
+
+function acquireSentinelLockSync(journalFilePath: string): { lockPath: string; fd: number } {
+  const resolved = path.resolve(journalFilePath);
+  ensureDir(path.dirname(resolved) || CATALOGUE_DATA_DIR);
+  const lockPath = getJournalSentinelLockPath(resolved);
+  const deadline = Date.now() + SENTINEL_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, `${process.pid}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`, 'utf8');
+      return { lockPath, fd };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw new PersistenceUnavailableError(
+          `Failed to acquire sentinel lock: ${redactPersistenceError(err)}`
+        );
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > SENTINEL_LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Released concurrently; retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new PersistenceUnavailableError('Timed out waiting for journal sentinel lock.');
+      }
+      sleepSyncMs(15 + Math.floor(Math.random() * 25));
+    }
+  }
+}
+
+function releaseSentinelLockSync(lock: { lockPath: string; fd: number }): void {
+  try {
+    fs.closeSync(lock.fd);
+  } catch {
+    // ignore close error
+  }
+  try {
+    fs.unlinkSync(lock.lockPath);
+  } catch {
+    // ignore unlink error
+  }
+}
+
+export function validateSentinelFileNonDestructive(
+  sentinelPath: string,
+  expectedJournalFileName: string,
+  expectedIntegritySha256?: string
+): {
+  valid: boolean;
+  sentinel: JournalInitializationSentinel | null;
+  error?: string;
+} {
+  try {
+    const raw = fs.readFileSync(sentinelPath, 'utf8');
+    if (!raw.trim()) {
+      return { valid: false, sentinel: null, error: 'Sentinel file is empty' };
+    }
+    const parsed = JSON.parse(raw) as Partial<JournalInitializationSentinel>;
+    if (!parsed || typeof parsed !== 'object') {
+      return { valid: false, sentinel: null, error: 'Sentinel payload is not an object' };
+    }
+    if (parsed.schemaVersion !== 1) {
+      return { valid: false, sentinel: null, error: 'Unexpected sentinel schemaVersion' };
+    }
+    if (
+      parsed.journalSchemaVersion !== undefined &&
+      (typeof parsed.journalSchemaVersion !== 'number' ||
+        !Number.isFinite(parsed.journalSchemaVersion) ||
+        parsed.journalSchemaVersion < 1)
+    ) {
+      return { valid: false, sentinel: null, error: 'Invalid sentinel journalSchemaVersion' };
+    }
+    if (
+      typeof parsed.initializedAtIso !== 'string' ||
+      !Number.isFinite(Date.parse(parsed.initializedAtIso))
+    ) {
+      return { valid: false, sentinel: null, error: 'Invalid sentinel initializedAtIso' };
+    }
+    if (
+      typeof parsed.lastJournalSavedAtIso !== 'string' ||
+      !Number.isFinite(Date.parse(parsed.lastJournalSavedAtIso))
+    ) {
+      return { valid: false, sentinel: null, error: 'Invalid sentinel lastJournalSavedAtIso' };
+    }
+    if (parsed.journalFileName !== expectedJournalFileName) {
+      return { valid: false, sentinel: null, error: 'Sentinel journalFileName mismatch' };
+    }
+    if (
+      expectedIntegritySha256 &&
+      parsed.integritySha256 &&
+      parsed.integritySha256 !== expectedIntegritySha256
+    ) {
+      return { valid: false, sentinel: null, error: 'Sentinel integritySha256 mismatch' };
+    }
+    return { valid: true, sentinel: parsed as JournalInitializationSentinel };
+  } catch (err) {
+    return { valid: false, sentinel: null, error: redactPersistenceError(err) };
+  }
+}
+
+export function writeJournalSentinelAtomic(
+  filePath = getJournalFilePath(),
+  options?: {
+    restoredFromBackup?: boolean;
+    journalSchemaVersion?: number;
+    integritySha256?: string;
+    allowOverwriteInvalidSentinel?: boolean;
+    skipIfValidUnchanged?: boolean;
+  }
+): JournalInitializationSentinel {
+  const resolved = path.resolve(filePath);
+  const sentinelPath = getJournalSentinelPath(resolved);
+  const expectedName = path.basename(resolved);
+  const targetSchemaVersion = options?.journalSchemaVersion ?? CURRENT_JOURNAL_SCHEMA_VERSION;
+  let lock: { lockPath: string; fd: number } | null = null;
+
+  try {
+    lock = acquireSentinelLockSync(resolved);
+    cleanupStaleTempFilesSafe(sentinelPath);
+
+    const nowIso = new Date().toISOString();
+    let initializedAtIso = nowIso;
+    let existingSentinel: JournalInitializationSentinel | null = null;
+
+    if (fsExistsSafe(sentinelPath)) {
+      if (journalCorruptPaths.has(resolved) && !options?.allowOverwriteInvalidSentinel) {
+        throw new PersistenceUnavailableError(
+          `Existing initialization sentinel is flagged invalid and will not be overwritten automatically: ${journalCorruptPaths.get(resolved)}`
+        );
+      }
+      const check = validateSentinelFileNonDestructive(sentinelPath, expectedName);
+      if (!check.valid || !check.sentinel) {
+        if (!options?.allowOverwriteInvalidSentinel) {
+          throw new PersistenceUnavailableError(
+            `Existing initialization sentinel is invalid and will not be overwritten automatically: ${check.error || 'invalid format'}`
+          );
+        }
+      } else {
+        existingSentinel = check.sentinel;
+        initializedAtIso = check.sentinel.initializedAtIso;
+        if (
+          options?.skipIfValidUnchanged &&
+          !options?.restoredFromBackup &&
+          existingSentinel.journalSchemaVersion === targetSchemaVersion &&
+          (!options?.integritySha256 ||
+            existingSentinel.integritySha256 === options.integritySha256)
+        ) {
+          markJournalInitialized(resolved);
+          return existingSentinel;
+        }
+      }
+    }
+
+    const payload: JournalInitializationSentinel = {
+      schemaVersion: 1,
+      journalSchemaVersion: targetSchemaVersion,
+      initializedAtIso,
+      lastJournalSavedAtIso: nowIso,
+      journalFileName: expectedName,
+      ...(options?.integritySha256 ? { integritySha256: options.integritySha256 } : {}),
+      ...(options?.restoredFromBackup ? { restoredFromBackupAtIso: nowIso } : {}),
+    };
+
+    writeJsonAtomic(sentinelPath, payload, { isSentinel: true });
+
+    const hooks = getActiveFaultHooks();
+    hooks?.onAfterSentinelRenameBeforeVerify?.(sentinelPath);
+
+    // Post-write durable verification: re-read & verify the committed sentinel before marking INITIALIZED
+    const postVerify = validateSentinelFileNonDestructive(
+      sentinelPath,
+      expectedName,
+      options?.integritySha256
+    );
+    if (!postVerify.valid || !postVerify.sentinel) {
+      throw new PersistenceUnavailableError(
+        `Sentinel post-write verification failed: ${postVerify.error || 'unreadable sentinel'}`
+      );
+    }
+
+    markJournalInitialized(resolved);
+    return postVerify.sentinel;
+  } catch (err) {
+    const redacted = redactPersistenceError(err);
+    markSentinelWriteFailed(redacted, resolved);
+    logger.error('state_journal_sentinel_write_failed', {
+      journalFileName: expectedName,
+      error: redacted,
+    });
+    if (err instanceof PersistenceUnavailableError) {
+      throw err;
+    }
+    throw new PersistenceUnavailableError(
+      `Failed to persist initialization sentinel: ${redacted}`
+    );
+  } finally {
+    if (lock) {
+      releaseSentinelLockSync(lock);
+    }
+  }
 }
 
 function validateJournalFileNonDestructive(filePath: string): {
   valid: boolean;
   snapshot: PersistedStateSnapshot | null;
+  schemaVersion?: number;
+  integritySha256?: string;
   error?: string;
 } {
   try {
@@ -475,10 +807,20 @@ function validateJournalFileNonDestructive(filePath: string): {
           return { valid: false, snapshot: null, error: 'Journal integrity checksum mismatch' };
         }
       }
-      return { valid: true, snapshot: env2.state };
+      return {
+        valid: true,
+        snapshot: env2.state,
+        schemaVersion: 2,
+        integritySha256: env2.integritySha256 || computeStateIntegrityHash(env2.state),
+      };
     }
     if (parsed && parsed.schemaVersion === 1 && parsed.state) {
-      return { valid: true, snapshot: parsed.state };
+      return {
+        valid: true,
+        snapshot: parsed.state,
+        schemaVersion: 1,
+        integritySha256: computeStateIntegrityHash(parsed.state),
+      };
     }
     return { valid: false, snapshot: null, error: 'Unexpected state journal schema version' };
   } catch (err) {
@@ -487,7 +829,7 @@ function validateJournalFileNonDestructive(filePath: string): {
 }
 
 /**
- * Authoritative non-destructive lifecycle inspection for `local_journal` mode.
+ * Authoritative non-destructive 8-state lifecycle inspection for `local_journal` mode.
  * Survives process restarts via the separate `.initialized` sentinel file.
  */
 export function getJournalLifecycleState(filePath = getJournalFilePath()): {
@@ -496,46 +838,137 @@ export function getJournalLifecycleState(filePath = getJournalFilePath()): {
   sentinelPath: string;
   hasJournal: boolean;
   hasSentinel: boolean;
+  sentinelValid: boolean;
   wasInitializedInProcess: boolean;
   reason?: string;
 } {
   const resolved = path.resolve(filePath);
   const sentinelPath = getJournalSentinelPath(resolved);
-  const hasJournal = fs.existsSync(resolved);
-  const hasSentinel = fs.existsSync(sentinelPath);
+  const expectedName = path.basename(resolved);
+  const hasJournal = fsExistsSafe(resolved);
+  const hasSentinel = fsExistsSafe(sentinelPath);
   const wasInitializedInProcess = initializedJournalPaths.has(resolved);
+  const opInProgress = journalOperationStateMap.get(resolved);
+  const sentinelFailure = sentinelWriteFailedJournalPaths.get(resolved);
   const initFailure = initFailedJournalPaths.get(resolved);
+  const corruptReason = journalCorruptPaths.get(resolved);
 
-  if (hasJournal) {
-    const check = validateJournalFileNonDestructive(resolved);
-    if (check.valid) {
-      return {
-        state: 'journal_present_valid',
-        filePath: resolved,
-        sentinelPath,
-        hasJournal,
-        hasSentinel,
-        wasInitializedInProcess,
-      };
-    }
+  let sentinelValid = false;
+  let sentinelError: string | undefined;
+  if (hasSentinel) {
+    const sCheck = validateSentinelFileNonDestructive(sentinelPath, expectedName);
+    sentinelValid = sCheck.valid;
+    sentinelError = sCheck.error;
+  }
+
+  if (opInProgress === 'RECOVERY_IN_PROGRESS') {
     return {
-      state: 'journal_corrupt',
+      state: 'RECOVERY_IN_PROGRESS',
       filePath: resolved,
       sentinelPath,
       hasJournal,
       hasSentinel,
+      sentinelValid,
       wasInitializedInProcess,
-      reason: check.error || 'Authoritative state journal unreadable',
+      reason: 'Recovery operation is currently in progress',
+    };
+  }
+
+  if (sentinelFailure) {
+    return {
+      state: 'SENTINEL_WRITE_FAILED',
+      filePath: resolved,
+      sentinelPath,
+      hasJournal,
+      hasSentinel,
+      sentinelValid,
+      wasInitializedInProcess,
+      reason: sentinelFailure,
+    };
+  }
+
+  if (opInProgress === 'INITIALIZATION_IN_PROGRESS') {
+    return {
+      state: 'INITIALIZATION_IN_PROGRESS',
+      filePath: resolved,
+      sentinelPath,
+      hasJournal,
+      hasSentinel,
+      sentinelValid,
+      wasInitializedInProcess,
+      reason: 'Journal initialization is currently in progress',
+    };
+  }
+
+  if (hasJournal) {
+    const check = validateJournalFileNonDestructive(resolved);
+    if (!check.valid) {
+      return {
+        state: 'JOURNAL_CORRUPT',
+        filePath: resolved,
+        sentinelPath,
+        hasJournal,
+        hasSentinel,
+        sentinelValid,
+        wasInitializedInProcess,
+        reason: check.error || corruptReason || 'Authoritative state journal unreadable',
+      };
+    }
+    if (hasSentinel && !sentinelValid) {
+      return {
+        state: 'JOURNAL_CORRUPT',
+        filePath: resolved,
+        sentinelPath,
+        hasJournal,
+        hasSentinel,
+        sentinelValid: false,
+        wasInitializedInProcess,
+        reason: sentinelError || 'Initialization sentinel is invalid or corrupt',
+      };
+    }
+    if (!hasSentinel) {
+      return {
+        state: 'INITIALIZATION_IN_PROGRESS',
+        filePath: resolved,
+        sentinelPath,
+        hasJournal,
+        hasSentinel: false,
+        sentinelValid: false,
+        wasInitializedInProcess,
+        reason: 'Valid journal exists but mandatory durable sentinel is not yet persisted',
+      };
+    }
+    if (initFailure) {
+      return {
+        state: 'INITIALIZATION_FAILED',
+        filePath: resolved,
+        sentinelPath,
+        hasJournal,
+        hasSentinel,
+        sentinelValid,
+        wasInitializedInProcess,
+        reason: initFailure,
+      };
+    }
+    return {
+      state: 'INITIALIZED',
+      filePath: resolved,
+      sentinelPath,
+      hasJournal,
+      hasSentinel,
+      sentinelValid: true,
+      wasInitializedInProcess,
     };
   }
 
   if (hasSentinel || wasInitializedInProcess) {
     return {
-      state: 'journal_missing_after_init',
+      state: 'JOURNAL_MISSING_AFTER_INITIALIZATION',
       filePath: resolved,
       sentinelPath,
       hasJournal,
       hasSentinel,
+      sentinelValid,
       wasInitializedInProcess,
       reason: hasSentinel
         ? 'Initialization sentinel exists on disk but authoritative journal file is missing'
@@ -545,22 +978,24 @@ export function getJournalLifecycleState(filePath = getJournalFilePath()): {
 
   if (initFailure) {
     return {
-      state: 'init_failed',
+      state: 'INITIALIZATION_FAILED',
       filePath: resolved,
       sentinelPath,
       hasJournal,
       hasSentinel,
+      sentinelValid,
       wasInitializedInProcess,
       reason: initFailure,
     };
   }
 
   return {
-    state: 'never_initialized',
+    state: 'NEVER_INITIALIZED',
     filePath: resolved,
     sentinelPath,
     hasJournal,
     hasSentinel,
+    sentinelValid,
     wasInitializedInProcess,
   };
 }
@@ -795,21 +1230,33 @@ export function sanitizeFirestoreDocId(raw: string): string {
 }
 
 /**
- * Atomic crash-safe write: write to temp file, fsync, then rename over target.
- * Mode 0o600 restricts file permissions to the server process user.
+ * Atomic crash-safe write: exclusive temp file ('wx', mode 0o600, random nonce),
+ * file fsync, atomic rename, and parent-directory fsync (POSIX).
  */
-function writeJsonAtomic(filePath: string, payload: unknown): void {
-  ensureDir(path.dirname(filePath) || CATALOGUE_DATA_DIR);
-  const tmpFile = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+export function writeJsonAtomic(
+  filePath: string,
+  payload: unknown,
+  options?: { isSentinel?: boolean }
+): void {
+  const dirPath = path.dirname(path.resolve(filePath)) || CATALOGUE_DATA_DIR;
+  ensureDir(dirPath);
+  cleanupStaleTempFilesSafe(filePath);
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const tmpFile = `${filePath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
   const data = JSON.stringify(payload, null, 2);
+  const hooks = getActiveFaultHooks();
   let fd: number | null = null;
   try {
-    fd = fs.openSync(tmpFile, 'w', 0o600);
+    hooks?.onBeforeTempWrite?.(filePath);
+    fd = fs.openSync(tmpFile, 'wx', 0o600);
     fs.writeFileSync(fd, data, 'utf8');
+    hooks?.onBeforeFileFsync?.(filePath);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
+    hooks?.onBeforeRename?.(filePath);
     fs.renameSync(tmpFile, filePath);
+    fsyncParentDirectory(dirPath);
   } catch (err) {
     if (fd !== null) {
       try {
@@ -819,13 +1266,33 @@ function writeJsonAtomic(filePath: string, payload: unknown): void {
       }
     }
     try {
-      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      if (fsExistsSafe(tmpFile)) fs.unlinkSync(tmpFile);
     } catch {
       // ignore cleanup error
     }
-    throw new PersistenceUnavailableError(
-      `Failed to persist operational state: ${err instanceof Error ? err.message : String(err)}`
-    );
+    const label = options?.isSentinel
+      ? 'Failed to persist initialization sentinel'
+      : 'Failed to persist operational state';
+    throw new PersistenceUnavailableError(`${label}: ${redactPersistenceError(err)}`);
+  }
+}
+
+function getRecoveryHintForJournalState(state: JournalLifecycleState): string | null {
+  switch (state) {
+    case 'SENTINEL_WRITE_FAILED':
+      return 'Verify storage directory write permissions, disk quota, and mount health, then retry initialization or run backup recovery.';
+    case 'JOURNAL_MISSING_AFTER_INITIALIZATION':
+      return 'Do not recreate an empty journal. Restore the authoritative journal and vault bundle from a verified backup.';
+    case 'JOURNAL_CORRUPT':
+      return 'Preserve existing journal and sentinel files for investigation and restore from a verified backup.';
+    case 'INITIALIZATION_FAILED':
+      return 'Inspect redacted persistence error logs, fix the underlying storage issue, and re-run startup verification.';
+    case 'INITIALIZATION_IN_PROGRESS':
+      return 'Wait for sentinel persistence to complete or retry a strict readiness probe.';
+    case 'RECOVERY_IN_PROGRESS':
+      return 'Wait for the active backup restoration to finish and verify sentinel health before resuming traffic.';
+    default:
+      return null;
   }
 }
 
@@ -833,6 +1300,7 @@ export function getPersistenceStatus(): {
   mode: PersistenceBackendMode;
   ready: boolean;
   hydrated: boolean;
+  sentinelVerified?: boolean;
   journalPath?: string;
   journalState?: JournalLifecycleState;
 } {
@@ -851,11 +1319,14 @@ export function getPersistenceStatus(): {
   }
   const lifecycle = getJournalLifecycleState();
   const journalHealthy =
-    lifecycle.state === 'never_initialized' || lifecycle.state === 'journal_present_valid';
+    lifecycle.state === 'NEVER_INITIALIZED' || lifecycle.state === 'INITIALIZED';
+  const sentinelVerified =
+    lifecycle.state === 'INITIALIZED' ? lifecycle.sentinelValid : lifecycle.state === 'NEVER_INITIALIZED' ? false : false;
   return {
     mode,
     ready: journalHealthy && persistenceMetrics.hydrated && persistenceMetrics.unresolvedFailures === 0,
     hydrated: journalHealthy && persistenceMetrics.hydrated,
+    sentinelVerified,
     journalPath: lifecycle.filePath,
     journalState: lifecycle.state,
   };
@@ -873,8 +1344,12 @@ export async function runPersistenceReadinessCheck(options: { probeDatabase?: bo
   const localLifecycle = mode === 'local_journal' ? getJournalLifecycleState() : null;
   const localHealthy =
     localLifecycle !== null &&
-    (localLifecycle.state === 'never_initialized' ||
-      localLifecycle.state === 'journal_present_valid');
+    (localLifecycle.state === 'NEVER_INITIALIZED' ||
+      localLifecycle.state === 'INITIALIZED');
+  const sentinelVerified =
+    localLifecycle !== null
+      ? localLifecycle.state === 'INITIALIZED' && localLifecycle.sentinelValid
+      : null;
 
   const baseChecks = {
     mode,
@@ -889,8 +1364,13 @@ export async function runPersistenceReadinessCheck(options: { probeDatabase?: bo
       mode === 'local_journal'
         ? localHealthy && persistenceMetrics.unresolvedFailures === 0
         : false,
-    storageProbeOk: mode === 'local_journal' ? true : null as boolean | null,
-    ...(localLifecycle ? { journalState: localLifecycle.state } : {}),
+    storageProbeOk: mode === 'local_journal' ? true : (null as boolean | null),
+    ...(localLifecycle
+      ? {
+          journalState: localLifecycle.state,
+          sentinelVerified,
+        }
+      : {}),
   };
 
   if (mode === 'firestore' && options.probeDatabase) {
@@ -934,16 +1414,21 @@ export async function runPersistenceReadinessCheck(options: { probeDatabase?: bo
 }
 
 export async function getAdminPersistenceDiagnostics() {
+  const mode = getPersistenceBackendMode();
   const readiness = await runPersistenceReadinessCheck({
-    probeDatabase: getPersistenceBackendMode() === 'firestore',
-    probeStorage: getPersistenceBackendMode() === 'firestore' && Boolean(getConfiguredStorageBucket()),
+    probeDatabase: mode === 'firestore',
+    probeStorage: mode === 'firestore' && Boolean(getConfiguredStorageBucket()),
   });
+  const localLifecycle = mode === 'local_journal' ? getJournalLifecycleState() : null;
   return {
     liveness: getLivenessStatus(),
     readiness,
     projectId: FIREBASE_CONFIG.projectId || null,
     firestoreDatabaseId: FIREBASE_CONFIG.firestoreDatabaseId || '(default)',
     storageBucketConfigured: Boolean(getConfiguredStorageBucket()),
+    journalState: localLifecycle ? localLifecycle.state : null,
+    sentinelVerified: localLifecycle ? localLifecycle.sentinelValid : null,
+    recoveryHint: localLifecycle ? getRecoveryHintForJournalState(localLifecycle.state) : null,
     metrics: {
       hydrated: persistenceMetrics.hydrated,
       totalCommits: persistenceMetrics.totalCommits,
@@ -951,16 +1436,16 @@ export async function getAdminPersistenceDiagnostics() {
       unresolvedFailures: persistenceMetrics.unresolvedFailures,
       lastSuccessfulCommitIso: persistenceMetrics.lastSuccessfulCommitIso,
       lastFailedCommitIso: persistenceMetrics.lastFailedCommitIso,
-      lastError: persistenceMetrics.lastError,
+      lastError: persistenceMetrics.lastError ? redactPersistenceError(persistenceMetrics.lastError) : null,
       coldStart: getLastColdStartMetrics(),
     },
     warnings: [
-      ...(getPersistenceBackendMode() === 'local_journal'
+      ...(mode === 'local_journal'
         ? [
             'Local journal mode is for single-instance development/testing only and is unsuitable for horizontally scaled or ephemeral-filesystem production hosting.',
           ]
         : []),
-      ...(!getConfiguredStorageBucket() && getPersistenceBackendMode() === 'firestore'
+      ...(!getConfiguredStorageBucket() && mode === 'firestore'
         ? ['FIREBASE_STORAGE_BUCKET is not configured for durable encrypted vault blobs.']
         : []),
     ],
@@ -1057,8 +1542,8 @@ export function loadPersistedStateSync(): PersistedStateSnapshot | null {
 /**
  * Non-destructive strict reader for authoritative cross-instance auth checks in `local_journal` mode.
  * Never renames, creates, or wipes the journal file; throws PersistenceUnavailableError when
- * the journal is missing after initialization, corrupt, unreadable, or failed to initialize so
- * authentication fails closed with HTTP 503 instead of falling back to stale in-memory state.
+ * the journal is missing after initialization, corrupt, unreadable, sentinel persistence fails,
+ * or initialization/recovery is incomplete so authentication fails closed with HTTP 503.
  */
 export function readPersistedStateSnapshotStrict(): {
   exists: boolean;
@@ -1066,13 +1551,30 @@ export function readPersistedStateSnapshotStrict(): {
   snapshot: PersistedStateSnapshot | null;
 } {
   if (getPersistenceBackendMode() === 'firestore') {
-    return { exists: false, state: 'never_initialized', snapshot: null };
+    return { exists: false, state: 'NEVER_INITIALIZED', snapshot: null };
   }
   const lifecycle = getJournalLifecycleState();
-  if (lifecycle.state === 'never_initialized') {
-    return { exists: false, state: 'never_initialized', snapshot: null };
+  if (lifecycle.state === 'NEVER_INITIALIZED') {
+    return { exists: false, state: 'NEVER_INITIALIZED', snapshot: null };
   }
-  if (lifecycle.state === 'journal_missing_after_init') {
+  if (lifecycle.state === 'RECOVERY_IN_PROGRESS') {
+    logger.error('state_journal_recovery_in_progress', {
+      journalFileName: path.basename(lifecycle.filePath),
+    });
+    throw new PersistenceUnavailableError(
+      'Authoritative state journal recovery is currently in progress.'
+    );
+  }
+  if (lifecycle.state === 'SENTINEL_WRITE_FAILED') {
+    logger.error('state_journal_sentinel_write_failed_blocked', {
+      journalFileName: path.basename(lifecycle.filePath),
+      reason: lifecycle.reason || 'Durable sentinel persistence failed',
+    });
+    throw new PersistenceUnavailableError(
+      'Durable initialization sentinel could not be persisted.'
+    );
+  }
+  if (lifecycle.state === 'JOURNAL_MISSING_AFTER_INITIALIZATION') {
     logger.error('state_journal_missing_after_init', {
       hasSentinel: lifecycle.hasSentinel,
       wasInitializedInProcess: lifecycle.wasInitializedInProcess,
@@ -1082,7 +1584,7 @@ export function readPersistedStateSnapshotStrict(): {
       'Authoritative state journal is missing after initialization. Automatic empty recreation is blocked.'
     );
   }
-  if (lifecycle.state === 'init_failed') {
+  if (lifecycle.state === 'INITIALIZATION_FAILED') {
     logger.error('state_journal_init_failed', {
       journalFileName: path.basename(lifecycle.filePath),
       reason: lifecycle.reason || 'Initialization failed',
@@ -1091,27 +1593,60 @@ export function readPersistedStateSnapshotStrict(): {
       'Authoritative state journal failed to initialize.'
     );
   }
-  const check = validateJournalFileNonDestructive(lifecycle.filePath);
-  if (!check.valid || !check.snapshot) {
+  if (lifecycle.state === 'JOURNAL_CORRUPT') {
+    const reason = lifecycle.reason || 'Authoritative state journal or sentinel is corrupt';
+    markJournalCorruptState(reason, lifecycle.filePath);
     logger.error('state_journal_corrupt_preserved', {
       journalFileName: path.basename(lifecycle.filePath),
-      error: check.error || 'Unreadable journal',
+      error: reason,
+      hasSentinel: lifecycle.hasSentinel,
+      sentinelValid: lifecycle.sentinelValid,
     });
     throw new PersistenceUnavailableError(
-      `Authoritative state journal unreadable: ${check.error || 'invalid format'}`
+      `Authoritative state journal unreadable: ${reason}`
     );
   }
-  // Ensure durable sentinel exists for pre-sentinel valid journals discovered on disk
+
+  const check = validateJournalFileNonDestructive(lifecycle.filePath);
+  if (!check.valid || !check.snapshot) {
+    const reason = check.error || 'Unreadable journal';
+    markJournalCorruptState(reason, lifecycle.filePath);
+    logger.error('state_journal_corrupt_preserved', {
+      journalFileName: path.basename(lifecycle.filePath),
+      error: reason,
+    });
+    throw new PersistenceUnavailableError(
+      `Authoritative state journal unreadable: ${reason}`
+    );
+  }
+
+  // Mandatory durable sentinel persistence: NEVER swallow write/fsync/rename/validation failures.
   if (!lifecycle.hasSentinel) {
-    try {
-      writeJournalSentinelAtomic(lifecycle.filePath);
-    } catch {
-      // Do not block reads solely if sentinel write fails on read-only path
-    }
+    setJournalOperationInProgress(lifecycle.filePath, 'INITIALIZATION_IN_PROGRESS');
+    writeJournalSentinelAtomic(lifecycle.filePath, {
+      journalSchemaVersion: check.schemaVersion ?? CURRENT_JOURNAL_SCHEMA_VERSION,
+      integritySha256: check.integritySha256,
+    });
   } else {
+    const sCheck = validateSentinelFileNonDestructive(
+      lifecycle.sentinelPath,
+      path.basename(lifecycle.filePath),
+      check.integritySha256
+    );
+    if (!sCheck.valid) {
+      const reason = sCheck.error || 'Invalid sentinel file';
+      markJournalCorruptState(reason, lifecycle.filePath);
+      logger.error('state_journal_sentinel_invalid_preserved', {
+        journalFileName: path.basename(lifecycle.filePath),
+        error: reason,
+      });
+      throw new PersistenceUnavailableError(
+        `Authoritative initialization sentinel invalid: ${reason}`
+      );
+    }
     markJournalInitialized(lifecycle.filePath);
   }
-  return { exists: true, state: 'journal_present_valid', snapshot: check.snapshot };
+  return { exists: true, state: 'INITIALIZED', snapshot: check.snapshot };
 }
 
 export function savePersistedStateSync(
@@ -1125,9 +1660,9 @@ export function savePersistedStateSync(
     );
   }
   const filePath = getJournalFilePath();
+  const lifecycle = getJournalLifecycleState(filePath);
   if (!options?.allowRecoveryWrite) {
-    const lifecycle = getJournalLifecycleState(filePath);
-    if (lifecycle.state === 'journal_missing_after_init') {
+    if (lifecycle.state === 'JOURNAL_MISSING_AFTER_INITIALIZATION') {
       logger.error('state_journal_missing_after_init_write_blocked', {
         hasSentinel: lifecycle.hasSentinel,
         wasInitializedInProcess: lifecycle.wasInitializedInProcess,
@@ -1137,7 +1672,7 @@ export function savePersistedStateSync(
         'Authoritative state journal is missing after initialization. Refusing to recreate an empty journal; restore from a verified backup.'
       );
     }
-    if (lifecycle.state === 'journal_corrupt') {
+    if (lifecycle.state === 'JOURNAL_CORRUPT') {
       logger.error('state_journal_corrupt_write_blocked', {
         journalFileName: path.basename(lifecycle.filePath),
       });
@@ -1145,9 +1680,19 @@ export function savePersistedStateSync(
         'Authoritative state journal is corrupt. Refusing to overwrite the preserved file; restore from a verified backup.'
       );
     }
-    if (lifecycle.state === 'init_failed') {
+    if (lifecycle.state === 'INITIALIZATION_FAILED') {
       throw new PersistenceUnavailableError(
         'Authoritative state journal initialization failed. Refusing to write state.'
+      );
+    }
+    if (lifecycle.state === 'SENTINEL_WRITE_FAILED') {
+      throw new PersistenceUnavailableError(
+        'Durable initialization sentinel write failed. Refusing to write state until storage health is restored.'
+      );
+    }
+    if (lifecycle.state === 'RECOVERY_IN_PROGRESS') {
+      throw new PersistenceUnavailableError(
+        'Authoritative state journal recovery is currently in progress. Refusing concurrent writes.'
       );
     }
   }
@@ -1157,14 +1702,24 @@ export function savePersistedStateSync(
     accountRestrictions: snapshot.accountRestrictions || [],
     passwordResetTokens: snapshot.passwordResetTokens || [],
   };
+  const integritySha256 = computeStateIntegrityHash(normalized);
   const envelope: JournalEnvelopeV2 = {
     schemaVersion: CURRENT_JOURNAL_SCHEMA_VERSION,
     savedAtIso: new Date().toISOString(),
-    integritySha256: computeStateIntegrityHash(normalized),
+    integritySha256,
     state: normalized,
   };
+  const wasNeverInitialized = lifecycle.state === 'NEVER_INITIALIZED';
+  if (wasNeverInitialized) {
+    setJournalOperationInProgress(filePath, 'INITIALIZATION_IN_PROGRESS');
+  }
   writeJsonAtomic(filePath, envelope);
-  writeJournalSentinelAtomic(filePath, { restoredFromBackup: Boolean(options?.allowRecoveryWrite) });
+  writeJournalSentinelAtomic(filePath, {
+    restoredFromBackup: Boolean(options?.allowRecoveryWrite),
+    journalSchemaVersion: CURRENT_JOURNAL_SCHEMA_VERSION,
+    integritySha256,
+    allowOverwriteInvalidSentinel: Boolean(options?.allowRecoveryWrite),
+  });
   recordPersistenceCommitSuccess(1);
 }
 

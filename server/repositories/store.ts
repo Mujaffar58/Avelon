@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import { getPersistenceBackendMode } from '../config/env.js';
 import type {
   AccountRestrictionRecord,
@@ -24,6 +25,7 @@ import {
   getJournalLifecycleState,
   getPersistenceStatus,
   loadPersistedStateFromFirestore,
+  markJournalCorruptState,
   markJournalInitFailed,
   markJournalInitialized,
   markPersistenceHydrated,
@@ -302,19 +304,45 @@ export function resetAuthReadMetricsForTest(): void {
  * - `local_journal` mode: reads strictly from the durable disk journal when present
  *   so separate processes sharing the journal never trust stale in-memory state.
  */
+function fsExistsSafe(filePath: string): boolean {
+  try {
+    return fs.existsSync(filePath);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fast fail-closed guard for auth mutation/bootstrap handlers in `local_journal` mode.
- * Returns `{ ok: true }` in `firestore` mode or when local journal is `never_initialized` /
- * `journal_present_valid`; returns `{ ok: false, error }` when missing-after-init, corrupt,
- * or failed to initialize so handlers respond HTTP 503 BEFORE mutating any in-memory store.
+ * Returns `{ ok: true }` in `firestore` mode or when local journal is `NEVER_INITIALIZED` /
+ * `INITIALIZED`; when a valid journal exists without a durable sentinel (`INITIALIZATION_IN_PROGRESS`),
+ * it executes mandatory sentinel persistence via `readPersistedStateSnapshotStrict()` and fails closed
+ * with HTTP 503 if sentinel creation/verification fails.
  */
 export function assertLocalJournalReadyForAuth(): { ok: true } | { ok: false; error: string } {
   if (getPersistenceBackendMode() === 'firestore') {
     return { ok: true };
   }
   const lifecycle = getJournalLifecycleState();
-  if (lifecycle.state === 'never_initialized' || lifecycle.state === 'journal_present_valid') {
+  if (lifecycle.state === 'NEVER_INITIALIZED' || lifecycle.state === 'INITIALIZED') {
     return { ok: true };
+  }
+  if (lifecycle.state === 'INITIALIZATION_IN_PROGRESS' && lifecycle.hasJournal && !lifecycle.hasSentinel) {
+    try {
+      readPersistedStateSnapshotStrict();
+      return { ok: true };
+    } catch (err) {
+      authReadMetrics.failures += 1;
+      recordPersistenceCommitFailure(err);
+      logger.error('auth_blocked_sentinel_write_failed', {
+        journalState: getJournalLifecycleState(lifecycle.filePath).state,
+        hasSentinel: fsExistsSafe(lifecycle.sentinelPath),
+      });
+      return {
+        ok: false,
+        error: 'Authentication service is temporarily unavailable. Please try again.',
+      };
+    }
   }
   authReadMetrics.failures += 1;
   recordPersistenceCommitFailure(
@@ -323,6 +351,7 @@ export function assertLocalJournalReadyForAuth(): { ok: true } | { ok: false; er
   logger.error('auth_blocked_journal_unavailable', {
     journalState: lifecycle.state,
     hasSentinel: lifecycle.hasSentinel,
+    sentinelValid: lifecycle.sentinelValid,
     wasInitializedInProcess: lifecycle.wasInitializedInProcess,
   });
   return {
@@ -911,34 +940,55 @@ export function reloadOperationalStateFromPersistence(): void {
   const mode = getPersistenceBackendMode();
   if (mode === 'firestore') return;
   const lifecycle = getJournalLifecycleState();
-  if (lifecycle.state === 'journal_present_valid') {
-    const strict = readPersistedStateSnapshotStrict();
-    if (strict.exists && strict.snapshot) {
-      applySnapshot(strict.snapshot);
-      markJournalInitialized(lifecycle.filePath);
-      resetPersistenceHealthAfterHydration();
-      persistenceReady = true;
-      lastPersistenceError = null;
-      logger.info('operational_state_loaded', {
+  if (
+    lifecycle.state === 'INITIALIZED' ||
+    (lifecycle.state === 'INITIALIZATION_IN_PROGRESS' && lifecycle.hasJournal && !lifecycle.hasSentinel)
+  ) {
+    try {
+      const strict = readPersistedStateSnapshotStrict();
+      if (strict.exists && strict.snapshot) {
+        applySnapshot(strict.snapshot);
+        markJournalInitialized(lifecycle.filePath);
+        resetPersistenceHealthAfterHydration();
+        persistenceReady = true;
+        lastPersistenceError = null;
+        logger.info('operational_state_loaded', {
+          mode,
+          journalState: 'INITIALIZED',
+          users: usersStore.size,
+          applications: applicationsStore.size,
+          payments: paymentTransactionsStore.size,
+          vaultMeta: vaultMetaStore.size,
+          auditLogs: auditLogStore.length,
+          provisioningLocked: runtimeState.provisioningLocked,
+        });
+        return;
+      }
+    } catch (err) {
+      const nextLifecycle = getJournalLifecycleState(lifecycle.filePath);
+      markPersistenceHydrated(false);
+      persistenceReady = false;
+      lastPersistenceError =
+        nextLifecycle.state === 'SENTINEL_WRITE_FAILED'
+          ? 'Durable initialization sentinel could not be persisted.'
+          : 'Authoritative state journal could not be verified.';
+      recordPersistenceCommitFailure(err);
+      logger.error('operational_state_unavailable', {
         mode,
-        journalState: lifecycle.state,
-        users: usersStore.size,
-        applications: applicationsStore.size,
-        payments: paymentTransactionsStore.size,
-        vaultMeta: vaultMetaStore.size,
-        auditLogs: auditLogStore.length,
-        provisioningLocked: runtimeState.provisioningLocked,
+        journalState: nextLifecycle.state,
+        hasSentinel: fsExistsSafe(lifecycle.sentinelPath),
       });
       return;
     }
   }
-  if (lifecycle.state === 'never_initialized') {
+  if (lifecycle.state === 'NEVER_INITIALIZED') {
     resetPersistenceHealthAfterHydration();
     persistenceReady = true;
     lastPersistenceError = null;
     return;
   }
-  if (lifecycle.state === 'journal_corrupt') {
+  if (lifecycle.state === 'JOURNAL_CORRUPT') {
+    markJournalCorruptState(lifecycle.reason || 'Corrupt journal', lifecycle.filePath);
     markJournalInitFailed(lifecycle.reason || 'Corrupt journal', lifecycle.filePath);
     markPersistenceHydrated(false);
     persistenceReady = false;
@@ -948,21 +998,30 @@ export function reloadOperationalStateFromPersistence(): void {
       mode,
       journalState: lifecycle.state,
       hasSentinel: lifecycle.hasSentinel,
+      sentinelValid: lifecycle.sentinelValid,
     });
     return;
   }
-  // `journal_missing_after_init` or `init_failed`: fail closed, preserve remaining files, NEVER recreate empty journal
+  // `JOURNAL_MISSING_AFTER_INITIALIZATION`, `INITIALIZATION_FAILED`, `SENTINEL_WRITE_FAILED`,
+  // `RECOVERY_IN_PROGRESS`, or stalled `INITIALIZATION_IN_PROGRESS`: fail closed, preserve files.
   markPersistenceHydrated(false);
   persistenceReady = false;
   lastPersistenceError =
-    lifecycle.state === 'journal_missing_after_init'
+    lifecycle.state === 'JOURNAL_MISSING_AFTER_INITIALIZATION'
       ? 'Authoritative state journal is missing after initialization.'
-      : 'Authoritative state journal failed to initialize.';
+      : lifecycle.state === 'SENTINEL_WRITE_FAILED'
+        ? 'Durable initialization sentinel could not be persisted.'
+        : lifecycle.state === 'RECOVERY_IN_PROGRESS'
+          ? 'Authoritative state journal recovery is in progress.'
+          : lifecycle.state === 'INITIALIZATION_IN_PROGRESS'
+            ? 'Authoritative state journal initialization is incomplete.'
+            : 'Authoritative state journal failed to initialize.';
   recordPersistenceCommitFailure(new PersistenceUnavailableError(lastPersistenceError));
   logger.error('operational_state_unavailable', {
     mode,
     journalState: lifecycle.state,
     hasSentinel: lifecycle.hasSentinel,
+    sentinelValid: lifecycle.sentinelValid,
     wasInitializedInProcess: lifecycle.wasInitializedInProcess,
   });
 }
