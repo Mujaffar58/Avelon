@@ -119,3 +119,42 @@ export function getAllowedOrigins(): string[] {
   }
   return Array.from(origins);
 }
+
+export interface PublicSupportConfig {
+  deskName: string;
+  email: string | null;
+  phone: string | null;
+  hours: string | null;
+  whatsappMode: 'manual_desk';
+  hasPublicEmail: boolean;
+  hasPublicPhone: boolean;
+}
+
+export function getPublicSupportConfig(): PublicSupportConfig {
+  const rawDesk = (process.env.SUPPORT_DESK_NAME || '').trim().slice(0, 80);
+  const rawEmail = (process.env.SUPPORT_EMAIL || '').trim().slice(0, 140);
+  const rawPhone = (process.env.SUPPORT_PHONE || '').trim().slice(0, 24);
+  const rawHours = (process.env.SUPPORT_HOURS || '').trim().slice(0, 120);
+
+  const validEmail =
+    rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) && !rawEmail.toLowerCase().includes('example.com')
+      ? rawEmail
+      : null;
+
+  const phoneDigits = rawPhone.replace(/\D/g, '');
+  const validPhone =
+    rawPhone && phoneDigits.length >= 10 && phoneDigits.length <= 15 && !/^0+$/.test(phoneDigits)
+      ? rawPhone
+      : null;
+
+  return {
+    deskName: rawDesk || 'Avelon Services',
+    email: validEmail,
+    phone: validPhone,
+    hours: rawHours || null,
+    whatsappMode: 'manual_desk',
+    hasPublicEmail: Boolean(validEmail),
+    hasPublicPhone: Boolean(validPhone),
+  };
+}
+

@@ -6,6 +6,9 @@ import {
   HelpCircle,
   LifeBuoy,
   Loader2,
+  Mail,
+  MessageSquare,
+  Phone,
   Search,
   Send,
 } from 'lucide-react';
@@ -16,6 +19,7 @@ import {
   SupportTicket,
   SupportTicketCategory,
 } from '../types/avelon';
+import { fetchPublicSupportConfig, type PublicSupportConfigResponse } from '../utils/authApi';
 import {
   createSupportTicket,
   fetchTickets,
@@ -113,6 +117,19 @@ export function HelpCenterView({
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [replyBusyId, setReplyBusyId] = useState<string | null>(null);
   const [replyError, setReplyError] = useState<Record<string, string>>({});
+  const [supportConfig, setSupportConfig] = useState<PublicSupportConfigResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPublicSupportConfig().then((res) => {
+      if (!cancelled && res.ok) {
+        setSupportConfig(res.data);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleCustomerReply = async (ticketId: string) => {
     const body = (replyDrafts[ticketId] || '').trim();
@@ -218,6 +235,53 @@ export function HelpCenterView({
         </p>
       </div>
 
+      <section className={`${cardClass} p-4 sm:p-5 space-y-3`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
+            <MessageSquare className="w-4 h-4 text-accent" />
+            How to Reach {supportConfig?.deskName || 'Avelon Services'}
+          </h2>
+          {supportConfig?.hours && (
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {supportConfig.hours}
+            </span>
+          )}
+        </div>
+        <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+          For your privacy, follow-ups happen only with your consent through our manual{' '}
+          <strong>{supportConfig?.deskName || 'Avelon Services'}</strong> desk or through private in-app support tickets.
+        </p>
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          {supportConfig?.email && (
+            <a
+              href={`mailto:${supportConfig.email}`}
+              className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 inline-flex items-center gap-2 font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 break-all"
+            >
+              <Mail className="w-3.5 h-3.5 text-accent shrink-0" />
+              {supportConfig.email}
+            </a>
+          )}
+          {supportConfig?.phone && (
+            <a
+              href={`tel:${supportConfig.phone.replace(/\s+/g, '')}`}
+              className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 inline-flex items-center gap-2 font-mono font-medium text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Phone className="w-3.5 h-3.5 text-accent shrink-0" />
+              {supportConfig.phone}
+            </a>
+          )}
+          {!supportConfig?.email && !supportConfig?.phone && !isSignedIn && (
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              className="min-h-[38px] px-4 rounded-xl bg-accent-soft text-accent font-semibold cursor-pointer"
+            >
+              Sign in to message Support
+            </button>
+          )}
+        </div>
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* FAQ Column */}
         <section className="lg:col-span-7 space-y-3">
@@ -241,33 +305,48 @@ export function HelpCenterView({
             </div>
 
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
-              {filteredFaqs.map((faq) => {
-                const open = openFaqId === faq.id;
-                return (
-                  <div key={faq.id} className="py-3">
-                    <button
-                      type="button"
-                      onClick={() => setOpenFaqId(open ? '' : faq.id)}
-                      aria-expanded={open}
-                      className="w-full flex items-start justify-between gap-3 text-left cursor-pointer"
-                    >
-                      <span className="text-sm font-semibold text-slate-900 dark:text-white leading-snug">
-                        {lang === 'hi' ? faq.qHi : faq.qEn}
-                      </span>
-                      {open ? (
-                        <ChevronUp className="w-4 h-4 text-accent shrink-0 mt-0.5" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+              {filteredFaqs.length === 0 ? (
+                <div className="py-5 text-center space-y-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    No matching FAQ items found for &ldquo;{queryText.trim()}&rdquo;.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setQueryText('')}
+                    className="min-h-[34px] px-3.5 rounded-full bg-accent-soft text-accent text-xs font-semibold cursor-pointer"
+                  >
+                    Clear search
+                  </button>
+                </div>
+              ) : (
+                filteredFaqs.map((faq) => {
+                  const open = openFaqId === faq.id;
+                  return (
+                    <div key={faq.id} className="py-3">
+                      <button
+                        type="button"
+                        onClick={() => setOpenFaqId(open ? '' : faq.id)}
+                        aria-expanded={open}
+                        className="w-full flex items-start justify-between gap-3 text-left cursor-pointer"
+                      >
+                        <span className="text-sm font-semibold text-slate-900 dark:text-white leading-snug">
+                          {lang === 'hi' ? faq.qHi : faq.qEn}
+                        </span>
+                        {open ? (
+                          <ChevronUp className="w-4 h-4 text-accent shrink-0 mt-0.5" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                        )}
+                      </button>
+                      {open && (
+                        <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400 pr-2 sm:pr-6">
+                          {lang === 'hi' ? faq.aHi : faq.aEn}
+                        </p>
                       )}
-                    </button>
-                    {open && (
-                      <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400 pr-6">
-                        {lang === 'hi' ? faq.aHi : faq.aEn}
-                      </p>
-                    )}
-                  </div>
-                );
-              })}
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
 
@@ -371,7 +450,7 @@ export function HelpCenterView({
                       </p>
                     ) : (
                       <div className="pt-1.5 space-y-1">
-                        <div className="flex gap-2">
+                        <div className="flex flex-col sm:flex-row gap-2">
                           <input
                             type="text"
                             maxLength={1500}
@@ -383,13 +462,13 @@ export function HelpCenterView({
                               }))
                             }
                             placeholder="Write a reply…"
-                            className="flex-1 min-h-[34px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-slate-900 dark:text-white"
+                            className="flex-1 min-w-0 min-h-[38px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-slate-900 dark:text-white"
                           />
                           <button
                             type="button"
                             disabled={replyBusyId === ticket.id || (replyDrafts[ticket.id] || '').trim().length < 2}
                             onClick={() => void handleCustomerReply(ticket.id)}
-                            className="min-h-[34px] px-3 rounded-lg bg-accent text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                            className="min-h-[38px] px-4 rounded-lg bg-accent text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
                           >
                             {replyBusyId === ticket.id ? 'Sending…' : 'Reply'}
                           </button>

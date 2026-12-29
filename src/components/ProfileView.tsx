@@ -25,6 +25,7 @@ import {
   UserProfile,
   VaultDocument,
 } from '../types/avelon';
+import { updateCustomerProfile } from '../utils/authApi';
 import { maskPhone } from '../utils/security';
 import { GoogleCloudSyncCard } from './GoogleCloudSyncCard';
 import { AVELON_EASE, AVELON_SPRING } from './motion/AvelonMotion';
@@ -91,6 +92,8 @@ export function ProfileView({
   const [draft, setDraft] = useState(profile);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [savedNotice, setSavedNotice] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [photoError, setPhotoError] = useState('');
   const [photoBusy, setPhotoBusy] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -106,8 +109,46 @@ export function ProfileView({
       ? 'avelon-surface shadow-sm border'
       : 'avelon-surface border';
 
-  const handleSave = () => {
-    onUpdateProfile(draft);
+  const handleSave = async () => {
+    setSaveError('');
+    setSavedNotice(false);
+    const trimmedName = draft.fullName.trim();
+    if (trimmedName.length < 2) {
+      setSaveError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+
+    if (authUser) {
+      setSavingProfile(true);
+      const res = await updateCustomerProfile({
+        fullName: trimmedName,
+        city: draft.city.trim(),
+        state: draft.state.trim(),
+        language: lang,
+      });
+      setSavingProfile(false);
+      if (!res.ok) {
+        setSaveError(res.err.error || 'Could not save your profile right now. Please try again.');
+        return;
+      }
+      onUpdateAuthUser(res.data.user);
+      const confirmedProfile: UserProfile = {
+        ...profile,
+        fullName: res.data.user.fullName,
+        email: res.data.user.email,
+        phone: res.data.user.phoneMasked || profile.phone,
+        city: res.data.user.city ?? '',
+        state: res.data.user.state ?? '',
+      };
+      onUpdateProfile(confirmedProfile);
+      setDraft(confirmedProfile);
+      setEditing(false);
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2600);
+      return;
+    }
+
+    onUpdateProfile({ ...draft, fullName: trimmedName, city: draft.city.trim(), state: draft.state.trim() });
     setEditing(false);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2200);
@@ -280,21 +321,24 @@ export function ProfileView({
             <>
               <button
                 type="button"
+                disabled={savingProfile}
                 onClick={() => {
                   setDraft(profile);
+                  setSaveError('');
                   setEditing(false);
                 }}
-                className="min-h-[38px] px-3.5 rounded-xl border avelon-border text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                className="min-h-[38px] px-3.5 rounded-xl border avelon-border text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-60"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleSave}
-                className="min-h-[38px] px-3.5 rounded-xl bg-accent text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                disabled={savingProfile}
+                onClick={() => void handleSave()}
+                className="min-h-[38px] px-3.5 rounded-xl bg-accent text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
               >
                 <Save className="w-3.5 h-3.5" />
-                Save
+                {savingProfile ? 'Saving...' : 'Save'}
               </button>
             </>
           ) : (
@@ -302,6 +346,7 @@ export function ProfileView({
               type="button"
               onClick={() => {
                 setDraft(profile);
+                setSaveError('');
                 setEditing(true);
               }}
               className="min-h-[38px] px-4 rounded-xl border avelon-border text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-black/[0.03] dark:hover:bg-white/[0.04] cursor-pointer"
@@ -313,58 +358,70 @@ export function ProfileView({
       </div>
 
       {editing && (
-        <div className="mt-5 pt-5 border-t avelon-border grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          <div className="space-y-1">
-            <label htmlFor="profile-fullname" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              Full Name
-            </label>
-            <input
-              id="profile-fullname"
-              type="text"
-              placeholder="Enter your full name"
-              value={draft.fullName}
-              onChange={(e) => setDraft({ ...draft, fullName: e.target.value })}
-              className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
-            />
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="profile-email" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              Email Address
-            </label>
-            <input
-              id="profile-email"
-              type="email"
-              placeholder="name@example.com"
-              value={draft.email}
-              onChange={(e) => setDraft({ ...draft, email: e.target.value })}
-              className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
-            />
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="profile-city" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              City
-            </label>
-            <input
-              id="profile-city"
-              type="text"
-              placeholder="Enter your city (e.g. Ahmedabad)"
-              value={draft.city}
-              onChange={(e) => setDraft({ ...draft, city: e.target.value })}
-              className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
-            />
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="profile-state" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              State
-            </label>
-            <input
-              id="profile-state"
-              type="text"
-              placeholder="Enter your state (e.g. Gujarat)"
-              value={draft.state}
-              onChange={(e) => setDraft({ ...draft, state: e.target.value })}
-              className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
-            />
+        <div className="mt-5 pt-5 border-t avelon-border space-y-3.5">
+          {saveError && (
+            <p
+              role="alert"
+              className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              {saveError}
+            </p>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1">
+              <label htmlFor="profile-fullname" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                Full Name
+              </label>
+              <input
+                id="profile-fullname"
+                type="text"
+                maxLength={100}
+                placeholder="Enter your full name"
+                value={draft.fullName}
+                onChange={(e) => setDraft({ ...draft, fullName: e.target.value })}
+                className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="profile-email" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                Email Address (protected)
+              </label>
+              <input
+                id="profile-email"
+                type="email"
+                readOnly
+                value={draft.email}
+                className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-slate-100/70 dark:bg-slate-800/50 text-sm text-slate-600 dark:text-slate-300 cursor-not-allowed"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="profile-city" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                City
+              </label>
+              <input
+                id="profile-city"
+                type="text"
+                maxLength={80}
+                placeholder="Enter your city (e.g. Ahmedabad)"
+                value={draft.city}
+                onChange={(e) => setDraft({ ...draft, city: e.target.value })}
+                className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="profile-state" className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                State
+              </label>
+              <input
+                id="profile-state"
+                type="text"
+                maxLength={80}
+                placeholder="Enter your state (e.g. Gujarat)"
+                value={draft.state}
+                onChange={(e) => setDraft({ ...draft, state: e.target.value })}
+                className="w-full min-h-[40px] px-3 rounded-xl border avelon-border bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400"
+              />
+            </div>
           </div>
         </div>
       )}

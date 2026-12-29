@@ -435,15 +435,18 @@ export default function App() {
       );
       setAuthUser(user);
       setProfile({
-        fullName: savedProfile.fullName || user.fullName || '',
-        email: savedProfile.email || user.email || '',
-        phone: savedProfile.phone || user.phoneMasked || '',
-        city: savedProfile.city || '',
-        state: savedProfile.state || '',
+        fullName: user.fullName || savedProfile.fullName || '',
+        email: user.email || savedProfile.email || '',
+        phone: user.phoneMasked || savedProfile.phone || '',
+        city: user.city ?? savedProfile.city ?? '',
+        state: user.state ?? savedProfile.state ?? '',
         avatarUrl: savedProfile.avatarUrl || '',
         dpdpConsentAccepted: true,
         twoFactorPreview: Boolean(savedProfile.twoFactorPreview ?? true),
       });
+      if (user.language === 'hi' || user.language === 'en') {
+        setLang(user.language);
+      }
       setVaultDocs(Array.isArray(savedVault) ? savedVault : []);
       setDevConfig((prev) => ({
         ...prev,
@@ -790,12 +793,15 @@ export default function App() {
       fullName: user.fullName || savedProfile.fullName || '',
       email: user.email || savedProfile.email || '',
       phone: user.phoneMasked || savedProfile.phone || '',
-      city: savedProfile.city || '',
-      state: savedProfile.state || '',
+      city: user.city ?? savedProfile.city ?? '',
+      state: user.state ?? savedProfile.state ?? '',
       avatarUrl: savedProfile.avatarUrl || (googleMatchesUser ? firebaseUser?.photoURL || '' : ''),
       dpdpConsentAccepted: true,
       twoFactorPreview: Boolean(savedProfile.twoFactorPreview ?? true),
     });
+    if (user.language === 'hi' || user.language === 'en') {
+      setLang(user.language);
+    }
     setVaultDocs(Array.isArray(savedVault) ? savedVault : []);
     const mappedRole = user.role === 'partner' ? 'partner' : 'customer';
     updateDevConfig({ role: mappedRole });

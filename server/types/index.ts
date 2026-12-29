@@ -110,6 +110,10 @@ export interface ServerUser {
   authSecurityVersion?: number;
   /** Optional epoch ms revocation boundary used for defense-in-depth and Firebase auth_time checks. */
   authRevokedBeforeMs?: number;
+  city?: string;
+  state?: string;
+  language?: 'en' | 'hi';
+  updatedAt?: string;
   createdAt: string;
 }
 
@@ -198,7 +202,8 @@ export type AuditAction =
   | 'admin_forced_logout'
   | 'account_disabled'
   | 'account_restored'
-  | 'auth_security_version_incremented';
+  | 'auth_security_version_incremented'
+  | 'profile_updated';
 
 export interface AuditEvent {
   id: string;

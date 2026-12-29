@@ -7,6 +7,13 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+/* Mobile-first safeguard: prevent accidental horizontal scroll at 320px-430px without breaking sticky headers */
+html,
+body {
+  overflow-x: clip;
+  max-width: 100vw;
+}
+
 /* Final Approved: Bharat Express + Crimson Sovereign */
 :root {
   --avelon-canvas: #faf6f5;

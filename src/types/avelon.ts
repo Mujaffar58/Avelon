@@ -647,11 +647,15 @@ export interface AuthUser {
   fullName: string;
   email: string;
   phoneMasked: string;
+  city?: string;
+  state?: string;
+  language?: 'en' | 'hi';
   role: AccountRole;
   status: AccountStatus;
   hasMpin: boolean;
   consent: ConsentRecord;
   partnerDetails?: PartnerDetails;
+  updatedAt?: string;
   createdAt: string;
 }
 

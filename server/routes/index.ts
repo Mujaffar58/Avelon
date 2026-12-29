@@ -47,6 +47,7 @@ import {
   handleAdminPasscodeLogin,
   handleAdminStatus,
   handleForgotPassword,
+  handleGetProfile,
   handleListSessions,
   handleLogin,
   handleLogout,
@@ -57,10 +58,12 @@ import {
   handlePrivacyCancelDeletion,
   handlePrivacyDeleteRequest,
   handlePrivacyExport,
+  handlePublicSupportConfig,
   handleRegister,
   handleResetPassword,
   handleRevokeOtherSessions,
   handleRevokeSession,
+  handleUpdateProfile,
 } from '../controllers/authController.js';
 import {
   handleDiscardCatalogueDraft,
@@ -173,6 +176,9 @@ apiRouter.post('/auth/forgot-password', passwordResetRateLimit, asyncHandler(han
 apiRouter.post('/auth/reset-password', passwordResetRateLimit, asyncHandler(handleResetPassword));
 apiRouter.post('/auth/logout', asyncHandler(handleLogout));
 apiRouter.get('/auth/me', requireAuth, asyncHandler(handleMe));
+apiRouter.get('/auth/profile', requireAuth, asyncHandler(handleGetProfile));
+apiRouter.patch('/auth/profile', requireAuth, asyncHandler(handleUpdateProfile));
+apiRouter.get('/support/config', asyncHandler(handlePublicSupportConfig));
 apiRouter.post('/auth/mpin/setup', requireAuth, mpinRateLimit, asyncHandler(handleMpinSetup));
 apiRouter.post('/auth/mpin/verify', requireAuth, mpinRateLimit, asyncHandler(handleMpinVerify));
 

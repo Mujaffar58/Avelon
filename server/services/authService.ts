@@ -73,13 +73,171 @@ export function serializeUser(user: ServerUser) {
     fullName: user.fullName,
     email: user.email,
     phoneMasked: user.phoneMasked,
+    city: user.city || '',
+    state: user.state || '',
+    language: user.language || 'en',
     role: user.role,
     status: user.status,
     hasMpin: Boolean(user.mpinHash),
     consent: user.consent,
     partnerDetails: user.partnerDetails,
+    updatedAt: user.updatedAt,
     createdAt: user.createdAt,
   };
+}
+
+const ALLOWED_PROFILE_KEYS = new Set(['fullName', 'phone', 'city', 'state', 'language']);
+const FORBIDDEN_PROFILE_KEYS = new Set([
+  'id',
+  'userId',
+  'uid',
+  'email',
+  'role',
+  'isAdmin',
+  'admin',
+  'permissions',
+  'status',
+  'password',
+  'passwordHash',
+  'mpin',
+  'mpinHash',
+  'failedPasswordAttempts',
+  'failedMpinAttempts',
+  'lockoutCount',
+  'lockedUntil',
+  'authSecurityVersion',
+  'authRevokedBeforeMs',
+  'passwordChangedAtMs',
+  'consent',
+  'partnerDetails',
+  'createdAt',
+]);
+
+export function applyCustomerProfileUpdate(
+  user: ServerUser,
+  rawInput: unknown
+):
+  | { ok: true; user: ServerUser; updatedFields: string[]; prevSnapshot: ServerUser }
+  | { ok: false; status: number; error: string } {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return { ok: false, status: 400, error: 'Profile update payload must be a JSON object.' };
+  }
+  const body = rawInput as Record<string, unknown>;
+  const keys = Object.keys(body);
+  if (keys.length === 0) {
+    return { ok: false, status: 400, error: 'Provide at least one profile field to update.' };
+  }
+
+  for (const key of keys) {
+    if (FORBIDDEN_PROFILE_KEYS.has(key)) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Field "${key}" is protected and cannot be modified here.`,
+      };
+    }
+    if (!ALLOWED_PROFILE_KEYS.has(key)) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Field "${key}" is not editable in profile settings.`,
+      };
+    }
+  }
+
+  const prevSnapshot = structuredClone(user);
+  const updatedFields: string[] = [];
+  let nextFullName = user.fullName;
+  let nextPhoneMasked = user.phoneMasked;
+  let nextCity = user.city || '';
+  let nextState = user.state || '';
+  let nextLanguage: 'en' | 'hi' = user.language || 'en';
+
+  if (Object.prototype.hasOwnProperty.call(body, 'fullName')) {
+    if (typeof body.fullName !== 'string') {
+      return { ok: false, status: 400, error: 'Full name must be text.' };
+    }
+    const trimmed = body.fullName.trim();
+    if (trimmed.length < 2 || trimmed.length > 100) {
+      return { ok: false, status: 400, error: 'Full name must be between 2 and 100 characters.' };
+    }
+    nextFullName = trimmed;
+    updatedFields.push('fullName');
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'phone')) {
+    if (typeof body.phone !== 'string') {
+      return { ok: false, status: 400, error: 'Mobile number must be text.' };
+    }
+    const trimmed = body.phone.trim();
+    if (trimmed.length > 0) {
+      const digits = trimmed.replace(/\D/g, '');
+      if (digits.length < 10 || digits.length > 15) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Please enter a valid 10 to 15 digit mobile number.',
+        };
+      }
+      nextPhoneMasked = maskPhone(trimmed);
+      updatedFields.push('phone');
+    } else {
+      nextPhoneMasked = '';
+      updatedFields.push('phone');
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'city')) {
+    if (typeof body.city !== 'string') {
+      return { ok: false, status: 400, error: 'City must be text.' };
+    }
+    const trimmed = body.city.trim();
+    if (trimmed.length > 80) {
+      return { ok: false, status: 400, error: 'City must be 80 characters or fewer.' };
+    }
+    nextCity = trimmed;
+    updatedFields.push('city');
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'state')) {
+    if (typeof body.state !== 'string') {
+      return { ok: false, status: 400, error: 'State must be text.' };
+    }
+    const trimmed = body.state.trim();
+    if (trimmed.length > 80) {
+      return { ok: false, status: 400, error: 'State must be 80 characters or fewer.' };
+    }
+    nextState = trimmed;
+    updatedFields.push('state');
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'language')) {
+    if (body.language !== 'en' && body.language !== 'hi') {
+      return { ok: false, status: 400, error: 'Language must be "en" or "hi".' };
+    }
+    nextLanguage = body.language;
+    updatedFields.push('language');
+  }
+
+  user.fullName = nextFullName;
+  user.phoneMasked = nextPhoneMasked;
+  user.city = nextCity;
+  user.state = nextState;
+  user.language = nextLanguage;
+  user.updatedAt = new Date().toISOString();
+
+  usersStore.set(user.id, user);
+  markUserDirty(user);
+  logAudit({
+    actorId: user.id,
+    actorLabel: user.fullName,
+    actorRole: user.role,
+    action: 'profile_updated',
+    targetSummary: `Updated profile fields: ${updatedFields.join(', ')}`,
+    outcome: 'success',
+  });
+
+  return { ok: true, user, updatedFields, prevSnapshot };
 }
 
 export function deriveDeviceLabel(req: Request): string {

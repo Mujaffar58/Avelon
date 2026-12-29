@@ -25,8 +25,10 @@ import {
   usersByEmailStore,
   usersStore,
 } from '../repositories/store.js';
+import { getPublicSupportConfig } from '../config/env.js';
 import {
   applyAsPartner,
+  applyCustomerProfileUpdate,
   buildDeletionRetentionMap,
   cancelDeletionWithPasswordAuthoritative,
   claimFirstRunAdmin,
@@ -163,6 +165,47 @@ export async function handleLogout(req: AuthedRequest, res: Response) {
 
 export function handleMe(req: AuthedRequest, res: Response) {
   return res.json({ user: serializeUser(req.user!) });
+}
+
+export function handleGetProfile(req: AuthedRequest, res: Response) {
+  const user = usersStore.get(req.user!.id) || req.user!;
+  return res.json({ user: serializeUser(user) });
+}
+
+export async function handleUpdateProfile(req: AuthedRequest, res: Response) {
+  const target = usersStore.get(req.user!.id);
+  const hadUser = Boolean(target);
+  if (!target) {
+    // Materialize Firebase-only user into usersStore before applying validated profile edits
+    const initial = { ...req.user!, consent: { ...req.user!.consent } };
+    usersStore.set(initial.id, initial);
+  }
+  const current = usersStore.get(req.user!.id)!;
+  const result = applyCustomerProfileUpdate(current, req.body);
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error });
+  }
+  try {
+    await flushOperationalStateAsync();
+  } catch {
+    if (hadUser) {
+      usersStore.set(result.user.id, result.prevSnapshot);
+    } else {
+      usersStore.delete(result.user.id);
+    }
+    return res.status(503).json({
+      error: 'Unable to save profile changes right now. Please try again.',
+    });
+  }
+  return res.json({
+    ok: true,
+    user: serializeUser(result.user),
+    updatedFields: result.updatedFields,
+  });
+}
+
+export function handlePublicSupportConfig(_req: AuthedRequest, res: Response) {
+  return res.json(getPublicSupportConfig());
 }
 
 export async function handleMpinSetup(req: AuthedRequest, res: Response) {

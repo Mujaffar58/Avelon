@@ -282,6 +282,36 @@ export async function fetchCurrentSession(scopeOverride?: SessionScope) {
   return result;
 }
 
+export async function updateCustomerProfile(input: {
+  fullName?: string;
+  phone?: string;
+  city?: string;
+  state?: string;
+  language?: 'en' | 'hi';
+}) {
+  return request<{ ok: boolean; user: AuthUser; updatedFields: string[] }>(
+    '/api/auth/profile',
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export interface PublicSupportConfigResponse {
+  deskName: string;
+  email: string | null;
+  phone: string | null;
+  hours: string | null;
+  whatsappMode: 'manual_desk';
+  hasPublicEmail: boolean;
+  hasPublicPhone: boolean;
+}
+
+export async function fetchPublicSupportConfig() {
+  return request<PublicSupportConfigResponse>('/api/support/config');
+}
+
 export async function logoutSession(scopeOverride?: SessionScope) {
   await request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, scopeOverride);
   setAuthToken(null);

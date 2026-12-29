@@ -3,6 +3,7 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { FirebaseProvider } from './context/FirebaseProvider';
 import { CatalogueProvider } from './context/CatalogueContext';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LanguageProvider } from './i18n/LanguageContext';
 import './index.css';
 
@@ -30,11 +31,13 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 }
 
 createRoot(document.getElementById('root')!).render(
-  <LanguageProvider>
-    <FirebaseProvider>
-      <CatalogueProvider>
-        <App />
-      </CatalogueProvider>
-    </FirebaseProvider>
-  </LanguageProvider>
+  <ErrorBoundary>
+    <LanguageProvider>
+      <FirebaseProvider>
+        <CatalogueProvider>
+          <App />
+        </CatalogueProvider>
+      </FirebaseProvider>
+    </LanguageProvider>
+  </ErrorBoundary>
 );
