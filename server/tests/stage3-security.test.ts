@@ -245,8 +245,13 @@ async function runMain() {
   process.env.VAULT_ENCRYPTION_KEY = vaultKey;
   delete process.env.ADMIN_PASSCODE;
 
-  const { initializePersistence, applicationsStore, paymentTransactionsStore, usersStore } =
-    await import('../repositories/store.js');
+  const {
+    initializePersistence,
+    applicationsStore,
+    flushOperationalState,
+    paymentTransactionsStore,
+    usersStore,
+  } = await import('../repositories/store.js');
   const { resetRateLimitersForTest } = await import('../middleware/rateLimit.js');
   const { PersistenceUnavailableError, savePersistedStateSync } =
     await import('../repositories/persistence.js');
@@ -614,6 +619,7 @@ async function runMain() {
       const staffUser = usersStore.get(String((regB.json.user as Record<string, unknown>).id))!;
       const prevRole = staffUser.role;
       staffUser.role = 'staff';
+      flushOperationalState();
       try {
         assert.equal((await apiFetch(baseUrl, '/api/admin/applications', { token: customerBToken })).status, 200);
         assert.equal((await apiFetch(baseUrl, '/api/admin/tickets', { token: customerBToken })).status, 200);
@@ -635,6 +641,7 @@ async function runMain() {
         );
       } finally {
         staffUser.role = prevRole;
+        flushOperationalState();
       }
     });
 

@@ -247,6 +247,11 @@ export interface FirestoreTransactionContext {
 export interface FirestoreDriver {
   listCollection(collectionPath: string): Promise<Array<{ id: string; data: Record<string, unknown> }>>;
   getDocument(collectionPath: string, docId: string): Promise<Record<string, unknown> | null>;
+  queryByFieldEquals?(
+    collectionPath: string,
+    field: string,
+    value: string | number | boolean
+  ): Promise<Array<{ id: string; data: Record<string, unknown> }>>;
   setDocument(
     collectionPath: string,
     docId: string,
@@ -436,6 +441,14 @@ function createRealFirestoreDriver(): FirestoreDriver {
       const db = getFirestoreAdminDb();
       const snap = await db.collection(collectionPath).doc(docId).get();
       return snap.exists ? ((snap.data() as Record<string, unknown>) || {}) : null;
+    },
+    async queryByFieldEquals(collectionPath, field, value) {
+      const db = getFirestoreAdminDb();
+      const snap = await db.collection(collectionPath).where(field, '==', value).get();
+      return snap.docs.map((d) => ({
+        id: d.id,
+        data: (d.data() as Record<string, unknown>) || {},
+      }));
     },
     async setDocument(collectionPath, docId, data, options) {
       validateFirestoreDocSize(collectionPath, docId, data);
@@ -832,6 +845,46 @@ export function loadPersistedStateSync(): PersistedStateSnapshot | null {
       backedUpTo: path.basename(backup),
     });
     return null;
+  }
+}
+
+/**
+ * Non-destructive strict reader for authoritative cross-instance auth checks in `local_journal` mode.
+ * Never renames or wipes the journal file on corruption; throws PersistenceUnavailableError so
+ * authentication fails closed with HTTP 503 instead of falling back to stale in-memory state.
+ */
+export function readPersistedStateSnapshotStrict(): {
+  exists: boolean;
+  snapshot: PersistedStateSnapshot | null;
+} {
+  if (getPersistenceBackendMode() === 'firestore') {
+    return { exists: false, snapshot: null };
+  }
+  const filePath = getJournalFilePath();
+  if (!fs.existsSync(filePath)) {
+    return { exists: false, snapshot: null };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<JournalEnvelopeV1 | JournalEnvelopeV2>;
+    if (parsed && parsed.schemaVersion === 2 && parsed.state) {
+      const env2 = parsed as JournalEnvelopeV2;
+      if (env2.integritySha256) {
+        const expected = computeStateIntegrityHash(env2.state);
+        if (expected !== env2.integritySha256) {
+          throw new Error('Journal integrity checksum mismatch');
+        }
+      }
+      return { exists: true, snapshot: env2.state };
+    }
+    if (parsed && parsed.schemaVersion === 1 && parsed.state) {
+      return { exists: true, snapshot: parsed.state };
+    }
+    throw new Error('Unexpected state journal schema version');
+  } catch (err) {
+    throw new PersistenceUnavailableError(
+      `Authoritative state journal unreadable: ${redactPersistenceError(err)}`
+    );
   }
 }
 

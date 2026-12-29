@@ -17,6 +17,7 @@ import {
   deleteAccountRestrictionDirty,
   deletionTombstonesStore,
   flushOperationalState,
+  getUserAuthSecurityVersion,
   isUserDeletionRestricted,
   logAudit,
   markPasswordResetTokenDirty,
@@ -25,6 +26,7 @@ import {
   markUserDirty,
   passwordResetTokensStore,
   pushNotification,
+  resolveAuthoritativeUserByEmail,
   runtimeState,
   sessionsStore,
   ticketsStore,
@@ -107,8 +109,12 @@ export function createSessionForUser(
   user: ServerUser,
   req: Request
 ): { rawToken: string; session: ServerSession } {
+  if (user.status === 'deletion_requested' || user.status === 'disabled') {
+    throw new Error('Cannot create session for restricted or disabled account.');
+  }
   const rawToken = generateSessionToken();
   const now = new Date();
+  const securityVersion = getUserAuthSecurityVersion(user);
   const session: ServerSession = {
     id: generateRefId('SES', 4),
     tokenHash: sha256Hex(rawToken),
@@ -119,6 +125,7 @@ export function createSessionForUser(
     createdAtMs: now.getTime(),
     lastActiveAt: 'Just now',
     revoked: false,
+    securityVersion,
   };
   sessionsStore.set(session.id, session);
   markSessionDirty(session);
@@ -588,11 +595,7 @@ export function applyAsPartner(
   return { ok: true as const, user, rawToken };
 }
 
-export function loginWithPassword(emailRaw: string, password: string, req: Request) {
-  const email = (emailRaw || '').trim().toLowerCase();
-  const userId = usersByEmailStore.get(email);
-  const user = userId ? usersStore.get(userId) : undefined;
-
+function finalizePasswordLogin(user: ServerUser, password: string, req: Request, restrictionBlocked: boolean) {
   if (!user || !user.passwordHash) {
     return {
       ok: false as const,
@@ -600,7 +603,7 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
       error: 'Invalid email or password.',
     };
   }
-  if (user.status === 'deletion_requested' || isUserDeletionRestricted(user.id)) {
+  if (user.status === 'deletion_requested' || restrictionBlocked || isUserDeletionRestricted(user.id)) {
     logAudit({
       actorId: user.id,
       actorLabel: user.fullName,
@@ -613,6 +616,21 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
       ok: false as const,
       status: 403,
       error: 'Your account is scheduled for deletion. Cancel the deletion request to restore sign-in access.',
+    };
+  }
+  if (user.status === 'disabled') {
+    logAudit({
+      actorId: user.id,
+      actorLabel: user.fullName,
+      actorRole: user.role,
+      action: 'login_failed',
+      targetSummary: 'Blocked login for disabled account',
+      outcome: 'blocked',
+    });
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Your account is disabled. Please contact support.',
     };
   }
   if (user.lockedUntil && Date.now() < user.lockedUntil) {
@@ -678,6 +696,47 @@ export function loginWithPassword(emailRaw: string, password: string, req: Reque
   return { ok: true as const, user, rawToken };
 }
 
+export function loginWithPassword(emailRaw: string, password: string, req: Request) {
+  const email = (emailRaw || '').trim().toLowerCase();
+  const userId = usersByEmailStore.get(email);
+  const user = userId ? usersStore.get(userId) : undefined;
+  if (!user) {
+    return { ok: false as const, status: 401, error: 'Invalid email or password.' };
+  }
+  return finalizePasswordLogin(user, password, req, false);
+}
+
+/**
+ * Authoritative cross-instance password login.
+ * Ensures that after a password reset on Server A, Server B immediately validates against the
+ * updated durable passwordHash and binds the new session to the incremented authSecurityVersion.
+ */
+export async function loginWithPasswordAuthoritative(emailRaw: string, password: string, req: Request) {
+  const resolved = await resolveAuthoritativeUserByEmail(emailRaw);
+  if (!resolved.ok) {
+    return {
+      ok: false as const,
+      status: 503,
+      error: 'Authentication service is temporarily unavailable. Please try again.',
+    };
+  }
+  if (!resolved.user) {
+    return { ok: false as const, status: 401, error: 'Invalid email or password.' };
+  }
+  const restrictionBlocked =
+    resolved.deletedTombstone || resolved.restriction?.status === 'deletion_requested';
+  if (resolved.restriction?.status === 'disabled') {
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Your account is disabled. Please contact support.',
+    };
+  }
+  usersStore.set(resolved.user.id, resolved.user);
+  usersByEmailStore.set(resolved.user.email.trim().toLowerCase(), resolved.user.id);
+  return finalizePasswordLogin(resolved.user, password, req, restrictionBlocked);
+}
+
 export function setupUserMpin(
   user: ServerUser,
   mpin: string,
@@ -716,6 +775,7 @@ export function setupUserMpin(
   }
   user.mpinHash = hashSecret(mpin);
   user.failedMpinAttempts = 0;
+  usersStore.set(user.id, user);
   markUserDirty(user);
   flushIfLocalJournal();
   logAudit({
@@ -738,14 +798,21 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
     const remaining = Math.max(0, MAX_FAILED_MPIN_ATTEMPTS - user.failedMpinAttempts);
     const forceLogout = remaining === 0;
     if (forceLogout) {
+      const nowMs = Date.now();
+      const nextVer = getUserAuthSecurityVersion(user) + 1;
+      user.authSecurityVersion = nextVer;
+      user.authRevokedBeforeMs = Math.max(user.authRevokedBeforeMs || 0, nowMs);
       for (const s of sessionsStore.values()) {
         if (s.userId === user.id) {
           s.revoked = true;
+          s.revokedAtMs = nowMs;
+          s.revokedReason = 'mpin_lockout';
           markSessionDirty(s);
         }
       }
       user.failedMpinAttempts = 0;
     }
+    usersStore.set(user.id, user);
     markUserDirty(user);
     flushIfLocalJournal();
     logAudit({
@@ -753,7 +820,9 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
       actorLabel: user.fullName,
       actorRole: user.role,
       action: 'mpin_failed',
-      targetSummary: forceLogout ? 'MPIN lockout triggered session revoke' : 'Invalid MPIN',
+      targetSummary: forceLogout
+        ? `MPIN lockout triggered global session revoke (authSecurityVersion=${user.authSecurityVersion})`
+        : 'Invalid MPIN',
       outcome: 'blocked',
     });
     return {
@@ -765,6 +834,7 @@ export function verifyUserMpin(user: ServerUser, mpin: string) {
     };
   }
   user.failedMpinAttempts = 0;
+  usersStore.set(user.id, user);
   markUserDirty(user);
   flushIfLocalJournal();
   logAudit({
@@ -1462,6 +1532,7 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
         }
 
         // --- WRITE PHASE (SINGLE ATOMIC COMMIT) ---
+        const nextSecurityVersion = getUserAuthSecurityVersion(user) + 1;
         const usedToken: PasswordResetTokenRecord = {
           ...rec,
           status: 'used',
@@ -1475,6 +1546,8 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
           lockedUntil: 0,
           status: user.status === 'locked' ? 'active' : user.status,
           passwordChangedAtMs: nowMs,
+          authSecurityVersion: nextSecurityVersion,
+          authRevokedBeforeMs: Math.max(user.authRevokedBeforeMs || 0, nowMs),
         };
 
         tx.set(tokenRef, usedToken as unknown as Record<string, unknown>, { merge: false });
@@ -1491,7 +1564,12 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
         const overflowSessions = activeSessions.slice(MAX_FIRESTORE_TX_SESSION_REVOCATIONS);
         const revokedSessions: ServerSession[] = [];
         for (const sess of revokedInTx) {
-          const updatedSess: ServerSession = { ...sess, revoked: true };
+          const updatedSess: ServerSession = {
+            ...sess,
+            revoked: true,
+            revokedAtMs: nowMs,
+            revokedReason: 'password_reset',
+          };
           tx.set(
             { collectionPath: 'serverSessions', docId: updatedSess.id },
             updatedSess as unknown as Record<string, unknown>,
@@ -1506,7 +1584,7 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
           actorLabel: updatedUser.fullName,
           actorRole: updatedUser.role,
           action: 'password_reset_completed',
-          targetSummary: `Password reset completed atomically; ${activeSessions.length} session(s) invalidated`,
+          targetSummary: `Password reset completed atomically; authSecurityVersion=${nextSecurityVersion}; ${activeSessions.length} session(s) invalidated`,
           outcome: 'success',
           timestamp: formatTimeAgo(new Date(nowMs)),
           createdAtMs: nowMs,
@@ -1640,6 +1718,7 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
           return { result: { kind: 'deletion_restricted', user }, persist: true };
         }
 
+        const nextSecurityVersion = getUserAuthSecurityVersion(user) + 1;
         rec.usedAtMs = nowMs;
         rec.status = 'used';
         rec.updatedAtIso = nowIso;
@@ -1648,11 +1727,15 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
         user.lockedUntil = 0;
         if (user.status === 'locked') user.status = 'active';
         user.passwordChangedAtMs = nowMs;
+        user.authSecurityVersion = nextSecurityVersion;
+        user.authRevokedBeforeMs = Math.max(user.authRevokedBeforeMs || 0, nowMs);
 
         let revokedCount = 0;
         for (const s of snapshot.sessions || []) {
           if (s.userId === user.id && !s.revoked) {
             s.revoked = true;
+            s.revokedAtMs = nowMs;
+            s.revokedReason = 'password_reset';
             revokedCount += 1;
           }
         }
@@ -1663,7 +1746,7 @@ export async function confirmPasswordReset(rawToken: string, newPassword: string
           actorLabel: user.fullName,
           actorRole: user.role,
           action: 'password_reset_completed',
-          targetSummary: `Password reset completed atomically; ${revokedCount} session(s) invalidated`,
+          targetSummary: `Password reset completed atomically; authSecurityVersion=${nextSecurityVersion}; ${revokedCount} session(s) invalidated`,
           outcome: 'success',
           timestamp: formatTimeAgo(new Date(nowMs)),
           createdAtMs: nowMs,
@@ -1760,4 +1843,200 @@ export function cancelDeletionWithPassword(emailRaw: string, password: string, r
     outcome: 'success',
   });
   return { ok: true as const, user, rawToken };
+}
+
+/**
+ * Atomically bumps `authSecurityVersion`, sets `authRevokedBeforeMs`, revokes all active
+ * durable sessions (up to Firestore tx cap; overflow still blocked immediately by version
+ * and cutoff timestamp), and records an audit event across all backend instances.
+ */
+export async function revokeAllSessionsAndBumpSecurityVersionGlobal(params: {
+  actorId: string;
+  actorLabel: string;
+  actorRole: AccountRole | 'system';
+  targetUserId: string;
+  reason: string;
+  auditAction: AuditEvent['action'];
+  setStatus?: ServerUser['status'];
+  keepSessionId?: string;
+}): Promise<
+  | { ok: true; newSecurityVersion: number; revokedSessions: number; user: ServerUser }
+  | { ok: false; status: 404 | 503; error: string }
+> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const mode = getPersistenceBackendMode();
+
+  if (mode === 'firestore') {
+    try {
+      const txRes = await runFirestoreTransaction<
+        | { kind: 'not_found' }
+        | {
+            kind: 'ok';
+            user: ServerUser;
+            newSecurityVersion: number;
+            revokedSessions: ServerSession[];
+            overflowSessions: ServerSession[];
+            totalActive: number;
+            auditEvent: AuditEvent;
+          }
+      >(async (tx) => {
+        const userRef = { collectionPath: 'users', docId: params.targetUserId };
+        const [rawUser, sessDocs] = await Promise.all([
+          tx.get(userRef),
+          tx.queryByFieldEquals('serverSessions', 'userId', params.targetUserId),
+        ]);
+        if (!rawUser) return { kind: 'not_found' };
+        const user = rawUser as unknown as ServerUser;
+        const newSecurityVersion = getUserAuthSecurityVersion(user) + 1;
+        const updatedUser: ServerUser = {
+          ...user,
+          ...(params.setStatus ? { status: params.setStatus } : {}),
+          authSecurityVersion: newSecurityVersion,
+          authRevokedBeforeMs: Math.max(user.authRevokedBeforeMs || 0, nowMs),
+        };
+        tx.set(userRef, updatedUser as unknown as Record<string, unknown>, { merge: false });
+
+        const targets = sessDocs
+          .map((d) => d.data as unknown as ServerSession)
+          .filter((s) => s && s.id && !s.revoked && s.id !== params.keepSessionId);
+        const inTx = targets.slice(0, MAX_FIRESTORE_TX_SESSION_REVOCATIONS);
+        const overflowSessions = targets.slice(MAX_FIRESTORE_TX_SESSION_REVOCATIONS);
+        const revokedSessions: ServerSession[] = [];
+        for (const sess of inTx) {
+          const nextSess: ServerSession = {
+            ...sess,
+            revoked: true,
+            revokedAtMs: nowMs,
+            revokedReason: params.reason,
+          };
+          tx.set(
+            { collectionPath: 'serverSessions', docId: nextSess.id },
+            nextSess as unknown as Record<string, unknown>,
+            { merge: false }
+          );
+          revokedSessions.push(nextSess);
+        }
+
+        const auditEvent: AuditEvent = {
+          id: generateRefId('AUD', 4),
+          actorId: params.actorId,
+          actorLabel: params.actorLabel,
+          actorRole: params.actorRole,
+          action: params.auditAction,
+          targetSummary: `Global revocation (${params.reason}) on ${params.targetUserId}; authSecurityVersion=${newSecurityVersion}; ${targets.length} session(s) invalidated`,
+          outcome: 'warning',
+          timestamp: formatTimeAgo(new Date(nowMs)),
+          createdAtMs: nowMs,
+          createdAtIso: nowIso,
+        };
+        tx.set(
+          { collectionPath: 'auditLogs', docId: auditEvent.id },
+          auditEvent as unknown as Record<string, unknown>,
+          { merge: false }
+        );
+
+        return {
+          kind: 'ok',
+          user: updatedUser,
+          newSecurityVersion,
+          revokedSessions,
+          overflowSessions,
+          totalActive: targets.length,
+          auditEvent,
+        };
+      });
+
+      if (txRes.kind === 'not_found') {
+        return { ok: false, status: 404, error: 'Account not found.' };
+      }
+      usersStore.set(txRes.user.id, txRes.user);
+      for (const s of txRes.revokedSessions) sessionsStore.set(s.id, s);
+      for (const s of txRes.overflowSessions) {
+        const nextSess: ServerSession = {
+          ...s,
+          revoked: true,
+          revokedAtMs: nowMs,
+          revokedReason: params.reason,
+        };
+        sessionsStore.set(nextSess.id, nextSess);
+        markSessionDirty(nextSess);
+      }
+      auditLogStore.unshift(txRes.auditEvent);
+      if (auditLogStore.length > 500) auditLogStore.length = 500;
+      return {
+        ok: true,
+        newSecurityVersion: txRes.newSecurityVersion,
+        revokedSessions: txRes.totalActive,
+        user: txRes.user,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Unable to apply global session revocation right now. Please try again.',
+      };
+    }
+  }
+
+  try {
+    const localRes = await withLocalJournalTransaction<
+      | { kind: 'not_found' }
+      | { kind: 'ok'; user: ServerUser; newSecurityVersion: number; revokedCount: number }
+    >(buildSnapshot, (snapshot) => {
+      const user = (snapshot.users || []).find((u) => u.id === params.targetUserId);
+      if (!user) return { result: { kind: 'not_found' }, persist: false };
+      const newSecurityVersion = getUserAuthSecurityVersion(user) + 1;
+      user.authSecurityVersion = newSecurityVersion;
+      user.authRevokedBeforeMs = Math.max(user.authRevokedBeforeMs || 0, nowMs);
+      if (params.setStatus) user.status = params.setStatus;
+
+      let revokedCount = 0;
+      for (const s of snapshot.sessions || []) {
+        if (s.userId === user.id && !s.revoked && s.id !== params.keepSessionId) {
+          s.revoked = true;
+          s.revokedAtMs = nowMs;
+          s.revokedReason = params.reason;
+          revokedCount += 1;
+        }
+      }
+
+      const auditEvent: AuditEvent = {
+        id: generateRefId('AUD', 4),
+        actorId: params.actorId,
+        actorLabel: params.actorLabel,
+        actorRole: params.actorRole,
+        action: params.auditAction,
+        targetSummary: `Global revocation (${params.reason}) on ${params.targetUserId}; authSecurityVersion=${newSecurityVersion}; ${revokedCount} session(s) invalidated`,
+        outcome: 'warning',
+        timestamp: formatTimeAgo(new Date(nowMs)),
+        createdAtMs: nowMs,
+        createdAtIso: nowIso,
+      };
+      snapshot.auditLogs = [auditEvent, ...(snapshot.auditLogs || [])].slice(0, 500);
+      return {
+        result: { kind: 'ok', user: { ...user }, newSecurityVersion, revokedCount },
+        persist: true,
+      };
+    });
+
+    if (localRes.persisted) {
+      applySnapshot(localRes.snapshot);
+    }
+    if (localRes.result.kind === 'not_found') {
+      return { ok: false, status: 404, error: 'Account not found.' };
+    }
+    return {
+      ok: true,
+      newSecurityVersion: localRes.result.newSecurityVersion,
+      revokedSessions: localRes.result.revokedCount,
+      user: localRes.result.user,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      error: 'Unable to apply global session revocation right now. Please try again.',
+    };
+  }
 }

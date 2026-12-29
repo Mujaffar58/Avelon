@@ -5,17 +5,14 @@ import {
   FIREBASE_CONFIG,
   IS_PRODUCTION,
   SESSION_TTL_MS,
-  getPersistenceBackendMode,
   shouldCheckFirebaseRevocation,
 } from '../config/env.js';
 import {
-  accountRestrictionsStore,
-  flushOperationalState,
-  isUserDeletionRestricted,
+  getUserAuthSecurityVersion,
   logAudit,
-  markSessionDirty,
+  persistSessionRevocationAuthoritative,
+  resolveAuthoritativeSession,
   resolveAuthoritativeUserRecord,
-  revokeAllSessionsForUser,
   sessionsStore,
   usersStore,
 } from '../repositories/store.js';
@@ -62,20 +59,47 @@ export interface VerifiedFirebaseToken {
   name: string;
   emailVerified: boolean;
   claimsRole?: AccountRole;
+  authTimeMs?: number;
+  iatMs?: number;
+  issuer?: string;
+  audience?: string;
+}
+
+type FirebaseTokenVerifierFn = (idToken: string) => Promise<VerifiedFirebaseToken | null>;
+let testFirebaseTokenVerifier: FirebaseTokenVerifierFn | null = null;
+
+/** Strictly for automated tests when NODE_ENV=test or AVELON_TEST_MODE=1. Never active in production. */
+export function setFirebaseTokenVerifierForTest(verifier: FirebaseTokenVerifierFn | null): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.AVELON_TEST_MODE !== '1') {
+    return;
+  }
+  testFirebaseTokenVerifier = verifier;
 }
 
 /**
  * Verifies a Firebase ID token strictly against Google public keys via firebase-admin.
+ * Explicitly verifies issuer, audience/projectId, expiry, and extracts `auth_time`/`iat`
+ * for backend revocation-boundary enforcement.
  * Roles are derived ONLY from trusted server-controlled custom claims (verified emails only)
- * or the persisted server-side role record keyed by verified `uid` — NEVER from hardcoded emails.
+ * or the authoritative persisted server-side role record keyed by verified `uid` — NEVER from
+ * process-local caches or hardcoded emails.
  */
 export async function verifyFirebaseIdToken(
   idToken: string
 ): Promise<VerifiedFirebaseToken | null> {
-  if (!firebaseAdminApp || !idToken || !JWT_LIKE_RE.test(idToken)) return null;
+  if (!idToken || !JWT_LIKE_RE.test(idToken)) return null;
+  if (testFirebaseTokenVerifier) {
+    return testFirebaseTokenVerifier(idToken);
+  }
+  if (!firebaseAdminApp) return null;
   try {
     const checkRevoked = shouldCheckFirebaseRevocation();
     const decoded = await getAdminAuth(firebaseAdminApp).verifyIdToken(idToken, checkRevoked);
+    const expectedProjectId = FIREBASE_CONFIG.projectId;
+    if (expectedProjectId) {
+      if (decoded.aud !== expectedProjectId) return null;
+      if (decoded.iss !== `https://securetoken.google.com/${expectedProjectId}`) return null;
+    }
     const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
     const emailVerified = Boolean(decoded.email_verified);
 
@@ -90,13 +114,14 @@ export async function verifyFirebaseIdToken(
       }
     }
 
-    // Server-side role record lookup keyed by verified UID (never by email or client header)
-    if (!claimsRole) {
-      const storedUser = usersStore.get(decoded.uid);
-      if (storedUser && storedUser.role && storedUser.role !== 'customer') {
-        claimsRole = storedUser.role;
-      }
-    }
+    const authTimeMs =
+      typeof decoded.auth_time === 'number' && Number.isFinite(decoded.auth_time)
+        ? decoded.auth_time * 1000
+        : undefined;
+    const iatMs =
+      typeof decoded.iat === 'number' && Number.isFinite(decoded.iat)
+        ? decoded.iat * 1000
+        : undefined;
 
     return {
       uid: decoded.uid,
@@ -104,6 +129,10 @@ export async function verifyFirebaseIdToken(
       name: typeof decoded.name === 'string' ? decoded.name : email.split('@')[0] || 'Citizen',
       emailVerified,
       claimsRole,
+      authTimeMs,
+      iatMs,
+      issuer: typeof decoded.iss === 'string' ? decoded.iss : undefined,
+      audience: typeof decoded.aud === 'string' ? decoded.aud : undefined,
     };
   } catch {
     return null;
@@ -282,49 +311,99 @@ function synthesizeFirebaseUser(
   };
 }
 
-function lookupSessionByToken(rawToken: string): { user: ServerUser; session: ServerSession } | null {
-  if (!rawToken) return null;
-  const tokenHash = sha256Hex(rawToken);
-  for (const s of sessionsStore.values()) {
-    if (s.tokenHash === tokenHash && !s.revoked) {
-      if (Date.now() - s.createdAtMs > SESSION_TTL_MS) {
-        s.revoked = true;
-        markSessionDirty(s);
-        if (getPersistenceBackendMode() === 'local_journal') {
-          try {
-            flushOperationalState();
-          } catch {
-            // ignore secondary flush error on expiry cleanup
-          }
-        }
-        return null;
-      }
-      const user = usersStore.get(s.userId);
-      if (!user) return null;
-      if (user.status === 'deletion_requested' || isUserDeletionRestricted(s.userId)) {
-        s.revoked = true;
-        markSessionDirty(s);
-        return null;
-      }
-      if (
-        typeof user.passwordChangedAtMs === 'number' &&
-        user.passwordChangedAtMs > 0 &&
-        s.createdAtMs < user.passwordChangedAtMs
-      ) {
-        s.revoked = true;
-        markSessionDirty(s);
-        return null;
-      }
-      s.lastActiveAt = formatTimeAgo(new Date());
-      return { user, session: s };
-    }
+type AuthoritativeSessionCheckResult =
+  | { ok: true; user: ServerUser; session: ServerSession }
+  | { ok: false; status: 401 | 403 | 503; error: string };
+
+/**
+ * Authoritative cross-instance opaque-session validation.
+ * 1. Hashes the presented raw token with SHA-256 (never logs raw tokens).
+ * 2. Reads the durable session record and authoritative user + restriction state directly
+ *    from persistent storage (Firestore or shared local_journal). NEVER relies on process-local
+ *    `sessionsStore` or `usersStore`.
+ * 3. Fails closed with HTTP 503 on database outage without falling back to stale caches.
+ * 4. Performs ZERO database writes on healthy authenticated requests to avoid write amplification.
+ */
+async function validateSessionTokenAuthoritative(
+  rawToken: string
+): Promise<AuthoritativeSessionCheckResult> {
+  if (!rawToken) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
   }
-  return null;
+  const tokenHash = sha256Hex(rawToken);
+  const resolved = await resolveAuthoritativeSession(tokenHash);
+  if (!resolved.ok) {
+    logger.error('session_authoritative_lookup_failed', {
+      reason: 'persistence_unavailable',
+    });
+    return {
+      ok: false,
+      status: 503,
+      error: 'Authentication service is temporarily unavailable. Please try again.',
+    };
+  }
+
+  const { session, user, restriction, deletedTombstone } = resolved;
+  if (!session || session.revoked) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+
+  if (Date.now() - session.createdAtMs > SESSION_TTL_MS) {
+    // Best-effort durable expiry cleanup; never blocks rejection
+    persistSessionRevocationAuthoritative(session.id, session.userId, 'expired').catch(() => undefined);
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+
+  if (!user) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+
+  if (
+    deletedTombstone ||
+    restriction?.status === 'deletion_requested' ||
+    user.status === 'deletion_requested'
+  ) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+
+  // Primary cross-instance revocation guard: monotonic server-controlled security version
+  const currentSecurityVersion = getUserAuthSecurityVersion(user);
+  const sessionSecurityVersion =
+    typeof session.securityVersion === 'number' && Number.isFinite(session.securityVersion)
+      ? Math.max(0, Math.floor(session.securityVersion))
+      : 0;
+  if (sessionSecurityVersion !== currentSecurityVersion) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+
+  // Defense-in-depth timestamp revocation boundaries
+  if (
+    typeof user.passwordChangedAtMs === 'number' &&
+    user.passwordChangedAtMs > 0 &&
+    session.createdAtMs < user.passwordChangedAtMs
+  ) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+  if (
+    typeof user.authRevokedBeforeMs === 'number' &&
+    user.authRevokedBeforeMs > 0 &&
+    session.createdAtMs < user.authRevokedBeforeMs
+  ) {
+    return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+  }
+
+  if (user.status === 'disabled' || restriction?.status === 'disabled') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Account access is disabled. Please contact support.',
+    };
+  }
+
+  return { ok: true, user, session };
 }
 
-export function findActiveSession(
-  req: Request
-): { user: ServerUser; session: ServerSession; viaCookie: boolean } | null {
+function extractRawOpaqueToken(req: Request): { rawToken: string; viaCookie: boolean } | null {
   const authHeader = String(req.headers.authorization || '').trim();
   if (authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
@@ -333,8 +412,7 @@ export function findActiveSession(
     if (authType === 'firebase' || JWT_LIKE_RE.test(token)) {
       return null;
     }
-    const found = lookupSessionByToken(token);
-    return found ? { ...found, viaCookie: false } : null;
+    return token ? { rawToken: token, viaCookie: false } : null;
   }
 
   const cookies = parseCookies(req.headers.cookie);
@@ -350,9 +428,73 @@ export function findActiveSession(
       cookies[LEGACY_SESSION_COOKIE] ||
       '';
   }
-  if (!rawToken) return null;
-  const found = lookupSessionByToken(rawToken);
-  return found ? { ...found, viaCookie: true } : null;
+  return rawToken ? { rawToken, viaCookie: true } : null;
+}
+
+/**
+ * Authoritative cross-instance lookup used by logout and explicit session termination paths.
+ * Returns `unavailable: true` on persistence outage so callers fail closed with HTTP 503.
+ */
+export async function findActiveSessionAuthoritative(req: Request): Promise<
+  | { ok: true; active: { user: ServerUser; session: ServerSession; viaCookie: boolean } | null }
+  | { ok: false; status: 503; error: string }
+> {
+  const extracted = extractRawOpaqueToken(req);
+  if (!extracted) return { ok: true, active: null };
+  const check = await validateSessionTokenAuthoritative(extracted.rawToken);
+  if (!check.ok) {
+    if (check.status === 503) {
+      return { ok: false, status: 503, error: check.error };
+    }
+    return { ok: true, active: null };
+  }
+  return {
+    ok: true,
+    active: {
+      user: check.user,
+      session: check.session,
+      viaCookie: extracted.viaCookie,
+    },
+  };
+}
+
+/**
+ * Legacy synchronous helper kept strictly for non-security optional display contexts.
+ * Protected routes and logout MUST use `authenticateRequest()` / `findActiveSessionAuthoritative()`.
+ */
+export function findActiveSession(
+  req: Request
+): { user: ServerUser; session: ServerSession; viaCookie: boolean } | null {
+  const extracted = extractRawOpaqueToken(req);
+  if (!extracted) return null;
+  const tokenHash = sha256Hex(extracted.rawToken);
+  for (const s of sessionsStore.values()) {
+    if (s.tokenHash === tokenHash && !s.revoked) {
+      if (Date.now() - s.createdAtMs > SESSION_TTL_MS) return null;
+      const user = usersStore.get(s.userId);
+      if (!user) return null;
+      if (user.status === 'deletion_requested' || user.status === 'disabled') return null;
+      const currentVer = getUserAuthSecurityVersion(user);
+      const sessVer = typeof s.securityVersion === 'number' ? s.securityVersion : 0;
+      if (sessVer !== currentVer) return null;
+      if (
+        typeof user.passwordChangedAtMs === 'number' &&
+        user.passwordChangedAtMs > 0 &&
+        s.createdAtMs < user.passwordChangedAtMs
+      ) {
+        return null;
+      }
+      if (
+        typeof user.authRevokedBeforeMs === 'number' &&
+        user.authRevokedBeforeMs > 0 &&
+        s.createdAtMs < user.authRevokedBeforeMs
+      ) {
+        return null;
+      }
+      return { user, session: s, viaCookie: extracted.viaCookie };
+    }
+  }
+  return null;
 }
 
 interface AuthResolution {
@@ -403,26 +545,70 @@ export async function authenticateRequest(req: AuthedRequest): Promise<AuthResol
       }
       const authoritative = await resolveAuthoritativeUserRecord(verified.uid);
       if (!authoritative.ok) {
-        logger.error('firebase_account_status_lookup_failed', { uid: verified.uid });
+        logger.error('firebase_account_status_lookup_failed', { reason: 'persistence_unavailable' });
         return {
           ok: false,
           status: 503,
-          error: authoritative.error,
+          error: 'Authentication service is temporarily unavailable. Please try again.',
         };
       }
       if (
         authoritative.deletedTombstone ||
         authoritative.restriction?.status === 'deletion_requested' ||
-        authoritative.user?.status === 'deletion_requested' ||
-        accountRestrictionsStore.get(verified.uid)?.status === 'deletion_requested'
+        authoritative.user?.status === 'deletion_requested'
       ) {
-        revokeAllSessionsForUser(verified.uid);
         return {
           ok: false,
           status: 403,
           error: 'Account deletion request is pending. Use the cancellation flow to restore access.',
         };
       }
+      if (
+        authoritative.user?.status === 'disabled' ||
+        authoritative.restriction?.status === 'disabled'
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Account access is disabled. Please contact support.',
+        };
+      }
+      if (authoritative.restriction?.status === 'locked') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Account access is temporarily restricted. Please contact support.',
+        };
+      }
+
+      // Enforce authoritative AVELON revocation boundary against Firebase auth_time / iat
+      const revocationBoundaryMs = Math.max(
+        typeof authoritative.user?.passwordChangedAtMs === 'number'
+          ? authoritative.user.passwordChangedAtMs
+          : 0,
+        typeof authoritative.user?.authRevokedBeforeMs === 'number'
+          ? authoritative.user.authRevokedBeforeMs
+          : 0
+      );
+      if (revocationBoundaryMs > 0) {
+        const tokenAuthMs = verified.authTimeMs ?? verified.iatMs ?? 0;
+        if (tokenAuthMs <= 0 || tokenAuthMs < revocationBoundaryMs) {
+          logAudit({
+            actorId: verified.uid,
+            actorLabel: 'Bearer Auth Gate',
+            actorRole: authoritative.user?.role || 'customer',
+            action: 'auth_token_invalid',
+            targetSummary: `Rejected Firebase ID token predating revocation boundary on ${req.method} ${req.path}`,
+            outcome: 'blocked',
+          });
+          return {
+            ok: false,
+            status: 401,
+            error: 'Your session has expired after a security update. Please sign in again.',
+          };
+        }
+      }
+
       const user = synthesizeFirebaseUser(verified, authoritative.user);
       return {
         ok: true,
@@ -440,46 +626,50 @@ export async function authenticateRequest(req: AuthedRequest): Promise<AuthResol
       };
     }
 
-    // Legacy opaque session Bearer token (strictly checked against persisted sessionsStore)
-    const found = lookupSessionByToken(token);
-    if (!found) {
-      return { ok: false, status: 401, error: 'Invalid or expired session token.' };
+    // Opaque session Bearer token (strictly checked against durable persistence)
+    const checked = await validateSessionTokenAuthoritative(token);
+    if (!checked.ok) {
+      return { ok: false, status: checked.status, error: checked.error };
     }
     return {
       ok: true,
-      user: found.user,
-      session: found.session,
+      user: checked.user,
+      session: checked.session,
       caller: {
-        id: found.user.id,
-        fullName: found.user.fullName,
-        email: found.user.email,
-        role: found.user.role,
+        id: checked.user.id,
+        fullName: checked.user.fullName,
+        email: checked.user.email,
+        role: checked.user.role,
         authSource: 'session',
       },
       viaCookie: false,
     };
   }
 
-  // Scoped HttpOnly cookie authentication (CSRF checked on all mutations)
-  const active = findActiveSession(req);
-  if (!active) {
+  // Scoped HttpOnly cookie authentication (authoritative durable check + CSRF on mutations)
+  const extracted = extractRawOpaqueToken(req);
+  if (!extracted) {
     return { ok: false, status: 401, error: 'Authentication required. Please sign in.' };
   }
-  if (active.viaCookie && !isSameOriginMutation(req)) {
+  const checked = await validateSessionTokenAuthoritative(extracted.rawToken);
+  if (!checked.ok) {
+    return { ok: false, status: checked.status, error: checked.error };
+  }
+  if (extracted.viaCookie && !isSameOriginMutation(req)) {
     return { ok: false, status: 403, error: 'Cross-origin mutation blocked.' };
   }
   return {
     ok: true,
-    user: active.user,
-    session: active.session,
+    user: checked.user,
+    session: checked.session,
     caller: {
-      id: active.user.id,
-      fullName: active.user.fullName,
-      email: active.user.email,
-      role: active.user.role,
+      id: checked.user.id,
+      fullName: checked.user.fullName,
+      email: checked.user.email,
+      role: checked.user.role,
       authSource: 'session',
     },
-    viaCookie: active.viaCookie,
+    viaCookie: extracted.viaCookie,
   };
 }
 

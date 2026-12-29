@@ -185,6 +185,7 @@ async function main() {
     passwordResetTokensStore,
     reloadOperationalStateFromPersistence,
     resolveAuthoritativeUserRecord,
+    sessionsStore,
     ticketsStore,
     usersByEmailStore,
     usersStore,
@@ -273,6 +274,7 @@ async function main() {
       createdAt: 'Today',
     });
     usersByEmailStore.set('staff@stage611.test', staffId);
+    flushOperationalState();
     const staffLogin = await apiFetch(baseUrl, '/api/auth/login', {
       method: 'POST',
       body: { email: 'staff@stage611.test', password: 'StaffPassword!1' },
@@ -379,12 +381,27 @@ async function main() {
 
     await test('6.1.1-A', 'Deletion request rolls back in-memory mutations when Firestore commit fails (HTTP 503)', async () => {
       const fakeFs = createFakeFirestoreDriver();
+      const targetUid = custAId;
+      const preUser = structuredClone(usersStore.get(targetUid)!);
+      await fakeFs.driver.setDocument(
+        'users',
+        targetUid,
+        preUser as unknown as Record<string, unknown>
+      );
+      for (const s of sessionsStore.values()) {
+        if (s.userId === targetUid) {
+          await fakeFs.driver.setDocument(
+            'serverSessions',
+            s.id,
+            structuredClone(s) as unknown as Record<string, unknown>
+          );
+        }
+      }
       fakeFs.setFailCommitBatch(true);
       const prevMode = process.env.PERSISTENCE_BACKEND;
       process.env.PERSISTENCE_BACKEND = 'firestore';
       setPersistenceDriversForTest({ firestore: fakeFs.driver });
       try {
-        const targetUid = custAId;
         const preStatus = usersStore.get(targetUid)?.status;
         const delRes = await apiFetch(baseUrl, '/api/privacy/delete-request', {
           method: 'POST',
@@ -393,6 +410,7 @@ async function main() {
         });
         assert.equal(delRes.status, 503);
         assert.equal(usersStore.get(targetUid)?.status, preStatus);
+        assert.equal(usersStore.get(targetUid)?.authSecurityVersion, preUser.authSecurityVersion);
         assert.equal(accountRestrictionsStore.has(targetUid), false);
       } finally {
         process.env.PERSISTENCE_BACKEND = prevMode;

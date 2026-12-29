@@ -730,6 +730,7 @@ async function run() {
       const userObj = usersStore.get(ownerUserId)!;
       freshSess.createdAtMs = (userObj.passwordChangedAtMs || Date.now()) - 5000;
       freshSess.revoked = false;
+      flushOperationalState();
       const cutoffCheck = await apiFetch(baseUrl, '/api/auth/me', {
         token: freshLogin.json.token,
       });

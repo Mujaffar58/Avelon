@@ -217,6 +217,7 @@ async function run() {
         reviewedAt: new Date().toISOString(),
       };
     }
+    await flushOperationalStateAsync();
     const login = await apiFetch(baseUrl, '/api/auth/login', {
       method: 'POST',
       body: { email, password },

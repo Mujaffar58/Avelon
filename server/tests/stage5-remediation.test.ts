@@ -88,6 +88,7 @@ async function run() {
   const {
     initializePersistence,
     applicationsStore,
+    flushOperationalState,
     paymentTransactionsStore,
     usersStore,
   } = await import('../repositories/store.js');
@@ -168,6 +169,7 @@ async function run() {
         reviewedAt: new Date().toISOString(),
       };
     }
+    flushOperationalState();
     const login = await apiFetch(baseUrl, '/api/auth/login', {
       method: 'POST',
       headers: role === 'admin' ? { 'X-Avelon-Scope': 'admin' } : {},

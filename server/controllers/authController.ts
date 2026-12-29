@@ -1,7 +1,7 @@
 import type { Response } from 'express';
 import {
   clearScopedSessionCookies,
-  findActiveSession,
+  findActiveSessionAuthoritative,
   isSameOriginMutation,
   revokeFirebaseRefreshTokensIfSupported,
   roleToScope,
@@ -12,10 +12,12 @@ import {
   accountRestrictionsStore,
   deleteAccountRestrictionDirty,
   flushOperationalStateAsync,
+  getUserAuthSecurityVersion,
+  listActiveSessionsForUserAuthoritative,
   logAudit,
   markAccountRestrictionDirty,
-  markSessionDirty,
   markUserDirty,
+  persistSessionRevocationAuthoritative,
   resolveAuthoritativeUserRecord,
   revokeAllSessionsForUser,
   sessionsStore,
@@ -31,9 +33,10 @@ import {
   exportUserPrivacyData,
   getAdminSetupStatus,
   loginAdminWithPasscode,
-  loginWithPassword,
+  loginWithPasswordAuthoritative,
   registerCustomer,
   requestPasswordReset,
+  revokeAllSessionsAndBumpSecurityVersionGlobal,
   serializeUser,
   setupUserMpin,
   verifyUserMpin,
@@ -83,34 +86,65 @@ export async function handlePartnerApply(req: AuthedRequest, res: Response) {
 }
 
 export async function handleLogin(req: AuthedRequest, res: Response) {
-  const result = loginWithPassword(
+  const result = await loginWithPasswordAuthoritative(
     String(req.body?.email || ''),
     String(req.body?.password || ''),
     req
   );
-  await flushOperationalStateAsync();
   if (!result.ok) {
+    if (result.status !== 503) {
+      try {
+        await flushOperationalStateAsync();
+      } catch {
+        // Preserve explicit auth error status
+      }
+    }
     return res.status(result.status).json({
       error: result.error,
-      attemptsRemaining: result.attemptsRemaining,
-      retryAfterSeconds: result.retryAfterSeconds,
+      attemptsRemaining: 'attemptsRemaining' in result ? result.attemptsRemaining : undefined,
+      retryAfterSeconds: 'retryAfterSeconds' in result ? result.retryAfterSeconds : undefined,
     });
   }
+  await flushOperationalStateAsync();
   setScopedSessionCookie(res, req, result.user.role, result.rawToken);
   return res.json({ user: serializeUser(result.user), token: result.rawToken });
 }
 
 export async function handleLogout(req: AuthedRequest, res: Response) {
-  const active = findActiveSession(req);
+  const lookup = await findActiveSessionAuthoritative(req);
+  if (!lookup.ok) {
+    return res.status(lookup.status).json({ error: lookup.error });
+  }
+  const active = lookup.active;
   if (active && active.viaCookie && !isSameOriginMutation(req)) {
     return res.status(403).json({ error: 'Cross-origin logout blocked.' });
   }
   let scope: SessionScope | undefined;
   if (active) {
-    active.session.revoked = true;
-    markSessionDirty(active.session);
+    const rev = await persistSessionRevocationAuthoritative(
+      active.session.id,
+      active.user.id,
+      'logout'
+    );
+    if (!rev.ok) {
+      return res.status(503).json({ error: rev.error });
+    }
     scope = roleToScope(active.user.role);
-    await flushOperationalStateAsync();
+    if (rev.status === 'revoked') {
+      logAudit({
+        actorId: active.user.id,
+        actorLabel: active.user.fullName,
+        actorRole: active.user.role,
+        action: 'logout',
+        targetSummary: `Session ${active.session.id} logged out durably`,
+        outcome: 'success',
+      });
+      try {
+        await flushOperationalStateAsync();
+      } catch {
+        // Session revocation already committed durably; do not leak secondary audit flush failure
+      }
+    }
   }
   clearScopedSessionCookies(res, req, scope);
   return res.json({ ok: true });
@@ -148,9 +182,14 @@ export async function handleMpinVerify(req: AuthedRequest, res: Response) {
   return res.json({ ok: true, unlocked: true, user: serializeUser(req.user!) });
 }
 
-export function handleListSessions(req: AuthedRequest, res: Response) {
-  const sessions = Array.from(sessionsStore.values())
-    .filter((s) => s.userId === req.user!.id && !s.revoked)
+export async function handleListSessions(req: AuthedRequest, res: Response) {
+  const loaded = await listActiveSessionsForUserAuthoritative(req.user!.id);
+  if (!loaded.ok) {
+    return res.status(503).json({ error: loaded.error });
+  }
+  const currentSecVer = getUserAuthSecurityVersion(req.user);
+  const sessions = loaded.sessions
+    .filter((s) => (typeof s.securityVersion === 'number' ? s.securityVersion : 0) === currentSecVer)
     .map((s) => ({
       id: s.id,
       deviceLabel: s.deviceLabel,
@@ -164,35 +203,95 @@ export function handleListSessions(req: AuthedRequest, res: Response) {
 
 export async function handleRevokeSession(req: AuthedRequest, res: Response) {
   const sessionId = String(req.params.id || '');
-  const s = sessionsStore.get(sessionId);
-  if (!s || s.userId !== req.user!.id) {
+  const rev = await persistSessionRevocationAuthoritative(
+    sessionId,
+    req.user!.id,
+    'session_revoked'
+  );
+  if (!rev.ok) {
+    return res.status(503).json({ error: rev.error });
+  }
+  if (rev.status === 'not_found' || rev.status === 'forbidden') {
     return res.status(404).json({ error: 'Session not found.' });
   }
-  s.revoked = true;
-  markSessionDirty(s);
-  logAudit({
-    actorId: req.user!.id,
-    actorLabel: req.user!.fullName,
-    actorRole: req.user!.role,
-    action: 'session_revoked',
-    targetSummary: `Session ${sessionId} revoked`,
-    outcome: 'success',
-  });
-  await flushOperationalStateAsync();
-  return res.json({ ok: true, revokedCurrent: s.id === req.session?.id });
+  if (rev.status === 'revoked') {
+    logAudit({
+      actorId: req.user!.id,
+      actorLabel: req.user!.fullName,
+      actorRole: req.user!.role,
+      action: 'session_revoked',
+      targetSummary: `Session ${sessionId} revoked durably`,
+      outcome: 'success',
+    });
+    try {
+      await flushOperationalStateAsync();
+    } catch {
+      // Primary session revocation already committed durably
+    }
+  }
+  return res.json({ ok: true, revokedCurrent: sessionId === req.session?.id });
 }
 
 export async function handleRevokeOtherSessions(req: AuthedRequest, res: Response) {
+  const loaded = await listActiveSessionsForUserAuthoritative(req.user!.id);
+  if (!loaded.ok) {
+    return res.status(503).json({ error: loaded.error });
+  }
   let count = 0;
-  for (const s of sessionsStore.values()) {
-    if (s.userId === req.user!.id && s.id !== req.session?.id && !s.revoked) {
-      s.revoked = true;
-      markSessionDirty(s);
-      count += 1;
+  for (const s of loaded.sessions) {
+    if (s.id === req.session?.id) continue;
+    const rev = await persistSessionRevocationAuthoritative(s.id, req.user!.id, 'revoke_others');
+    if (!rev.ok) {
+      return res.status(503).json({ error: rev.error });
+    }
+    if (rev.status === 'revoked') count += 1;
+  }
+  if (count > 0) {
+    logAudit({
+      actorId: req.user!.id,
+      actorLabel: req.user!.fullName,
+      actorRole: req.user!.role,
+      action: 'session_revoked',
+      targetSummary: `Revoked ${count} other active session(s)`,
+      outcome: 'success',
+    });
+    try {
+      await flushOperationalStateAsync();
+    } catch {
+      // Revocations already committed durably
     }
   }
-  if (count > 0) await flushOperationalStateAsync();
   return res.json({ ok: true, revokedCount: count });
+}
+
+export async function handleAdminForceLogout(req: AuthedRequest, res: Response) {
+  const targetUserId = String(req.params.userId || '').trim();
+  if (!targetUserId) {
+    return res.status(400).json({ error: 'Target userId is required.' });
+  }
+  const disable = Boolean(req.body?.disable);
+  if (disable && targetUserId === req.user!.id) {
+    return res.status(400).json({ error: 'Administrators cannot disable their own active account.' });
+  }
+  const result = await revokeAllSessionsAndBumpSecurityVersionGlobal({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    targetUserId,
+    reason: disable ? 'account_disabled' : 'admin_forced_logout',
+    auditAction: disable ? 'account_disabled' : 'admin_forced_logout',
+    ...(disable ? { setStatus: 'disabled' as const } : {}),
+  });
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error });
+  }
+  return res.json({
+    ok: true,
+    targetUserId,
+    revokedSessions: result.revokedSessions,
+    securityVersionAdvanced: true,
+    accountDisabled: disable,
+  });
 }
 
 export async function handlePrivacyExport(req: AuthedRequest, res: Response) {
@@ -227,10 +326,14 @@ export async function handlePrivacyDeleteRequest(req: AuthedRequest, res: Respon
   }
 
   // Ensure Firebase-only synthesized users are materialized into authoritative usersStore before mutation
+  const nowMs = Date.now();
   const targetUser: typeof req.user = prevUserSnapshot
     ? usersStore.get(uid)!
     : { ...req.user!, consent: { ...req.user!.consent } };
+  const nextSecVer = getUserAuthSecurityVersion(targetUser) + 1;
   targetUser.status = 'deletion_requested';
+  targetUser.authSecurityVersion = nextSecVer;
+  targetUser.authRevokedBeforeMs = Math.max(targetUser.authRevokedBeforeMs || 0, nowMs);
   targetUser.consent = {
     ...targetUser.consent,
     deletionRequestedAt: nowIso,
@@ -256,7 +359,7 @@ export async function handlePrivacyDeleteRequest(req: AuthedRequest, res: Respon
   accountRestrictionsStore.set(uid, restriction);
   markAccountRestrictionDirty(restriction);
 
-  const revokedSessions = revokeAllSessionsForUser(uid);
+  const revokedSessions = revokeAllSessionsForUser(uid, 'deletion_requested');
   const dataRetentionSummary = buildDeletionRetentionMap(uid);
 
   logAudit({
@@ -264,7 +367,7 @@ export async function handlePrivacyDeleteRequest(req: AuthedRequest, res: Respon
     actorLabel: targetUser.fullName,
     actorRole: targetUser.role,
     action: 'deletion_requested',
-    targetSummary: `DPDP deletion requested; ${revokedSessions} session(s) revoked; irreversible purge disabled`,
+    targetSummary: `DPDP deletion requested; authSecurityVersion=${nextSecVer}; ${revokedSessions} session(s) revoked; irreversible purge disabled`,
     outcome: 'warning',
   });
 

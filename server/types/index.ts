@@ -1,7 +1,7 @@
 import type { Request } from 'express';
 
 export type AccountRole = 'customer' | 'partner_pending' | 'partner' | 'staff' | 'admin';
-export type AccountStatus = 'active' | 'locked' | 'deletion_requested';
+export type AccountStatus = 'active' | 'locked' | 'disabled' | 'deletion_requested';
 export type SessionScope = 'customer' | 'partner' | 'admin';
 export type RequestMode = 'pay_now' | 'consult_first';
 
@@ -28,7 +28,7 @@ export interface ConsentRecord {
 export interface AccountRestrictionRecord {
   uid: string;
   email?: string;
-  status: 'deletion_requested' | 'locked';
+  status: 'deletion_requested' | 'locked' | 'disabled';
   requestedAtIso: string;
   reason?: string;
   lifecycleState: AccountDeletionLifecycleState;
@@ -106,6 +106,10 @@ export interface ServerUser {
   partnerDetails?: PartnerDetails;
   /** Epoch ms of most recent password reset/change; invalidates any session created earlier. */
   passwordChangedAtMs?: number;
+  /** Monotonic server-controlled revocation epoch; every session must match this exact version. */
+  authSecurityVersion?: number;
+  /** Optional epoch ms revocation boundary used for defense-in-depth and Firebase auth_time checks. */
+  authRevokedBeforeMs?: number;
   createdAt: string;
 }
 
@@ -119,6 +123,10 @@ export interface ServerSession {
   createdAtMs: number;
   lastActiveAt: string;
   revoked: boolean;
+  /** Authoritative user.authSecurityVersion captured when this session was created. */
+  securityVersion?: number;
+  revokedAtMs?: number;
+  revokedReason?: string;
 }
 
 export type AuditAction =
@@ -185,7 +193,12 @@ export type AuditAction =
   | 'ticket_message_added'
   | 'ticket_internal_note_added'
   | 'ticket_assigned'
-  | 'app_unassigned';
+  | 'app_unassigned'
+  | 'logout'
+  | 'admin_forced_logout'
+  | 'account_disabled'
+  | 'account_restored'
+  | 'auth_security_version_incremented';
 
 export interface AuditEvent {
   id: string;

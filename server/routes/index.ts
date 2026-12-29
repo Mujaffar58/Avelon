@@ -43,6 +43,7 @@ import {
 } from '../controllers/applicationController.js';
 import {
   handleAdminClaim,
+  handleAdminForceLogout,
   handleAdminPasscodeLogin,
   handleAdminStatus,
   handleForgotPassword,
@@ -212,6 +213,7 @@ apiRouter.post('/applications/:id/link-vault-file', requireAuth, asyncHandler(ha
 apiRouter.get('/admin/audit', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminAudit));
 apiRouter.post('/admin/audit/event', requireAuth, requireAdmin, asyncHandler(handleAdminAuditEvent));
 apiRouter.get('/admin/diagnostics/persistence', requireAuth, requireAdmin, asyncHandler(handleAdminPersistenceDiagnostics));
+apiRouter.post('/admin/users/:userId/force-logout', requireAuth, requireAdmin, asyncHandler(handleAdminForceLogout));
 apiRouter.get('/admin/partners', requireAuth, requireAdmin, asyncHandler(handleAdminListPartners));
 apiRouter.post('/admin/partners/:userId/decision', requireAuth, requireAdmin, asyncHandler(handleAdminPartnerDecision));
 apiRouter.get('/admin/applications', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminListApplications));

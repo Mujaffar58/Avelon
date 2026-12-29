@@ -530,6 +530,12 @@ service cloud.firestore {
         && isValidUserProfile(incoming(), userId)
         && isOwner(userId)
         && incoming().role == 'customer'
+        && !incoming().keys().hasAny([
+          'authSecurityVersion', 'passwordChangedAtMs', 'authRevokedBeforeMs',
+          'passwordHash', 'mpinHash', 'status',
+          'failedPasswordAttempts', 'failedMpinAttempts', 'lockedUntil', 'lockoutCount',
+          'revokedAtMs'
+        ])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -539,6 +545,12 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && !incoming().diff(existing()).affectedKeys().hasAny([
+          'authSecurityVersion', 'passwordChangedAtMs', 'authRevokedBeforeMs',
+          'passwordHash', 'mpinHash', 'status',
+          'failedPasswordAttempts', 'failedMpinAttempts', 'lockedUntil', 'lockoutCount',
+          'revokedAtMs'
+        ])
         && (
           isAdmin() ||
           (isOwner(userId)

@@ -25,9 +25,12 @@ import {
   loadPersistedStateFromFirestore,
   loadPersistedStateSync,
   markPersistenceHydrated,
+  readPersistedStateSnapshotStrict,
   recordPersistenceCommitFailure,
+  runFirestoreTransaction,
   sanitizeFirestoreDocId,
   savePersistedStateSync,
+  withLocalJournalTransaction,
   type DeletionTombstone,
   type PendingBatchMutation,
   type PersistedNotification,
@@ -251,10 +254,50 @@ export function isUserDeletionRestricted(uid: string): boolean {
   );
 }
 
+export function getUserAuthSecurityVersion(user: Pick<ServerUser, 'authSecurityVersion'> | null | undefined): number {
+  if (!user || typeof user.authSecurityVersion !== 'number' || !Number.isFinite(user.authSecurityVersion)) {
+    return 0;
+  }
+  return Math.max(0, Math.floor(user.authSecurityVersion));
+}
+
+export interface AuthReadMetricsSnapshot {
+  sessionChecks: number;
+  firebaseChecks: number;
+  totalReads: number;
+  totalLatencyMs: number;
+  lastLatencyMs: number;
+  failures: number;
+}
+
+const authReadMetrics: AuthReadMetricsSnapshot = {
+  sessionChecks: 0,
+  firebaseChecks: 0,
+  totalReads: 0,
+  totalLatencyMs: 0,
+  lastLatencyMs: 0,
+  failures: 0,
+};
+
+export function getAuthReadMetrics(): AuthReadMetricsSnapshot {
+  return { ...authReadMetrics };
+}
+
+export function resetAuthReadMetricsForTest(): void {
+  authReadMetrics.sessionChecks = 0;
+  authReadMetrics.firebaseChecks = 0;
+  authReadMetrics.totalReads = 0;
+  authReadMetrics.totalLatencyMs = 0;
+  authReadMetrics.lastLatencyMs = 0;
+  authReadMetrics.failures = 0;
+}
+
 /**
  * Authoritative account lookup for Firebase & sensitive lifecycle paths.
- * In `firestore` mode, queries `users/{uid}` and `accountRestrictions/{uid}` directly
- * from Firestore and FAILS CLOSED if the read fails (preventing stale-instance bypass).
+ * - `firestore` mode: queries `users/{uid}` and `accountRestrictions/{uid}` directly
+ *   from Firestore (2 point reads, 0 writes) and FAILS CLOSED on any read error.
+ * - `local_journal` mode: reads strictly from the durable disk journal when present
+ *   so separate processes sharing the journal never trust stale in-memory state.
  */
 export async function resolveAuthoritativeUserRecord(uid: string): Promise<
   | { ok: true; user: ServerUser | null; restriction: AccountRestrictionRecord | null; deletedTombstone: boolean }
@@ -263,16 +306,41 @@ export async function resolveAuthoritativeUserRecord(uid: string): Promise<
   if (!uid) {
     return { ok: true, user: null, restriction: null, deletedTombstone: false };
   }
-  const hasTombstone = deletionTombstonesStore.some(
-    (tb) => tb.collectionPath === 'users' && tb.docId === uid
-  );
+  const startedAt = Date.now();
   if (getPersistenceBackendMode() !== 'firestore') {
-    return {
-      ok: true,
-      user: usersStore.get(uid) ?? null,
-      restriction: accountRestrictionsStore.get(uid) ?? null,
-      deletedTombstone: hasTombstone,
-    };
+    try {
+      const disk = readPersistedStateSnapshotStrict();
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      authReadMetrics.firebaseChecks += 1;
+      authReadMetrics.totalReads += disk.exists ? 1 : 0;
+      authReadMetrics.totalLatencyMs += latencyMs;
+      authReadMetrics.lastLatencyMs = latencyMs;
+      if (disk.exists && disk.snapshot) {
+        const user = (disk.snapshot.users || []).find((u) => u.id === uid) ?? null;
+        const restriction =
+          (disk.snapshot.accountRestrictions || []).find((r) => r.uid === uid) ?? null;
+        const deletedTombstone = (disk.snapshot.deletionTombstones || []).some(
+          (tb) => tb.collectionPath === 'users' && tb.docId === uid
+        );
+        return { ok: true, user, restriction, deletedTombstone };
+      }
+      const hasTombstone = deletionTombstonesStore.some(
+        (tb) => tb.collectionPath === 'users' && tb.docId === uid
+      );
+      return {
+        ok: true,
+        user: usersStore.get(uid) ?? null,
+        restriction: accountRestrictionsStore.get(uid) ?? null,
+        deletedTombstone: hasTombstone,
+      };
+    } catch (err) {
+      authReadMetrics.failures += 1;
+      recordPersistenceCommitFailure(err);
+      return {
+        ok: false,
+        error: 'Unable to verify account status right now. Please try again.',
+      };
+    }
   }
   try {
     const driver = getActiveFirestoreDriver();
@@ -280,10 +348,19 @@ export async function resolveAuthoritativeUserRecord(uid: string): Promise<
       driver.getDocument('users', uid),
       driver.getDocument('accountRestrictions', uid),
     ]);
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    authReadMetrics.firebaseChecks += 1;
+    authReadMetrics.totalReads += 2;
+    authReadMetrics.totalLatencyMs += latencyMs;
+    authReadMetrics.lastLatencyMs = latencyMs;
+
     const user = rawUser ? (rawUser as unknown as ServerUser) : null;
     const restriction = rawRestriction
       ? (rawRestriction as unknown as AccountRestrictionRecord)
       : null;
+    const hasTombstone = deletionTombstonesStore.some(
+      (tb) => tb.collectionPath === 'users' && tb.docId === uid
+    );
     if (user) {
       usersStore.set(uid, user);
       if (user.email) usersByEmailStore.set(user.email.trim().toLowerCase(), uid);
@@ -295,6 +372,7 @@ export async function resolveAuthoritativeUserRecord(uid: string): Promise<
     }
     return { ok: true, user, restriction, deletedTombstone: hasTombstone };
   } catch (err) {
+    authReadMetrics.failures += 1;
     recordPersistenceCommitFailure(err);
     return {
       ok: false,
@@ -303,11 +381,360 @@ export async function resolveAuthoritativeUserRecord(uid: string): Promise<
   }
 }
 
-export function revokeAllSessionsForUser(userId: string): number {
+/**
+ * Authoritative cross-instance session resolution keyed strictly by SHA-256 tokenHash.
+ * - `firestore` mode: 1 indexed query on `serverSessions` (where tokenHash == hash) +
+ *   2 parallel point reads (`users/{userId}`, `accountRestrictions/{userId}`) = 3 reads, 0 writes.
+ *   NEVER falls back to process-local `sessionsStore` or `usersStore` on miss or error.
+ * - `local_journal` mode: reads strictly from disk journal (never stale process-local Maps).
+ *   Fails closed with `ok: false` if the durable journal exists but is corrupt/unreadable.
+ */
+export async function resolveAuthoritativeSession(tokenHash: string): Promise<
+  | {
+      ok: true;
+      session: ServerSession | null;
+      user: ServerUser | null;
+      restriction: AccountRestrictionRecord | null;
+      deletedTombstone: boolean;
+      readCount: number;
+      latencyMs: number;
+    }
+  | { ok: false; error: string }
+> {
+  if (!tokenHash) {
+    return {
+      ok: true,
+      session: null,
+      user: null,
+      restriction: null,
+      deletedTombstone: false,
+      readCount: 0,
+      latencyMs: 0,
+    };
+  }
+  const startedAt = Date.now();
+
+  if (getPersistenceBackendMode() !== 'firestore') {
+    try {
+      const disk = readPersistedStateSnapshotStrict();
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      authReadMetrics.sessionChecks += 1;
+      authReadMetrics.totalReads += disk.exists ? 1 : 0;
+      authReadMetrics.totalLatencyMs += latencyMs;
+      authReadMetrics.lastLatencyMs = latencyMs;
+
+      if (!disk.exists || !disk.snapshot) {
+        return {
+          ok: true,
+          session: null,
+          user: null,
+          restriction: null,
+          deletedTombstone: false,
+          readCount: 0,
+          latencyMs,
+        };
+      }
+      const session =
+        (disk.snapshot.sessions || []).find((s) => s && s.tokenHash === tokenHash) ?? null;
+      if (!session) {
+        return {
+          ok: true,
+          session: null,
+          user: null,
+          restriction: null,
+          deletedTombstone: false,
+          readCount: 1,
+          latencyMs,
+        };
+      }
+      const user = (disk.snapshot.users || []).find((u) => u && u.id === session.userId) ?? null;
+      const restriction =
+        (disk.snapshot.accountRestrictions || []).find((r) => r && r.uid === session.userId) ?? null;
+      const deletedTombstone = (disk.snapshot.deletionTombstones || []).some(
+        (tb) => tb.collectionPath === 'users' && tb.docId === session.userId
+      );
+      return {
+        ok: true,
+        session,
+        user,
+        restriction,
+        deletedTombstone,
+        readCount: 1,
+        latencyMs,
+      };
+    } catch (err) {
+      authReadMetrics.failures += 1;
+      recordPersistenceCommitFailure(err);
+      return {
+        ok: false,
+        error: 'Authentication service is temporarily unavailable. Please try again.',
+      };
+    }
+  }
+
+  try {
+    const driver = getActiveFirestoreDriver();
+    let matchedDocs: Array<{ id: string; data: Record<string, unknown> }>;
+    let readCount = 0;
+    if (typeof driver.queryByFieldEquals === 'function') {
+      matchedDocs = await driver.queryByFieldEquals('serverSessions', 'tokenHash', tokenHash);
+      readCount += Math.max(1, matchedDocs.length);
+    } else {
+      const allDocs = await driver.listCollection('serverSessions');
+      readCount += Math.max(1, allDocs.length);
+      matchedDocs = allDocs.filter((d) => d.data?.tokenHash === tokenHash);
+    }
+
+    const session = matchedDocs[0]
+      ? (matchedDocs[0].data as unknown as ServerSession)
+      : null;
+
+    if (!session || !session.userId) {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      authReadMetrics.sessionChecks += 1;
+      authReadMetrics.totalReads += readCount;
+      authReadMetrics.totalLatencyMs += latencyMs;
+      authReadMetrics.lastLatencyMs = latencyMs;
+      return {
+        ok: true,
+        session: null,
+        user: null,
+        restriction: null,
+        deletedTombstone: false,
+        readCount,
+        latencyMs,
+      };
+    }
+
+    const [rawUser, rawRestriction] = await Promise.all([
+      driver.getDocument('users', session.userId),
+      driver.getDocument('accountRestrictions', session.userId),
+    ]);
+    readCount += 2;
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    authReadMetrics.sessionChecks += 1;
+    authReadMetrics.totalReads += readCount;
+    authReadMetrics.totalLatencyMs += latencyMs;
+    authReadMetrics.lastLatencyMs = latencyMs;
+
+    const user = rawUser ? (rawUser as unknown as ServerUser) : null;
+    const restriction = rawRestriction
+      ? (rawRestriction as unknown as AccountRestrictionRecord)
+      : null;
+    const deletedTombstone = deletionTombstonesStore.some(
+      (tb) => tb.collectionPath === 'users' && tb.docId === session.userId
+    );
+    return {
+      ok: true,
+      session,
+      user,
+      restriction,
+      deletedTombstone,
+      readCount,
+      latencyMs,
+    };
+  } catch (err) {
+    authReadMetrics.failures += 1;
+    recordPersistenceCommitFailure(err);
+    return {
+      ok: false,
+      error: 'Authentication service is temporarily unavailable. Please try again.',
+    };
+  }
+}
+
+/**
+ * Authoritative email lookup so a user who reset their password on Server A can sign in
+ * immediately with the new password on Server B (which may hold a stale cached passwordHash).
+ */
+export async function resolveAuthoritativeUserByEmail(emailRaw: string): Promise<
+  | { ok: true; user: ServerUser | null; restriction: AccountRestrictionRecord | null; deletedTombstone: boolean }
+  | { ok: false; error: string }
+> {
+  const email = (emailRaw || '').trim().toLowerCase();
+  if (!email) {
+    return { ok: true, user: null, restriction: null, deletedTombstone: false };
+  }
+  if (getPersistenceBackendMode() !== 'firestore') {
+    try {
+      const disk = readPersistedStateSnapshotStrict();
+      if (disk.exists && disk.snapshot) {
+        const user =
+          (disk.snapshot.users || []).find(
+            (u) => (u.email || '').trim().toLowerCase() === email
+          ) ?? null;
+        if (!user) {
+          return { ok: true, user: null, restriction: null, deletedTombstone: false };
+        }
+        const restriction =
+          (disk.snapshot.accountRestrictions || []).find((r) => r.uid === user.id) ?? null;
+        const deletedTombstone = (disk.snapshot.deletionTombstones || []).some(
+          (tb) => tb.collectionPath === 'users' && tb.docId === user.id
+        );
+        return { ok: true, user, restriction, deletedTombstone };
+      }
+      const uid = usersByEmailStore.get(email);
+      const user = uid ? (usersStore.get(uid) ?? null) : null;
+      return {
+        ok: true,
+        user,
+        restriction: user ? (accountRestrictionsStore.get(user.id) ?? null) : null,
+        deletedTombstone: user
+          ? deletionTombstonesStore.some(
+              (tb) => tb.collectionPath === 'users' && tb.docId === user.id
+            )
+          : false,
+      };
+    } catch (err) {
+      recordPersistenceCommitFailure(err);
+      return {
+        ok: false,
+        error: 'Authentication service is temporarily unavailable. Please try again.',
+      };
+    }
+  }
+
+  try {
+    const driver = getActiveFirestoreDriver();
+    let matches: Array<{ id: string; data: Record<string, unknown> }>;
+    if (typeof driver.queryByFieldEquals === 'function') {
+      matches = await driver.queryByFieldEquals('users', 'email', email);
+    } else {
+      const allUsers = await driver.listCollection('users');
+      matches = allUsers.filter(
+        (d) => String(d.data?.email || '').trim().toLowerCase() === email
+      );
+    }
+    const user = matches[0] ? (matches[0].data as unknown as ServerUser) : null;
+    if (!user || !user.id) {
+      return { ok: true, user: null, restriction: null, deletedTombstone: false };
+    }
+    const rawRestriction = await driver.getDocument('accountRestrictions', user.id);
+    const restriction = rawRestriction
+      ? (rawRestriction as unknown as AccountRestrictionRecord)
+      : null;
+    const deletedTombstone = deletionTombstonesStore.some(
+      (tb) => tb.collectionPath === 'users' && tb.docId === user.id
+    );
+    usersStore.set(user.id, user);
+    usersByEmailStore.set(email, user.id);
+    if (restriction) {
+      accountRestrictionsStore.set(user.id, restriction);
+    } else {
+      accountRestrictionsStore.delete(user.id);
+    }
+    return { ok: true, user, restriction, deletedTombstone };
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    return {
+      ok: false,
+      error: 'Authentication service is temporarily unavailable. Please try again.',
+    };
+  }
+}
+
+export async function persistSessionRevocationAuthoritative(
+  sessionId: string,
+  ownerUserId: string,
+  reason: string
+): Promise<
+  | { ok: true; status: 'revoked' | 'already_revoked' | 'not_found' | 'forbidden'; session?: ServerSession }
+  | { ok: false; error: string }
+> {
+  const nowMs = Date.now();
+  if (getPersistenceBackendMode() === 'firestore') {
+    try {
+      const txRes = await runFirestoreTransaction<{
+        status: 'revoked' | 'already_revoked' | 'not_found' | 'forbidden';
+        session?: ServerSession;
+      }>(async (tx) => {
+        const ref = { collectionPath: 'serverSessions', docId: sessionId };
+        const raw = await tx.get(ref);
+        if (!raw) return { status: 'not_found' };
+        const sess = raw as unknown as ServerSession;
+        if (sess.userId !== ownerUserId) return { status: 'forbidden' };
+        if (sess.revoked) return { status: 'already_revoked', session: sess };
+        const updated: ServerSession = {
+          ...sess,
+          revoked: true,
+          revokedAtMs: nowMs,
+          revokedReason: reason,
+        };
+        tx.set(ref, updated as unknown as Record<string, unknown>, { merge: false });
+        return { status: 'revoked', session: updated };
+      });
+      if (txRes.session) {
+        sessionsStore.set(txRes.session.id, txRes.session);
+      }
+      return { ok: true, ...txRes };
+    } catch (err) {
+      recordPersistenceCommitFailure(err);
+      return { ok: false, error: 'Unable to revoke session right now. Please try again.' };
+    }
+  }
+
+  try {
+    const localRes = await withLocalJournalTransaction<{
+      status: 'revoked' | 'already_revoked' | 'not_found' | 'forbidden';
+      session?: ServerSession;
+    }>(buildSnapshot, (snapshot) => {
+      const sessions = snapshot.sessions || [];
+      const sess = sessions.find((s) => s.id === sessionId);
+      if (!sess) return { result: { status: 'not_found' }, persist: false };
+      if (sess.userId !== ownerUserId) return { result: { status: 'forbidden' }, persist: false };
+      if (sess.revoked) return { result: { status: 'already_revoked', session: sess }, persist: false };
+      sess.revoked = true;
+      sess.revokedAtMs = nowMs;
+      sess.revokedReason = reason;
+      return { result: { status: 'revoked', session: { ...sess } }, persist: true };
+    });
+    if (localRes.persisted) {
+      applySnapshot(localRes.snapshot);
+    }
+    return { ok: true, ...localRes.result };
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    return { ok: false, error: 'Unable to revoke session right now. Please try again.' };
+  }
+}
+
+export async function listActiveSessionsForUserAuthoritative(
+  userId: string
+): Promise<{ ok: true; sessions: ServerSession[] } | { ok: false; error: string }> {
+  if (getPersistenceBackendMode() !== 'firestore') {
+    try {
+      const disk = readPersistedStateSnapshotStrict();
+      const source = disk.exists && disk.snapshot ? disk.snapshot.sessions || [] : Array.from(sessionsStore.values());
+      return { ok: true, sessions: source.filter((s) => s.userId === userId && !s.revoked) };
+    } catch (err) {
+      recordPersistenceCommitFailure(err);
+      return { ok: false, error: 'Unable to load sessions right now. Please try again.' };
+    }
+  }
+  try {
+    const driver = getActiveFirestoreDriver();
+    const docs =
+      typeof driver.queryByFieldEquals === 'function'
+        ? await driver.queryByFieldEquals('serverSessions', 'userId', userId)
+        : (await driver.listCollection('serverSessions')).filter((d) => d.data?.userId === userId);
+    const sessions = docs
+      .map((d) => d.data as unknown as ServerSession)
+      .filter((s) => s && s.id && !s.revoked);
+    return { ok: true, sessions };
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    return { ok: false, error: 'Unable to load sessions right now. Please try again.' };
+  }
+}
+
+export function revokeAllSessionsForUser(userId: string, reason = 'revoked'): number {
   let count = 0;
+  const nowMs = Date.now();
   for (const s of sessionsStore.values()) {
     if (s.userId === userId && !s.revoked) {
       s.revoked = true;
+      s.revokedAtMs = nowMs;
+      s.revokedReason = reason;
       markSessionDirty(s);
       count += 1;
     }
