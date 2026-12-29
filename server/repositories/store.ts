@@ -21,12 +21,15 @@ import {
   PersistenceUnavailableError,
   commitFirestoreMutations,
   getActiveFirestoreDriver,
+  getJournalLifecycleState,
   getPersistenceStatus,
   loadPersistedStateFromFirestore,
-  loadPersistedStateSync,
+  markJournalInitFailed,
+  markJournalInitialized,
   markPersistenceHydrated,
   readPersistedStateSnapshotStrict,
   recordPersistenceCommitFailure,
+  resetPersistenceHealthAfterHydration,
   runFirestoreTransaction,
   sanitizeFirestoreDocId,
   savePersistedStateSync,
@@ -299,6 +302,35 @@ export function resetAuthReadMetricsForTest(): void {
  * - `local_journal` mode: reads strictly from the durable disk journal when present
  *   so separate processes sharing the journal never trust stale in-memory state.
  */
+/**
+ * Fast fail-closed guard for auth mutation/bootstrap handlers in `local_journal` mode.
+ * Returns `{ ok: true }` in `firestore` mode or when local journal is `never_initialized` /
+ * `journal_present_valid`; returns `{ ok: false, error }` when missing-after-init, corrupt,
+ * or failed to initialize so handlers respond HTTP 503 BEFORE mutating any in-memory store.
+ */
+export function assertLocalJournalReadyForAuth(): { ok: true } | { ok: false; error: string } {
+  if (getPersistenceBackendMode() === 'firestore') {
+    return { ok: true };
+  }
+  const lifecycle = getJournalLifecycleState();
+  if (lifecycle.state === 'never_initialized' || lifecycle.state === 'journal_present_valid') {
+    return { ok: true };
+  }
+  authReadMetrics.failures += 1;
+  recordPersistenceCommitFailure(
+    new PersistenceUnavailableError(`Local journal state: ${lifecycle.state}`)
+  );
+  logger.error('auth_blocked_journal_unavailable', {
+    journalState: lifecycle.state,
+    hasSentinel: lifecycle.hasSentinel,
+    wasInitializedInProcess: lifecycle.wasInitializedInProcess,
+  });
+  return {
+    ok: false,
+    error: 'Authentication service is temporarily unavailable. Please try again.',
+  };
+}
+
 export async function resolveAuthoritativeUserRecord(uid: string): Promise<
   | { ok: true; user: ServerUser | null; restriction: AccountRestrictionRecord | null; deletedTombstone: boolean }
   | { ok: false; error: string }
@@ -324,14 +356,12 @@ export async function resolveAuthoritativeUserRecord(uid: string): Promise<
         );
         return { ok: true, user, restriction, deletedTombstone };
       }
-      const hasTombstone = deletionTombstonesStore.some(
-        (tb) => tb.collectionPath === 'users' && tb.docId === uid
-      );
+      // Legitimate `never_initialized` first run only: never fall back to process-local caches
       return {
         ok: true,
-        user: usersStore.get(uid) ?? null,
-        restriction: accountRestrictionsStore.get(uid) ?? null,
-        deletedTombstone: hasTombstone,
+        user: null,
+        restriction: null,
+        deletedTombstone: false,
       };
     } catch (err) {
       authReadMetrics.failures += 1;
@@ -573,19 +603,15 @@ export async function resolveAuthoritativeUserByEmail(emailRaw: string): Promise
         );
         return { ok: true, user, restriction, deletedTombstone };
       }
-      const uid = usersByEmailStore.get(email);
-      const user = uid ? (usersStore.get(uid) ?? null) : null;
+      // Legitimate `never_initialized` first run only: never fall back to stale process-local Maps
       return {
         ok: true,
-        user,
-        restriction: user ? (accountRestrictionsStore.get(user.id) ?? null) : null,
-        deletedTombstone: user
-          ? deletionTombstonesStore.some(
-              (tb) => tb.collectionPath === 'users' && tb.docId === user.id
-            )
-          : false,
+        user: null,
+        restriction: null,
+        deletedTombstone: false,
       };
     } catch (err) {
+      authReadMetrics.failures += 1;
       recordPersistenceCommitFailure(err);
       return {
         ok: false,
@@ -704,9 +730,13 @@ export async function listActiveSessionsForUserAuthoritative(
   if (getPersistenceBackendMode() !== 'firestore') {
     try {
       const disk = readPersistedStateSnapshotStrict();
-      const source = disk.exists && disk.snapshot ? disk.snapshot.sessions || [] : Array.from(sessionsStore.values());
+      if (!disk.exists || !disk.snapshot) {
+        return { ok: true, sessions: [] };
+      }
+      const source = disk.snapshot.sessions || [];
       return { ok: true, sessions: source.filter((s) => s.userId === userId && !s.revoked) };
     } catch (err) {
+      authReadMetrics.failures += 1;
       recordPersistenceCommitFailure(err);
       return { ok: false, error: 'Unable to load sessions right now. Please try again.' };
     }
@@ -878,19 +908,63 @@ export function clearPendingMutationsForTest(): void {
 }
 
 export function reloadOperationalStateFromPersistence(): void {
-  const loaded = loadPersistedStateSync();
-  if (loaded) {
-    applySnapshot(loaded);
-    logger.info('operational_state_loaded', {
-      mode: getPersistenceBackendMode(),
-      users: usersStore.size,
-      applications: applicationsStore.size,
-      payments: paymentTransactionsStore.size,
-      vaultMeta: vaultMetaStore.size,
-      auditLogs: auditLogStore.length,
-      provisioningLocked: runtimeState.provisioningLocked,
-    });
+  const mode = getPersistenceBackendMode();
+  if (mode === 'firestore') return;
+  const lifecycle = getJournalLifecycleState();
+  if (lifecycle.state === 'journal_present_valid') {
+    const strict = readPersistedStateSnapshotStrict();
+    if (strict.exists && strict.snapshot) {
+      applySnapshot(strict.snapshot);
+      markJournalInitialized(lifecycle.filePath);
+      resetPersistenceHealthAfterHydration();
+      persistenceReady = true;
+      lastPersistenceError = null;
+      logger.info('operational_state_loaded', {
+        mode,
+        journalState: lifecycle.state,
+        users: usersStore.size,
+        applications: applicationsStore.size,
+        payments: paymentTransactionsStore.size,
+        vaultMeta: vaultMetaStore.size,
+        auditLogs: auditLogStore.length,
+        provisioningLocked: runtimeState.provisioningLocked,
+      });
+      return;
+    }
   }
+  if (lifecycle.state === 'never_initialized') {
+    resetPersistenceHealthAfterHydration();
+    persistenceReady = true;
+    lastPersistenceError = null;
+    return;
+  }
+  if (lifecycle.state === 'journal_corrupt') {
+    markJournalInitFailed(lifecycle.reason || 'Corrupt journal', lifecycle.filePath);
+    markPersistenceHydrated(false);
+    persistenceReady = false;
+    lastPersistenceError = 'Authoritative state journal is corrupt or unreadable.';
+    recordPersistenceCommitFailure(new PersistenceUnavailableError(lastPersistenceError));
+    logger.error('state_journal_corrupt_preserved', {
+      mode,
+      journalState: lifecycle.state,
+      hasSentinel: lifecycle.hasSentinel,
+    });
+    return;
+  }
+  // `journal_missing_after_init` or `init_failed`: fail closed, preserve remaining files, NEVER recreate empty journal
+  markPersistenceHydrated(false);
+  persistenceReady = false;
+  lastPersistenceError =
+    lifecycle.state === 'journal_missing_after_init'
+      ? 'Authoritative state journal is missing after initialization.'
+      : 'Authoritative state journal failed to initialize.';
+  recordPersistenceCommitFailure(new PersistenceUnavailableError(lastPersistenceError));
+  logger.error('operational_state_unavailable', {
+    mode,
+    journalState: lifecycle.state,
+    hasSentinel: lifecycle.hasSentinel,
+    wasInitializedInProcess: lifecycle.wasInitializedInProcess,
+  });
 }
 
 export async function initializePersistence(): Promise<void> {
@@ -921,9 +995,6 @@ export async function initializePersistence(): Promise<void> {
   }
   reloadOperationalStateFromPersistence();
   pendingMutations.clear();
-  markPersistenceHydrated(true);
-  persistenceReady = true;
-  lastPersistenceError = null;
 }
 
 /**

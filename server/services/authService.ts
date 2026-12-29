@@ -1845,6 +1845,48 @@ export function cancelDeletionWithPassword(emailRaw: string, password: string, r
   return { ok: true as const, user, rawToken };
 }
 
+export async function cancelDeletionWithPasswordAuthoritative(
+  emailRaw: string,
+  password: string,
+  req: Request
+) {
+  const resolved = await resolveAuthoritativeUserByEmail(emailRaw);
+  if (!resolved.ok) {
+    return {
+      ok: false as const,
+      status: 503,
+      error: 'Authentication service is temporarily unavailable. Please try again.',
+    };
+  }
+  const user = resolved.user;
+  if (!user || !user.passwordHash || !verifySecret(password || '', user.passwordHash)) {
+    return { ok: false as const, status: 401, error: 'Invalid email or password.' };
+  }
+  const hasRestriction = resolved.restriction?.status === 'deletion_requested';
+  if (user.status !== 'deletion_requested' && !hasRestriction) {
+    return { ok: false as const, status: 409, error: 'No pending deletion request found for this account.' };
+  }
+  usersStore.set(user.id, user);
+  if (user.email) usersByEmailStore.set(user.email.trim().toLowerCase(), user.id);
+  user.status = 'active';
+  user.consent.deletionState = 'none';
+  user.consent.deletionCancelledAt = new Date().toISOString();
+  markUserDirty(user);
+  accountRestrictionsStore.delete(user.id);
+  deleteAccountRestrictionDirty(user.id);
+  flushIfLocalJournal();
+  const { rawToken } = createSessionForUser(user, req);
+  logAudit({
+    actorId: user.id,
+    actorLabel: user.fullName,
+    actorRole: user.role,
+    action: 'deletion_cancelled',
+    targetSummary: 'DPDP account deletion cancelled after credential re-verification',
+    outcome: 'success',
+  });
+  return { ok: true as const, user, rawToken };
+}
+
 /**
  * Atomically bumps `authSecurityVersion`, sets `authRevokedBeforeMs`, revokes all active
  * durable sessions (up to Firestore tx cap; overflow still blocked immediately by version

@@ -10,6 +10,7 @@ import {
 } from '../middleware/auth.js';
 import {
   accountRestrictionsStore,
+  assertLocalJournalReadyForAuth,
   deleteAccountRestrictionDirty,
   flushOperationalStateAsync,
   getUserAuthSecurityVersion,
@@ -27,7 +28,7 @@ import {
 import {
   applyAsPartner,
   buildDeletionRetentionMap,
-  cancelDeletionWithPassword,
+  cancelDeletionWithPasswordAuthoritative,
   claimFirstRunAdmin,
   confirmPasswordReset,
   exportUserPrivacyData,
@@ -44,10 +45,14 @@ import {
 import type { AuthedRequest, SessionScope } from '../types/index.js';
 
 export function handleAdminStatus(_req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   return res.json(getAdminSetupStatus());
 }
 
 export async function handleAdminClaim(req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   const result = claimFirstRunAdmin(req.body || {}, req);
   await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -56,6 +61,8 @@ export async function handleAdminClaim(req: AuthedRequest, res: Response) {
 }
 
 export async function handleAdminPasscodeLogin(req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   const result = loginAdminWithPasscode(String(req.body?.passcode || ''), req);
   await flushOperationalStateAsync();
   if (!result.ok) {
@@ -70,6 +77,8 @@ export async function handleAdminPasscodeLogin(req: AuthedRequest, res: Response
 }
 
 export async function handleRegister(req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   const result = registerCustomer(req.body || {}, req);
   await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -78,6 +87,8 @@ export async function handleRegister(req: AuthedRequest, res: Response) {
 }
 
 export async function handlePartnerApply(req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   const result = applyAsPartner(req.body || {}, req);
   await flushOperationalStateAsync();
   if (!result.ok) return res.status(result.status).json({ error: result.error });
@@ -428,9 +439,8 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
     if (!authoritative.ok) {
       return res.status(503).json({ error: authoritative.error });
     }
-    const existingRestriction =
-      authoritative.restriction || accountRestrictionsStore.get(verified.uid) || null;
-    const target = authoritative.user || usersStore.get(verified.uid) || null;
+    const existingRestriction = authoritative.restriction;
+    const target = authoritative.user;
     if (
       !target ||
       (target.status !== 'deletion_requested' &&
@@ -486,9 +496,11 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
       error: 'Please re-verify your email and password to cancel the pending deletion request.',
     });
   }
-  const result = cancelDeletionWithPassword(email, password, req);
+  const result = await cancelDeletionWithPasswordAuthoritative(email, password, req);
   if (!result.ok) {
-    await flushOperationalStateAsync();
+    if (result.status !== 503) {
+      await flushOperationalStateAsync();
+    }
     return res.status(result.status).json({ error: result.error });
   }
   try {
@@ -503,6 +515,8 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
 }
 
 export async function handleForgotPassword(req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   const result = await requestPasswordReset(String(req.body?.email || ''));
   try {
     await flushOperationalStateAsync();
@@ -513,15 +527,19 @@ export async function handleForgotPassword(req: AuthedRequest, res: Response) {
 }
 
 export async function handleResetPassword(req: AuthedRequest, res: Response) {
+  const journalCheck = assertLocalJournalReadyForAuth();
+  if (!journalCheck.ok) return res.status(503).json({ error: journalCheck.error });
   const result = await confirmPasswordReset(
     String(req.body?.token || ''),
     String(req.body?.newPassword || req.body?.password || '')
   );
   if (!result.ok) {
-    try {
-      await flushOperationalStateAsync();
-    } catch {
-      // Preserve explicit error status returned by confirmPasswordReset
+    if (result.status !== 503) {
+      try {
+        await flushOperationalStateAsync();
+      } catch {
+        // Preserve explicit error status returned by confirmPasswordReset
+      }
     }
     return res.status(result.status).json({ error: result.error });
   }

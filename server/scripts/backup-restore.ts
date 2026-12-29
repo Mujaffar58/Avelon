@@ -3,7 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import {
   CURRENT_JOURNAL_SCHEMA_VERSION,
+  clearJournalInitFailed,
   migrateLocalJournalFile,
+  writeJournalSentinelAtomic,
   type PersistedStateSnapshot,
 } from '../repositories/persistence.js';
 import { decryptBuffer, isVaultKeyConfigured } from '../utils/crypto.js';
@@ -262,6 +264,11 @@ export function restoreBackupBundle(backupDir: string, targetDataDir: string): B
       throw new Error(`Refusing unsafe restore path: ${entry.relativePath}`);
     }
     copyFileAtomicSecure(src, dest);
+  }
+  const restoredStatePath = path.resolve(targetDataDir, STATE_FILE);
+  if (fs.existsSync(restoredStatePath)) {
+    clearJournalInitFailed(restoredStatePath);
+    writeJournalSentinelAtomic(restoredStatePath, { restoredFromBackup: true });
   }
   return verification.manifest;
 }
