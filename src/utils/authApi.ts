@@ -282,17 +282,46 @@ export async function fetchCurrentSession(scopeOverride?: SessionScope) {
   return result;
 }
 
-export async function updateCustomerProfile(input: {
-  fullName?: string;
-  phone?: string;
-  city?: string;
-  state?: string;
-  language?: 'en' | 'hi';
+export async function fetchBackendProfile(options?: {
+  scopeOverride?: SessionScope;
+  firebaseIdToken?: string;
 }) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
+  const result = await request<{ user: AuthUser }>(
+    '/api/auth/profile',
+    { headers: extraHeaders },
+    options?.scopeOverride
+  );
+  if (result.ok && !options?.firebaseIdToken) {
+    setSessionContext(result.data.user);
+  }
+  return result;
+}
+
+export async function updateCustomerProfile(
+  input: {
+    fullName?: string;
+    phone?: string;
+    city?: string;
+    state?: string;
+    language?: 'en' | 'hi';
+  },
+  options?: { firebaseIdToken?: string }
+) {
+  const extraHeaders: Record<string, string> = {};
+  if (options?.firebaseIdToken) {
+    extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
+    extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  }
   return request<{ ok: boolean; user: AuthUser; updatedFields: string[] }>(
     '/api/auth/profile',
     {
       method: 'PATCH',
+      headers: extraHeaders,
       body: JSON.stringify(input),
     }
   );

@@ -168,30 +168,39 @@ export function handleMe(req: AuthedRequest, res: Response) {
 }
 
 export function handleGetProfile(req: AuthedRequest, res: Response) {
-  const user = usersStore.get(req.user!.id) || req.user!;
-  return res.json({ user: serializeUser(user) });
+  return res.json({ user: serializeUser(req.user!) });
 }
 
 export async function handleUpdateProfile(req: AuthedRequest, res: Response) {
-  const target = usersStore.get(req.user!.id);
-  const hadUser = Boolean(target);
-  if (!target) {
-    // Materialize Firebase-only user into usersStore before applying validated profile edits
-    const initial = { ...req.user!, consent: { ...req.user!.consent } };
-    usersStore.set(initial.id, initial);
+  const uid = req.user!.id;
+  const authoritative = await resolveAuthoritativeUserRecord(uid);
+  if (!authoritative.ok) {
+    return res.status(503).json({ error: authoritative.error });
   }
-  const current = usersStore.get(req.user!.id)!;
-  const result = applyCustomerProfileUpdate(current, req.body);
+  const hadUserInMemory = usersStore.has(uid);
+  const prevInMemorySnapshot = hadUserInMemory ? structuredClone(usersStore.get(uid)!) : null;
+  const baseUser = authoritative.user
+    ? structuredClone(authoritative.user)
+    : { ...req.user!, consent: { ...req.user!.consent } };
+  usersStore.set(uid, baseUser);
+
+  const result = applyCustomerProfileUpdate(baseUser, req.body);
   if (!result.ok) {
+    // Restore previous in-memory snapshot if validation failed and we materialized a transient copy
+    if (hadUserInMemory && prevInMemorySnapshot) {
+      usersStore.set(uid, prevInMemorySnapshot);
+    } else if (!hadUserInMemory) {
+      usersStore.delete(uid);
+    }
     return res.status(result.status).json({ error: result.error });
   }
   try {
     await flushOperationalStateAsync();
   } catch {
-    if (hadUser) {
-      usersStore.set(result.user.id, result.prevSnapshot);
+    if (hadUserInMemory && prevInMemorySnapshot) {
+      usersStore.set(uid, prevInMemorySnapshot);
     } else {
-      usersStore.delete(result.user.id);
+      usersStore.delete(uid);
     }
     return res.status(503).json({
       error: 'Unable to save profile changes right now. Please try again.',

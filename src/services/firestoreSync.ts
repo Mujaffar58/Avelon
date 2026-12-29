@@ -541,16 +541,20 @@ export async function verifyCloudMpin(
   }
 }
 
+/**
+ * @deprecated Stage 6.2.1.1: Backend GET /api/auth/profile is the single authoritative source
+ * of truth for profile fields (fullName, phoneMasked, city, state, language).
+ * This helper is retained only as a safe compatibility shim returning non-authoritative
+ * security metadata flags (hasPassword, hasMpin) and never writes or returns profile fields
+ * that could overwrite backend state.
+ */
 export async function ensureAndLoadUserProfile(
-  language: 'en' | 'hi'
-): Promise<
-  Partial<UserProfile> & {
-    language?: 'en' | 'hi';
-    role?: string;
-    hasPassword?: boolean;
-    hasMpin?: boolean;
-  }
-> {
+  _language: 'en' | 'hi'
+): Promise<{
+  role?: string;
+  hasPassword?: boolean;
+  hasMpin?: boolean;
+}> {
   const user = auth.currentUser;
   if (!user) return {};
   const path = `users/${user.uid}`;
@@ -560,13 +564,6 @@ export async function ensureAndLoadUserProfile(
     if (snap.exists()) {
       const data = snap.data();
       return {
-        fullName: data.fullName ? String(data.fullName) : user.displayName || 'Citizen',
-        email: data.email ? String(data.email) : user.email || '',
-        phone: data.phoneMasked ? String(data.phoneMasked) : user.phoneNumber || '',
-        city: data.city ? String(data.city) : '',
-        state: data.state ? String(data.state) : '',
-        avatarUrl: data.avatarUrl ? String(data.avatarUrl) : user.photoURL || '',
-        language: data.language === 'hi' ? 'hi' : 'en',
         role: data.role ? String(data.role) : 'customer',
         hasPassword:
           Boolean(data.hasPassword) ||
@@ -574,79 +571,28 @@ export async function ensureAndLoadUserProfile(
         hasMpin: Boolean(data.hasMpin),
       };
     }
-    if (user.email) {
-      const safeAvatar = (user.photoURL || '').length <= 65000 ? user.photoURL || '' : '';
-      await setDoc(ref, {
-        uid: user.uid,
-        fullName: clampStr(user.displayName || 'Citizen', 120),
-        email: clampStr(user.email, 180),
-        phoneMasked: clampStr(user.phoneNumber || '', 32),
-        city: '',
-        state: '',
-        avatarUrl: safeAvatar,
-        language,
-        role: 'customer',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
     return {
-      fullName: user.displayName || 'Citizen',
-      email: user.email || '',
-      phone: user.phoneNumber || '',
-      city: '',
-      state: '',
-      avatarUrl: user.photoURL || '',
-      language,
       role: 'customer',
+      hasPassword: user.providerData.some((p) => p.providerId === 'password'),
+      hasMpin: false,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
 }
 
+/**
+ * @deprecated Stage 6.2.1.1: Direct client-side Firestore profile writes are retired.
+ * All editable customer profile fields (fullName, phone, city, state, language) are
+ * persisted exclusively through the backend PATCH /api/auth/profile endpoint.
+ * Unrelated Firestore sync functions (Smart Vault, applications, cloud security state)
+ * remain active below.
+ */
 export async function syncUserProfileToFirestore(
-  profile: UserProfile,
-  language: 'en' | 'hi'
+  _profile: UserProfile,
+  _language: 'en' | 'hi'
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user) return;
-
-  const path = `users/${user.uid}`;
-  const rawAvatar = profile.avatarUrl ?? '';
-  const safeAvatar = rawAvatar.length <= 65000 ? rawAvatar : '';
-
-  try {
-    const ref = doc(db, 'users', user.uid);
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        fullName: clampStr(profile.fullName || user.displayName || 'Citizen', 120),
-        phoneMasked: clampStr(profile.phone, 32),
-        city: clampStr(profile.city, 80),
-        state: clampStr(profile.state, 80),
-        avatarUrl: safeAvatar,
-        language,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        uid: user.uid,
-        fullName: clampStr(profile.fullName || user.displayName || 'Citizen', 120),
-        email: clampStr(user.email || profile.email, 180),
-        phoneMasked: clampStr(profile.phone, 32),
-        city: clampStr(profile.city, 80),
-        state: clampStr(profile.state, 80),
-        avatarUrl: safeAvatar,
-        language,
-        role: 'customer',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  // Intentionally no-op: prevents stale client profile writes from overwriting authoritative backend records.
 }
 
 export async function syncVaultDocToFirestore(item: VaultDocument): Promise<void> {

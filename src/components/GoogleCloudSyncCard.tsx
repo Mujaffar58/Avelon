@@ -5,13 +5,11 @@ import { useLanguage } from '../i18n/LanguageContext';
 import {
   loadVaultDocsFromFirestore,
   syncApplicationToFirestore,
-  syncUserProfileToFirestore,
   syncVaultDocToFirestore,
 } from '../services/firestoreSync';
-import { ApplicationRecord, UserProfile, VaultDocument } from '../types/avelon';
+import { ApplicationRecord, VaultDocument } from '../types/avelon';
 
 interface GoogleCloudSyncCardProps {
-  profile: UserProfile;
   vaultDocs: VaultDocument[];
   applications: ApplicationRecord[];
   expectedEmail?: string;
@@ -19,13 +17,12 @@ interface GoogleCloudSyncCardProps {
 }
 
 export function GoogleCloudSyncCard({
-  profile,
   vaultDocs,
   applications,
   expectedEmail,
   onMergeVaultDocs,
 }: GoogleCloudSyncCardProps) {
-  const { lang, t } = useLanguage();
+  const { t } = useLanguage();
   const {
     firebaseUser,
     signingIn,
@@ -51,7 +48,6 @@ export function GoogleCloudSyncCard({
     setSyncStatus(null);
     setSyncError(null);
     try {
-      await syncUserProfileToFirestore(profile, lang);
       for (const item of vaultDocs.slice(0, 20)) {
         await syncVaultDocToFirestore(item);
       }
@@ -66,7 +62,7 @@ export function GoogleCloudSyncCard({
         }
         onMergeVaultDocs(Array.from(byId.values()));
       }
-      setSyncStatus('Synced profile, vault metadata & applications to Firestore.');
+      setSyncStatus('Synced vault metadata & applications. Profile details sync via Avelon backend.');
     } catch (err) {
       setSyncError(
         err instanceof Error ? 'Cloud sync encountered a permission or network issue.' : 'Sync failed.'

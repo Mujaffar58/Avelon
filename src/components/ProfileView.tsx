@@ -8,6 +8,7 @@ import {
   Globe,
   LifeBuoy,
   LogOut,
+  RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -25,8 +26,12 @@ import {
   UserProfile,
   VaultDocument,
 } from '../types/avelon';
-import { updateCustomerProfile } from '../utils/authApi';
-import { maskPhone } from '../utils/security';
+import {
+  ProfileSyncState,
+  sanitizeMaskedPhone,
+  UserPreferencesCache,
+  validateAvatarUrl,
+} from '../utils/profileState';
 import { GoogleCloudSyncCard } from './GoogleCloudSyncCard';
 import { AVELON_EASE, AVELON_SPRING } from './motion/AvelonMotion';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -47,7 +52,16 @@ interface ProfileViewProps {
   autoLockMinutes: AutoLockMinutes;
   cardStyle: CardStyle;
   designPreset: DesignPresetId;
-  onUpdateProfile: (next: UserProfile) => void;
+  onSaveProfile: (input: {
+    fullName: string;
+    city: string;
+    state: string;
+    language: 'en' | 'hi';
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onUpdatePreferences: (patch: Partial<UserPreferencesCache>) => void;
+  profileSyncState?: ProfileSyncState;
+  profileSyncError?: string;
+  onRetryProfileSync?: () => void;
   onUpdateVaultDocs: (next: VaultDocument[]) => void;
   onUpdateDevConfig: (patch: Partial<DevConfig>) => void;
   onChangeAutoLock: (mins: AutoLockMinutes) => void;
@@ -74,7 +88,11 @@ export function ProfileView({
   autoLockMinutes,
   cardStyle,
   designPreset,
-  onUpdateProfile,
+  onSaveProfile,
+  onUpdatePreferences,
+  profileSyncState = 'idle',
+  profileSyncError = '',
+  onRetryProfileSync,
   onUpdateVaultDocs,
   onUpdateDevConfig,
   onChangeAutoLock,
@@ -118,46 +136,29 @@ export function ProfileView({
       return;
     }
 
-    if (authUser) {
-      setSavingProfile(true);
-      const res = await updateCustomerProfile({
-        fullName: trimmedName,
-        city: draft.city.trim(),
-        state: draft.state.trim(),
-        language: lang,
-      });
-      setSavingProfile(false);
-      if (!res.ok) {
-        setSaveError(res.err.error || 'Could not save your profile right now. Please try again.');
-        return;
-      }
-      onUpdateAuthUser(res.data.user);
-      const confirmedProfile: UserProfile = {
-        ...profile,
-        fullName: res.data.user.fullName,
-        email: res.data.user.email,
-        phone: res.data.user.phoneMasked || profile.phone,
-        city: res.data.user.city ?? '',
-        state: res.data.user.state ?? '',
-      };
-      onUpdateProfile(confirmedProfile);
-      setDraft(confirmedProfile);
-      setEditing(false);
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2600);
+    setSavingProfile(true);
+    const res = await onSaveProfile({
+      fullName: trimmedName,
+      city: draft.city.trim(),
+      state: draft.state.trim(),
+      language: lang,
+    });
+    setSavingProfile(false);
+    if (!res.ok) {
+      setSaveError(res.error || 'Could not save your profile right now. Please try again.');
       return;
     }
-
-    onUpdateProfile({ ...draft, fullName: trimmedName, city: draft.city.trim(), state: draft.state.trim() });
     setEditing(false);
     setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2200);
+    setTimeout(() => setSavedNotice(false), 2600);
   };
 
   const toggleReveal = (id: string) =>
     setRevealedIds((prev) => ({ ...prev, [id]: !prev[id] }));
 
-  const effectiveAvatarUrl = profile.avatarUrl || googlePhotoUrl;
+  const safeGooglePhotoUrl = validateAvatarUrl(googlePhotoUrl);
+  const effectiveAvatarUrl = validateAvatarUrl(profile.avatarUrl) || safeGooglePhotoUrl;
+  const maskedPhoneDisplay = sanitizeMaskedPhone(profile.phone);
   const locationText = [profile.city, profile.state].filter(Boolean).join(', ');
   const identityMeta = [profile.email, locationText].filter(Boolean).join(' · ');
 
@@ -207,9 +208,14 @@ export function ProfileView({
         const dy = (size - drawH) / 2;
         ctx.drawImage(img, dx, dy, drawW, drawH);
         const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-        const nextProfile = { ...profile, avatarUrl: dataUrl };
-        onUpdateProfile(nextProfile);
-        setDraft((prev) => ({ ...prev, avatarUrl: dataUrl }));
+        const safeDataUrl = validateAvatarUrl(dataUrl);
+        if (!safeDataUrl) {
+          setPhotoBusy(false);
+          setPhotoError('Processed image is too large or invalid. Please pick a smaller image.');
+          return;
+        }
+        onUpdatePreferences({ avatarUrl: safeDataUrl });
+        setDraft((prev) => ({ ...prev, avatarUrl: safeDataUrl }));
         setPhotoBusy(false);
         setSavedNotice(true);
         setTimeout(() => setSavedNotice(false), 2200);
@@ -220,17 +226,15 @@ export function ProfileView({
   };
 
   const handleUseGooglePhoto = () => {
-    if (!googlePhotoUrl) return;
+    if (!safeGooglePhotoUrl) return;
     setPhotoError('');
-    const nextProfile = { ...profile, avatarUrl: googlePhotoUrl };
-    onUpdateProfile(nextProfile);
-    setDraft((prev) => ({ ...prev, avatarUrl: googlePhotoUrl }));
+    onUpdatePreferences({ avatarUrl: safeGooglePhotoUrl });
+    setDraft((prev) => ({ ...prev, avatarUrl: safeGooglePhotoUrl }));
   };
 
   const handleRemovePhoto = () => {
     setPhotoError('');
-    const nextProfile = { ...profile, avatarUrl: '' };
-    onUpdateProfile(nextProfile);
+    onUpdatePreferences({ avatarUrl: '' });
     setDraft((prev) => ({ ...prev, avatarUrl: '' }));
   };
 
@@ -269,9 +273,9 @@ export function ProfileView({
             <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white truncate">
               {profile.fullName || 'Citizen'}
             </h2>
-            {profile.phone && (
+            {maskedPhoneDisplay && (
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
-                {devConfig.maskSensitiveIds ? maskPhone(profile.phone) : `+91 ${profile.phone}`}
+                {maskedPhoneDisplay}
               </p>
             )}
             {identityMeta && (
@@ -288,7 +292,7 @@ export function ProfileView({
               >
                 {photoBusy ? 'Updating photo...' : 'Change photo'}
               </button>
-              {googlePhotoUrl && profile.avatarUrl !== googlePhotoUrl && (
+              {safeGooglePhotoUrl && profile.avatarUrl !== safeGooglePhotoUrl && (
                 <button
                   type="button"
                   onClick={handleUseGooglePhoto}
@@ -471,7 +475,7 @@ export function ProfileView({
             type="button"
             role="switch"
             aria-checked={profile.twoFactorPreview}
-            onClick={() => onUpdateProfile({ ...profile, twoFactorPreview: !profile.twoFactorPreview })}
+            onClick={() => onUpdatePreferences({ twoFactorPreview: !profile.twoFactorPreview })}
             className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer ${
               profile.twoFactorPreview ? 'bg-accent' : 'bg-slate-300 dark:bg-slate-700'
             }`}
@@ -664,11 +668,57 @@ export function ProfileView({
           </p>
         </div>
         {savedNotice && (
-          <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-            {googlePhotoUrl ? 'Saved to cloud' : 'Saved'}
+          <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400" role="status">
+            Saved
           </span>
         )}
       </div>
+
+      {profileSyncState === 'loading' && (
+        <div
+          role="status"
+          className="rounded-xl border avelon-border bg-slate-50 dark:bg-slate-900/50 px-3.5 py-2.5 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+          Syncing your profile with Avelon...
+        </div>
+      )}
+
+      {profileSyncState === 'offline_cached' && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-3"
+        >
+          <span>{profileSyncError || 'Offline: showing your last confirmed profile.'}</span>
+          {onRetryProfileSync && (
+            <button
+              type="button"
+              onClick={onRetryProfileSync}
+              className="font-semibold underline shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {profileSyncState === 'error' && profileSyncError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3"
+        >
+          <span>{profileSyncError}</span>
+          {onRetryProfileSync && (
+            <button
+              type="button"
+              onClick={onRetryProfileSync}
+              className="font-semibold underline shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Distinct structural layout per theme */}
       {designPreset === 'express' ? (
@@ -681,7 +731,6 @@ export function ProfileView({
             onChangeDocs={onUpdateVaultDocs}
           />
           <GoogleCloudSyncCard
-            profile={profile}
             vaultDocs={vaultDocs}
             applications={applications}
             expectedEmail={authUser?.email || profile.email}
