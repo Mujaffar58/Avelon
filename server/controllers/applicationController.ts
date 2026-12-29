@@ -32,6 +32,7 @@ import { decryptBuffer, encryptBuffer, maskPhone } from '../utils/crypto.js';
 import { displayDate, shortTimestamp } from '../utils/formatting.js';
 import {
   VALID_WORKFLOW_STATUSES,
+  normalizeDocMime,
   sanitizeIncomingPanDetails,
 } from '../validators/index.js';
 
@@ -152,7 +153,7 @@ export async function handleResubmitDocument(req: AuthedRequest, res: Response) 
       Math.min(10_000_000, Math.max(0, Number(req.body?.fileSizeBytes || 0))),
     mimeType:
       verifiedVaultMeta?.mimeType ||
-      String(req.body?.mimeType || 'application/pdf').slice(0, 80),
+      normalizeDocMime(req.body?.mimeType, fileName),
     verifiedLocal: true,
     uploadedAt: displayDate(),
     status: 'Replaced',
@@ -708,6 +709,10 @@ export async function handleUpdateContactConsent(req: AuthedRequest, res: Respon
         updatedAtIso: nowIso,
       };
       app.mobileMasked = maskPhone(rawPhone);
+    } else if (!app.encryptedContactPhone) {
+      return res.status(400).json({
+        error: 'Please provide a valid 10-digit mobile number to enable follow-up contact.',
+      });
     }
     app.contactConsent = {
       granted: true,

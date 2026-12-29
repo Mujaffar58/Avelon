@@ -50,16 +50,24 @@ export function computeSlaInfo(app: ServerApplication): { slaState: SlaState; ag
 export function buildPayoutRow(app: ServerApplication, commissionRatePercent: number) {
   const { slaState, ageHours } = computeSlaInfo(app);
   const isPartnerAssigned = Boolean(app.assignedPartnerUserId);
-  const partnerShare = isPartnerAssigned
-    ? Math.round((app.serviceFee * commissionRatePercent) / 100)
-    : 0;
+  const isVoidedCase =
+    app.status === 'Cancelled' ||
+    app.status === 'Rejected' ||
+    app.status === 'Refunded';
+  const isSettled = app.payoutStatus === 'settled';
+  const partnerShare =
+    isPartnerAssigned && (!isVoidedCase || isSettled)
+      ? Math.round((app.serviceFee * commissionRatePercent) / 100)
+      : 0;
   const platformShare = Math.max(0, app.serviceFee - partnerShare);
 
   let derivedPayoutStatus: PayoutStatus = app.payoutStatus;
   if (!isPartnerAssigned) {
     derivedPayoutStatus = 'not_applicable';
-  } else if (app.payoutStatus === 'settled') {
+  } else if (isSettled) {
     derivedPayoutStatus = 'settled';
+  } else if (isVoidedCase) {
+    derivedPayoutStatus = 'not_applicable';
   } else if (
     app.status === 'Completed' ||
     app.status === 'PAN Allotted' ||

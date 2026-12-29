@@ -122,8 +122,11 @@ export function handleAdminListPartners(_req: AuthedRequest, res: Response) {
 }
 
 export async function handleAdminPartnerDecision(req: AuthedRequest, res: Response) {
-  const decision = req.body?.decision === 'approve' ? 'approve' : 'reject';
-  const result = decidePartnerApplicant(req.user!, String(req.params.userId || ''), decision);
+  const rawDecision = req.body?.decision;
+  if (rawDecision !== 'approve' && rawDecision !== 'reject') {
+    return res.status(400).json({ error: 'Decision must be either "approve" or "reject".' });
+  }
+  const result = decidePartnerApplicant(req.user!, String(req.params.userId || ''), rawDecision);
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   await flushOperationalStateAsync();
   return res.json({ partner: result.partner });

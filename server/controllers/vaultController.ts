@@ -19,6 +19,7 @@ import {
   saveEncryptedVaultFileAsync,
   updateEncryptedVaultFileLinkAsync,
 } from '../repositories/vaultRepo.js';
+import { sanitizeForCustomer, sanitizeForTeam } from '../services/applicationService.js';
 import type { AuthedRequest } from '../types/index.js';
 import { sanitizeDownloadFilename, verifyFileMagicBytes } from '../validators/index.js';
 
@@ -65,6 +66,23 @@ export async function handleUploadVaultFile(req: AuthedRequest, res: Response) {
     });
   }
 
+  let validatedTargetAppId: string | null = null;
+  if (linkedAppId) {
+    const targetApp = applicationsStore.get(linkedAppId);
+    if (!targetApp) {
+      return res.status(404).json({ error: 'Linked application not found.' });
+    }
+    if (targetApp.ownerId !== req.user!.id && req.user!.role !== 'admin') {
+      return res.status(403).json({ error: 'Not authorized to link documents to this application.' });
+    }
+    if (TERMINAL_APPLICATION_STATUSES.has(targetApp.status)) {
+      return res.status(409).json({
+        error: 'Documents cannot be linked to closed or terminal applications.',
+      });
+    }
+    validatedTargetAppId = targetApp.id;
+  }
+
   const safeName = sanitizeDownloadFilename(fileNameRaw, mimeType);
   const saved = await saveEncryptedVaultFileAsync({
     ownerId: req.user!.id,
@@ -73,11 +91,8 @@ export async function handleUploadVaultFile(req: AuthedRequest, res: Response) {
     rawBuffer,
   });
 
-  if (linkedAppId) {
-    const targetApp = applicationsStore.get(linkedAppId);
-    if (targetApp && (targetApp.ownerId === req.user!.id || req.user!.role === 'admin')) {
-      await updateEncryptedVaultFileLinkAsync(saved.fileId, targetApp.id);
-    }
+  if (validatedTargetAppId) {
+    await updateEncryptedVaultFileLinkAsync(saved.fileId, validatedTargetAppId);
   }
 
   logAudit({
@@ -188,6 +203,12 @@ export async function handleLinkVaultFile(req: AuthedRequest, res: Response) {
   }
   await updateEncryptedVaultFileLinkAsync(entry.fileId, app.id);
   if (matched) {
+    matched.fileName = entry.fileName;
+    matched.fileSizeBytes = entry.originalSizeBytes;
+    matched.mimeType = entry.mimeType;
+    matched.uploadedAt = entry.uploadedAt.slice(0, 10);
+    matched.status = 'Replaced';
+    delete matched.reuploadNote;
     matched.vaultFileId = entry.fileId;
     matched.encrypted = true;
     matched.sha256Short = entry.sha256Short;
@@ -216,9 +237,9 @@ export async function handleLinkVaultFile(req: AuthedRequest, res: Response) {
     outcome: 'success',
   });
   await flushOperationalStateAsync();
-  const { internalNotes: _hidden, ...customerSafe } = app;
   return res.json({
-    application: req.user!.role === 'customer' ? customerSafe : app,
+    application:
+      req.user!.role === 'customer' ? sanitizeForCustomer(app) : sanitizeForTeam(app),
     linked: true,
     fileId: entry.fileId,
     sha256Short: entry.sha256Short,

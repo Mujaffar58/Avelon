@@ -39,7 +39,9 @@ import {
   verifyApplicationPayment,
 } from '../utils/workflowApi';
 import { formatINR } from '../utils/security';
-import { AdminAnalyticsPanel } from './AdminAnalyticsPanel';
+const AdminAnalyticsPanel = lazy(() =>
+  import('./AdminAnalyticsPanel').then((m) => ({ default: m.AdminAnalyticsPanel }))
+);
 const AdminCatalogueManager = lazy(() =>
   import('./AdminCatalogueManager').then((m) => ({ default: m.AdminCatalogueManager }))
 );
@@ -927,14 +929,22 @@ export function AdminQueueView({
 
       {/* Analytics & Payouts Tab */}
       {tab === 'analytics' && (
-        <AdminAnalyticsPanel
-          applications={activeList}
-          cardSurface={cardSurface}
-          isAuthenticatedAdmin={isAuthenticatedAdmin}
-          isFirebaseAdmin={isFirebaseAdmin}
-          hasServerAdminSession={hasServerAdminSession}
-          onOpenAdminLogin={onOpenAdminLogin}
-        />
+        <Suspense
+          fallback={
+            <div className={`${cardSurface} p-8 text-center text-xs text-slate-500`}>
+              Loading analytics...
+            </div>
+          }
+        >
+          <AdminAnalyticsPanel
+            applications={activeList}
+            cardSurface={cardSurface}
+            isAuthenticatedAdmin={isAuthenticatedAdmin}
+            isFirebaseAdmin={isFirebaseAdmin}
+            hasServerAdminSession={hasServerAdminSession}
+            onOpenAdminLogin={onOpenAdminLogin}
+          />
+        </Suspense>
       )}
 
       {/* Protected Notice if viewing without real Admin session */}
