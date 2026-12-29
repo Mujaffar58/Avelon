@@ -306,6 +306,15 @@ function lookupSessionByToken(rawToken: string): { user: ServerUser; session: Se
         markSessionDirty(s);
         return null;
       }
+      if (
+        typeof user.passwordChangedAtMs === 'number' &&
+        user.passwordChangedAtMs > 0 &&
+        s.createdAtMs < user.passwordChangedAtMs
+      ) {
+        s.revoked = true;
+        markSessionDirty(s);
+        return null;
+      }
       s.lastActiveAt = formatTimeAgo(new Date());
       return { user, session: s };
     }

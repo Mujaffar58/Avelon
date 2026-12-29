@@ -112,37 +112,22 @@ export function LoginScreen({
     setError('');
     setResetNotice('');
     setBusy(true);
-    const [fbSettled, backendSettled] = await Promise.allSettled([
+    const [, backendSettled] = await Promise.allSettled([
       sendPasswordReset(cleanEmail),
       requestBackendPasswordReset(cleanEmail),
     ]);
     setBusy(false);
     const backendRes =
       backendSettled.status === 'fulfilled' ? backendSettled.value : null;
-    const deliveryStatus = backendRes && backendRes.ok ? backendRes.data.deliveryStatus : 'provider_unavailable';
-    const fbOk = fbSettled.status === 'fulfilled';
-
-    if (deliveryStatus === 'delivery_failed') {
-      setError(
-        'We could not send the password reset email right now. If you use Google Sign-In, continue with Google; otherwise please try again later.'
-      );
-      return;
-    }
-    if (deliveryStatus === 'provider_unavailable' && !fbOk) {
-      setError(
-        'Password reset email delivery is currently unavailable. Accounts created with Google Sign-In do not need a password—continue with Google, or contact support.'
-      );
-      return;
-    }
-    if (deliveryStatus === 'provider_unavailable') {
-      setResetNotice(
-        'If this email belongs to a Firebase email/password account, a reset email was requested. Direct AVELON password reset email delivery is currently unavailable. Google Sign-In accounts do not use a password.'
-      );
-      return;
-    }
-    setResetNotice(
-      'If an eligible account matches that email address, password reset instructions have been sent. Google Sign-In accounts do not use a password—continue with Google.'
-    );
+    const message =
+      backendRes && backendRes.ok
+        ? backendRes.data.message
+        : 'If an eligible account matches that email address, a password reset request will be processed.';
+    const guidance =
+      backendRes && backendRes.ok && backendRes.data.recoveryGuidance
+        ? backendRes.data.recoveryGuidance
+        : 'Accounts created with Google Sign-In do not have an AVELON password—continue with Google.';
+    setResetNotice(`${message} ${guidance}`);
   };
 
   const handleConfirmTokenReset = async () => {

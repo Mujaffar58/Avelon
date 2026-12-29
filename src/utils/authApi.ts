@@ -377,13 +377,15 @@ export async function cancelAccountDeletion(input?: {
 }
 
 export async function requestBackendPasswordReset(email: string) {
-  return request<{ ok: boolean; message: string; deliveryStatus: string }>(
-    '/api/auth/forgot-password',
-    {
-      method: 'POST',
-      body: JSON.stringify({ email }),
-    }
-  );
+  return request<{
+    ok: boolean;
+    status: 'request_received';
+    message: string;
+    recoveryGuidance?: string;
+  }>('/api/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
 }
 
 export async function confirmBackendPasswordReset(token: string, newPassword: string) {

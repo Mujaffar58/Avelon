@@ -104,6 +104,8 @@ export interface ServerUser {
   lockedUntil: number;
   consent: ConsentRecord;
   partnerDetails?: PartnerDetails;
+  /** Epoch ms of most recent password reset/change; invalidates any session created earlier. */
+  passwordChangedAtMs?: number;
   createdAt: string;
 }
 
@@ -453,10 +455,17 @@ export interface PasswordResetTokenRecord {
   userId: string;
   email: string;
   status?: 'active' | 'used' | 'revoked';
+  deliveryState?:
+    | 'persisted'
+    | 'provider_accepted'
+    | 'provider_rejected'
+    | 'provider_unavailable';
+  providerMessageId?: string;
   createdAtMs: number;
   expiresAtMs: number;
   usedAtMs?: number;
   revokedAtMs?: number;
+  updatedAtIso?: string;
 }
 
 export interface EncryptedVaultFile {

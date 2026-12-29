@@ -175,8 +175,10 @@ async function main() {
   const {
     accountRestrictionsStore,
     applicationsStore,
+    auditLogStore,
     buildSnapshot,
     clearPendingMutationsForTest,
+    flushOperationalState,
     flushOperationalStateAsync,
     initializePersistence,
     markTicketDirty,
@@ -618,12 +620,20 @@ async function main() {
     });
 
     // ---- GROUP D: Hardened Password Recovery ----
-    await test('6.1.1-D', 'Honest provider_unavailable status even if SMTP_HOST is set without transport driver', async () => {
+    await test('6.1.1-D', 'Non-enumerating request_received status even if SMTP_HOST is set without transport driver', async () => {
       resetPasswordResetCooldownsForTest();
       process.env.SMTP_HOST = 'smtp.example.invalid';
       try {
         const res = await requestPasswordReset('alpha@stage611.test');
-        assert.equal(res.deliveryStatus, 'provider_unavailable');
+        assert.equal(res.status, 'request_received');
+        assert.equal('deliveryStatus' in res, false);
+        assert.ok(
+          auditLogStore.some(
+            (e) =>
+              e.action === 'password_reset_failed' &&
+              e.targetSummary.includes('provider_unavailable')
+          )
+        );
       } finally {
         delete process.env.SMTP_HOST;
       }
@@ -638,12 +648,20 @@ async function main() {
       }));
       try {
         const res = await requestPasswordReset('alpha@stage611.test');
-        assert.equal(res.deliveryStatus, 'delivery_failed');
+        assert.equal(res.status, 'request_received');
+        assert.equal('deliveryStatus' in res, false);
         const alphaTokens = Array.from(passwordResetTokensStore.values()).filter(
           (t) => t.email === 'alpha@stage611.test'
         );
         assert.ok(alphaTokens.length >= 1);
-        assert.ok(alphaTokens.every((t) => t.status === 'revoked' && Boolean(t.revokedAtMs)));
+        assert.ok(
+          alphaTokens.every(
+            (t) =>
+              t.status === 'revoked' &&
+              Boolean(t.revokedAtMs) &&
+              t.deliveryState === 'provider_rejected'
+          )
+        );
       } finally {
         setEmailSenderForTest(null);
       }
@@ -662,7 +680,8 @@ async function main() {
           body: { email: 'alpha@stage611.test' },
         });
         assert.equal(firstReq.status, 200);
-        assert.equal(firstReq.json.deliveryStatus, 'sent');
+        assert.equal(firstReq.json.status, 'request_received');
+        assert.equal('deliveryStatus' in firstReq.json, false);
         const firstToken = getLastResetTokenForTest('alpha@stage611.test')!;
         assert.ok(firstToken && firstToken.length >= 32);
         assert.ok(sentLink.includes(encodeURIComponent(firstToken)));
@@ -672,7 +691,10 @@ async function main() {
         assert.ok(!rawJournal.includes(firstToken), 'Raw reset token found in journal!');
         assert.ok(rawJournal.includes(sha256Hex(firstToken)), 'Hashed reset token missing from journal!');
 
-        // Issue a second token -> first MUST be revoked
+        // Backdate first token in durable store past 60s cooldown so issuing a second token tests revocation
+        const firstRec = passwordResetTokensStore.get(sha256Hex(firstToken))!;
+        firstRec.createdAtMs = Date.now() - 120_000;
+        flushOperationalState();
         resetPasswordResetCooldownsForTest();
         const secondReq = await apiFetch(baseUrl, '/api/auth/forgot-password', {
           method: 'POST',
@@ -689,19 +711,23 @@ async function main() {
         assert.equal(passwordResetTokensStore.get(sha256Hex(secondToken))?.status, 'active');
 
         // Revoked first token MUST fail
-        const useRevoked = confirmPasswordReset(firstToken, 'NewAlphaPass!2');
+        const useRevoked = await confirmPasswordReset(firstToken, 'NewAlphaPass!2');
         assert.equal(useRevoked.ok, false);
 
         // Mismatched email on token MUST fail
         const rec = passwordResetTokensStore.get(sha256Hex(secondToken))!;
         const origEmail = rec.email;
         rec.email = 'other@stage611.test';
-        const mismatchRes = confirmPasswordReset(secondToken, 'NewAlphaPass!2');
+        flushOperationalState();
+        const mismatchRes = await confirmPasswordReset(secondToken, 'NewAlphaPass!2');
         assert.equal(mismatchRes.ok, false);
-        // Restore record status & email for valid single-use test
-        rec.email = origEmail;
-        rec.status = 'active';
-        delete rec.revokedAtMs;
+        // Re-fetch authoritative record after atomic revocation reloaded snapshot, then restore for positive single-use test
+        const liveRec = passwordResetTokensStore.get(sha256Hex(secondToken))!;
+        assert.equal(liveRec.status, 'revoked');
+        liveRec.email = origEmail;
+        liveRec.status = 'active';
+        delete liveRec.revokedAtMs;
+        flushOperationalState();
 
         // Valid second token succeeds once
         const okReset = await apiFetch(baseUrl, '/api/auth/reset-password', {
@@ -711,7 +737,7 @@ async function main() {
         assert.equal(okReset.status, 200);
 
         // Reusing second token MUST fail
-        const reuseRes = confirmPasswordReset(secondToken, 'AnotherPass!3');
+        const reuseRes = await confirmPasswordReset(secondToken, 'AnotherPass!3');
         assert.equal(reuseRes.ok, false);
 
         // Old password fails, new password works

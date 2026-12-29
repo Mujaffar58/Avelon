@@ -401,18 +401,31 @@ export async function handlePrivacyCancelDeletion(req: AuthedRequest, res: Respo
 
 export async function handleForgotPassword(req: AuthedRequest, res: Response) {
   const result = await requestPasswordReset(String(req.body?.email || ''));
-  await flushOperationalStateAsync();
+  try {
+    await flushOperationalStateAsync();
+  } catch {
+    // Do not expose internal persistence failure status on the public password-reset endpoint
+  }
   return res.status(200).json(result);
 }
 
 export async function handleResetPassword(req: AuthedRequest, res: Response) {
-  const result = confirmPasswordReset(
+  const result = await confirmPasswordReset(
     String(req.body?.token || ''),
     String(req.body?.newPassword || req.body?.password || '')
   );
-  await flushOperationalStateAsync();
   if (!result.ok) {
+    try {
+      await flushOperationalStateAsync();
+    } catch {
+      // Preserve explicit error status returned by confirmPasswordReset
+    }
     return res.status(result.status).json({ error: result.error });
+  }
+  try {
+    await flushOperationalStateAsync();
+  } catch {
+    // Core reset transaction already committed atomically; secondary audit/overflow cleanup logged by store
   }
   return res.json({
     ok: true,

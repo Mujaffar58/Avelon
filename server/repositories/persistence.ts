@@ -224,6 +224,26 @@ export interface CataloguePersistenceBundle {
  * injection (HTTP 503) without needing live IAM credentials or a Java emulator.
  * Default implementation uses the real `firebase-admin/firestore` SDK (ADC only).
  */
+export interface TransactionDocRef {
+  collectionPath: string;
+  docId: string;
+}
+
+export interface FirestoreTransactionContext {
+  get(ref: TransactionDocRef): Promise<Record<string, unknown> | null>;
+  queryByFieldEquals(
+    collectionPath: string,
+    field: string,
+    value: string | number | boolean
+  ): Promise<Array<{ id: string; data: Record<string, unknown> }>>;
+  set(
+    ref: TransactionDocRef,
+    data: Record<string, unknown>,
+    options?: { merge?: boolean }
+  ): void;
+  delete(ref: TransactionDocRef): void;
+}
+
 export interface FirestoreDriver {
   listCollection(collectionPath: string): Promise<Array<{ id: string; data: Record<string, unknown> }>>;
   getDocument(collectionPath: string, docId: string): Promise<Record<string, unknown> | null>;
@@ -249,6 +269,7 @@ export interface FirestoreDriver {
     expectedVersion?: number;
     updater: (current: Record<string, unknown> | null) => Record<string, unknown>;
   }): Promise<Record<string, unknown>>;
+  runTransaction?<T>(fn: (tx: FirestoreTransactionContext) => Promise<T>): Promise<T>;
   probeReadWrite(): Promise<{ readOk: boolean; writeOk: boolean }>;
 }
 
@@ -460,6 +481,36 @@ function createRealFirestoreDriver(): FirestoreDriver {
         validateFirestoreDocSize(collectionPath, docId, next);
         tx.set(ref, next, { merge: false });
         return next;
+      });
+    },
+    async runTransaction<T>(fn: (tx: FirestoreTransactionContext) => Promise<T>): Promise<T> {
+      const db = getFirestoreAdminDb();
+      return db.runTransaction(async (fsTx) => {
+        const ctx: FirestoreTransactionContext = {
+          async get(ref) {
+            const snap = await fsTx.get(db.collection(ref.collectionPath).doc(ref.docId));
+            return snap.exists ? ((snap.data() as Record<string, unknown>) || {}) : null;
+          },
+          async queryByFieldEquals(collectionPath, field, value) {
+            const snap = await fsTx.get(
+              db.collection(collectionPath).where(field, '==', value)
+            );
+            return snap.docs.map((d) => ({
+              id: d.id,
+              data: (d.data() as Record<string, unknown>) || {},
+            }));
+          },
+          set(ref, data, options) {
+            validateFirestoreDocSize(ref.collectionPath, ref.docId, data);
+            fsTx.set(db.collection(ref.collectionPath).doc(ref.docId), data, {
+              merge: options?.merge ?? false,
+            });
+          },
+          delete(ref) {
+            fsTx.delete(db.collection(ref.collectionPath).doc(ref.docId));
+          },
+        };
+        return fn(ctx);
       });
     },
     async probeReadWrite() {
@@ -1104,6 +1155,110 @@ export async function runVersionedFirestoreUpdate(params: {
     throw new PersistenceUnavailableError(
       `Firestore transaction failed for ${params.collectionPath}/${params.docId}: ${redactPersistenceError(err)}`
     );
+  }
+}
+
+export async function runFirestoreTransaction<T>(
+  fn: (tx: FirestoreTransactionContext) => Promise<T>
+): Promise<T> {
+  const driver = getActiveFirestoreDriver();
+  if (typeof driver.runTransaction !== 'function') {
+    throw new PersistenceUnavailableError(
+      'Active Firestore driver does not support multi-document ACID transactions.'
+    );
+  }
+  try {
+    const res = await driver.runTransaction(fn);
+    recordPersistenceCommitSuccess(1);
+    return res;
+  } catch (err) {
+    if (err instanceof PersistenceConflictError) throw err;
+    recordPersistenceCommitFailure(err);
+    throw new PersistenceUnavailableError(
+      `Firestore transaction failed: ${redactPersistenceError(err)}`
+    );
+  }
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Cross-process atomic transaction helper for `local_journal` mode.
+ * Acquires an exclusive lockfile (O_CREAT|O_EXCL), reloads the latest snapshot directly
+ * from disk (so multiple Node processes sharing the journal see each other's writes),
+ * invokes `fn(snapshot)`, and atomically persists via temp-file + fsync + rename.
+ * If `fn` throws or the write fails, nothing is committed to disk.
+ */
+export async function withLocalJournalTransaction<T>(
+  buildFallbackSnapshot: () => PersistedStateSnapshot,
+  fn: (snapshot: PersistedStateSnapshot) => { result: T; persist: boolean }
+): Promise<{ result: T; snapshot: PersistedStateSnapshot; persisted: boolean }> {
+  const filePath = getJournalFilePath();
+  ensureDir(path.dirname(filePath) || CATALOGUE_DATA_DIR);
+  const lockPath = `${filePath}.txn.lock`;
+  const maxWaitMs = 5_000;
+  const staleLockMs = 15_000;
+  const deadline = Date.now() + maxWaitMs;
+  let lockFd: number | null = null;
+
+  while (lockFd === null) {
+    try {
+      lockFd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(lockFd, `${process.pid}:${Date.now()}`, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw new PersistenceUnavailableError(
+          `Failed to acquire local journal lock: ${redactPersistenceError(err)}`
+        );
+      }
+      // Recover stale lockfiles left by a crashed process
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleLockMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock was released between stat and unlink; retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new PersistenceUnavailableError(
+          'Timed out waiting for local journal transaction lock.'
+        );
+      }
+      await sleepMs(15 + Math.floor(Math.random() * 25));
+    }
+  }
+
+  try {
+    const diskSnapshot = loadPersistedStateSync();
+    const working: PersistedStateSnapshot = diskSnapshot
+      ? structuredClone(diskSnapshot)
+      : structuredClone(buildFallbackSnapshot());
+    if (!working.accountRestrictions) working.accountRestrictions = [];
+    if (!working.passwordResetTokens) working.passwordResetTokens = [];
+    if (!working.deletionTombstones) working.deletionTombstones = [];
+
+    const { result, persist } = fn(working);
+    if (persist) {
+      savePersistedStateSync(working);
+    }
+    return { result, snapshot: working, persisted: persist };
+  } finally {
+    try {
+      fs.closeSync(lockFd);
+    } catch {
+      // ignore close error
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore unlink error
+    }
   }
 }
 

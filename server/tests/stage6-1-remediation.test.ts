@@ -685,7 +685,9 @@ async function run() {
       assert.equal(rUnavailUnknown.status, 200);
       assert.equal(rUnavailKnown.status, 200);
       assert.equal(rUnavailUnknown.json.message, rUnavailKnown.json.message);
-      assert.equal(rUnavailKnown.json.deliveryStatus, 'provider_unavailable');
+      assert.equal(rUnavailUnknown.json.status, 'request_received');
+      assert.equal(rUnavailKnown.json.status, 'request_received');
+      assert.equal('deliveryStatus' in rUnavailKnown.json, false);
 
       setEmailSenderForTest(async () => ({
         status: 'sent',
@@ -705,7 +707,9 @@ async function run() {
         assert.equal(rUnknown.status, 200);
         assert.equal(rKnown.status, 200);
         assert.equal(rUnknown.json.message, rKnown.json.message);
-        assert.equal(rKnown.json.deliveryStatus, 'sent');
+        assert.equal(rUnknown.json.status, 'request_received');
+        assert.equal(rKnown.json.status, 'request_received');
+        assert.equal('deliveryStatus' in rKnown.json, false);
       } finally {
         setEmailSenderForTest(null);
       }
@@ -748,6 +752,7 @@ async function run() {
       const { setEmailSenderForTest } = await import('../services/emailService.js');
       const { resetPasswordResetCooldownsForTest } = await import('../services/authService.js');
       const { resetRateLimitersForTest } = await import('../middleware/rateLimit.js');
+      const { flushOperationalState } = await import('../repositories/store.js');
       resetRateLimitersForTest();
       resetPasswordResetCooldownsForTest();
       setEmailSenderForTest(async () => ({
@@ -768,6 +773,7 @@ async function run() {
       for (const rec of passwordResetTokensStore.values()) {
         if (rec.email === CUST_B_EMAIL) rec.expiresAtMs = Date.now() - 5000;
       }
+      flushOperationalState();
       const expRes = await apiFetch(baseUrl, '/api/auth/reset-password', {
         method: 'POST',
         body: { token: tokB, newPassword: 'ExpiredAttempt#1' },

@@ -11,7 +11,11 @@ import {
 import {
   accountRestrictionsStore,
   applicationsStore,
+  applySnapshot,
+  auditLogStore,
+  buildSnapshot,
   deleteAccountRestrictionDirty,
+  deletionTombstonesStore,
   flushOperationalState,
   isUserDeletionRestricted,
   logAudit,
@@ -21,7 +25,6 @@ import {
   markUserDirty,
   passwordResetTokensStore,
   pushNotification,
-  revokeAllSessionsForUser,
   runtimeState,
   sessionsStore,
   ticketsStore,
@@ -29,12 +32,18 @@ import {
   usersStore,
 } from '../repositories/store.js';
 import {
+  runFirestoreTransaction,
+  withLocalJournalTransaction,
+} from '../repositories/persistence.js';
+import {
   buildPasswordResetLink,
   isTransactionalEmailConfigured,
   sendPasswordResetEmail,
 } from './emailService.js';
 import type {
+  AccountRestrictionRecord,
   AccountRole,
+  AuditEvent,
   PasswordResetTokenRecord,
   ServerSession,
   ServerUser,
@@ -836,10 +845,27 @@ export function decidePartnerApplicant(
   return { ok: true as const, partner: serializeUser(target) };
 }
 
-// ---- Workstream G: Secure Customer Password Recovery (No enumeration, hashed single-use expiring tokens) ----
+// ---- Stage 6.1.2-B/C: Non-enumerating, persist-before-send, globally atomic password recovery ----
 
 const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const PASSWORD_RESET_COOLDOWN_MS = 60 * 1000; // 1 request per minute per email address
+const MAX_FIRESTORE_TX_SESSION_REVOCATIONS = 390; // Leave headroom under Firestore 500-op transaction cap
+
 let lastTestResetToken: { email: string; token: string } | null = null;
+const resetCooldownByEmailHash = new Map<string, number>();
+
+export const UNIFORM_PASSWORD_RESET_RESPONSE = {
+  ok: true as const,
+  status: 'request_received' as const,
+  message:
+    'If an eligible account matches that email address, a password reset request will be processed.',
+  recoveryGuidance:
+    'Accounts created with Google Sign-In do not have an AVELON password—continue with Google. Firebase email/password accounts may also use the standard Firebase reset email.',
+};
+
+function makeUniformResetResponse() {
+  return { ...UNIFORM_PASSWORD_RESET_RESPONSE };
+}
 
 /** Strictly for automated test assertions when NODE_ENV=test or AVELON_TEST_MODE=1. Never exposed via HTTP. */
 export function getLastResetTokenForTest(email: string): string | null {
@@ -852,167 +878,505 @@ export function getLastResetTokenForTest(email: string): string | null {
     : null;
 }
 
+export function clearLastResetTokenForTest(): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.AVELON_TEST_MODE !== '1') return;
+  lastTestResetToken = null;
+}
+
 export function isPasswordResetEmailConfigured(): boolean {
   return isTransactionalEmailConfigured();
 }
-
-const PASSWORD_RESET_COOLDOWN_MS = 60 * 1000; // 1 request per minute per email address (non-enumerating)
-const resetCooldownByEmailHash = new Map<string, number>();
 
 export function resetPasswordResetCooldownsForTest(): void {
   resetCooldownByEmailHash.clear();
 }
 
+function logInternalResetEvent(params: {
+  actorId?: string;
+  actorLabel?: string;
+  actorRole?: ServerUser['role'] | 'anonymous';
+  action: 'password_reset_requested' | 'password_reset_failed' | 'password_reset_completed';
+  outcomeCode: string;
+  recordId?: string;
+  outcome: AuditEvent['outcome'];
+}): void {
+  // Never log raw tokens, passwords, reset URLs, or email addresses here.
+  const detail = params.recordId
+    ? `${params.outcomeCode} (${params.recordId})`
+    : params.outcomeCode;
+  logAudit({
+    actorId: params.actorId || 'anonymous',
+    actorLabel: params.actorLabel || 'Password Reset',
+    actorRole: params.actorRole || 'anonymous',
+    action: params.action,
+    targetSummary: detail,
+    outcome: params.outcome,
+  });
+}
+
+function hasUserDeletionTombstone(uid: string): boolean {
+  return deletionTombstonesStore.some(
+    (tb) => tb.collectionPath === 'users' && tb.docId === uid
+  );
+}
+
+type PersistResetOutcome =
+  | {
+      outcome: 'persisted';
+      user: ServerUser;
+      tokenRecord: PasswordResetTokenRecord;
+    }
+  | { outcome: 'account_ineligible' }
+  | { outcome: 'deletion_restricted'; user: ServerUser }
+  | { outcome: 'cooldown_active'; user: ServerUser };
+
+async function persistResetTokenBeforeSend(
+  email: string,
+  tokenRecord: PasswordResetTokenRecord,
+  nowMs: number
+): Promise<PersistResetOutcome> {
+  const mode = getPersistenceBackendMode();
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (mode === 'firestore') {
+    const txRes = await runFirestoreTransaction<
+      | {
+          outcome: 'persisted';
+          user: ServerUser;
+          tokenRecord: PasswordResetTokenRecord;
+          revokedTokens: PasswordResetTokenRecord[];
+        }
+      | { outcome: 'account_ineligible' }
+      | { outcome: 'deletion_restricted'; user: ServerUser }
+      | { outcome: 'cooldown_active'; user: ServerUser }
+    >(async (tx) => {
+      // --- READ PHASE (strictly before any writes) ---
+      const matches = await tx.queryByFieldEquals('users', 'email', email);
+      let userData: Record<string, unknown> | null = matches[0]?.data ?? null;
+      if (!userData) {
+        const cachedUid = usersByEmailStore.get(email);
+        if (cachedUid) {
+          userData = await tx.get({ collectionPath: 'users', docId: cachedUid });
+        }
+      }
+      const user = userData ? (userData as unknown as ServerUser) : null;
+      if (!user || !user.id || !user.passwordHash) {
+        return { outcome: 'account_ineligible' as const };
+      }
+
+      const [restrictionData, existingTokenDocs] = await Promise.all([
+        tx.get({ collectionPath: 'accountRestrictions', docId: user.id }),
+        tx.queryByFieldEquals('passwordResetTokens', 'userId', user.id),
+      ]);
+      const restriction = restrictionData
+        ? (restrictionData as unknown as AccountRestrictionRecord)
+        : null;
+
+      if (
+        user.status === 'deletion_requested' ||
+        restriction?.status === 'deletion_requested' ||
+        hasUserDeletionTombstone(user.id)
+      ) {
+        return { outcome: 'deletion_restricted' as const, user };
+      }
+
+      // Multi-instance durable cooldown check
+      for (const docItem of existingTokenDocs) {
+        const rec = docItem.data as unknown as PasswordResetTokenRecord;
+        if (
+          typeof rec.createdAtMs === 'number' &&
+          nowMs - rec.createdAtMs < PASSWORD_RESET_COOLDOWN_MS &&
+          rec.deliveryState !== 'provider_rejected' &&
+          rec.deliveryState !== 'provider_unavailable'
+        ) {
+          return { outcome: 'cooldown_active' as const, user };
+        }
+      }
+
+      // --- WRITE PHASE ---
+      const revokedTokens: PasswordResetTokenRecord[] = [];
+      for (const docItem of existingTokenDocs) {
+        const rec = docItem.data as unknown as PasswordResetTokenRecord;
+        if (!rec.usedAtMs && !rec.revokedAtMs && rec.status !== 'used' && rec.status !== 'revoked') {
+          const updated: PasswordResetTokenRecord = {
+            ...rec,
+            status: 'revoked',
+            revokedAtMs: nowMs,
+            updatedAtIso: nowIso,
+          };
+          tx.set(
+            { collectionPath: 'passwordResetTokens', docId: rec.tokenHash || docItem.id },
+            updated as unknown as Record<string, unknown>,
+            { merge: false }
+          );
+          revokedTokens.push(updated);
+        }
+      }
+
+      const finalRecord: PasswordResetTokenRecord = {
+        ...tokenRecord,
+        userId: user.id,
+        email: user.email,
+        status: 'active',
+        deliveryState: 'persisted',
+        updatedAtIso: nowIso,
+      };
+      tx.set(
+        { collectionPath: 'passwordResetTokens', docId: finalRecord.tokenHash },
+        finalRecord as unknown as Record<string, unknown>,
+        { merge: false }
+      );
+      return {
+        outcome: 'persisted' as const,
+        user,
+        tokenRecord: finalRecord,
+        revokedTokens,
+      };
+    });
+
+    // Mirror committed state into process-local cache strictly AFTER commit succeeded
+    if (txRes.outcome === 'persisted') {
+      usersStore.set(txRes.user.id, txRes.user);
+      usersByEmailStore.set(txRes.user.email.trim().toLowerCase(), txRes.user.id);
+      for (const r of txRes.revokedTokens) {
+        passwordResetTokensStore.set(r.tokenHash, r);
+      }
+      passwordResetTokensStore.set(txRes.tokenRecord.tokenHash, txRes.tokenRecord);
+      return {
+        outcome: 'persisted',
+        user: txRes.user,
+        tokenRecord: txRes.tokenRecord,
+      };
+    }
+    return txRes;
+  }
+
+  // local_journal mode: cross-process locked reload -> validate -> atomic write -> sync memory
+  const localRes = await withLocalJournalTransaction<PersistResetOutcome>(
+    buildSnapshot,
+    (snapshot) => {
+      const user = (snapshot.users || []).find(
+        (u) => (u.email || '').trim().toLowerCase() === email
+      );
+      if (!user || !user.id || !user.passwordHash) {
+        return { result: { outcome: 'account_ineligible' }, persist: false };
+      }
+      const restriction = (snapshot.accountRestrictions || []).find(
+        (r) => r.uid === user.id
+      );
+      const hasTb = (snapshot.deletionTombstones || []).some(
+        (tb) => tb.collectionPath === 'users' && tb.docId === user.id
+      );
+      if (
+        user.status === 'deletion_requested' ||
+        restriction?.status === 'deletion_requested' ||
+        hasTb
+      ) {
+        return { result: { outcome: 'deletion_restricted', user }, persist: false };
+      }
+
+      const tokens = snapshot.passwordResetTokens || [];
+      for (const rec of tokens) {
+        if (
+          rec.userId === user.id &&
+          typeof rec.createdAtMs === 'number' &&
+          nowMs - rec.createdAtMs < PASSWORD_RESET_COOLDOWN_MS &&
+          rec.deliveryState !== 'provider_rejected' &&
+          rec.deliveryState !== 'provider_unavailable'
+        ) {
+          return { result: { outcome: 'cooldown_active', user }, persist: false };
+        }
+      }
+
+      for (const rec of tokens) {
+        if (
+          rec.userId === user.id &&
+          !rec.usedAtMs &&
+          !rec.revokedAtMs &&
+          rec.status !== 'used' &&
+          rec.status !== 'revoked'
+        ) {
+          rec.status = 'revoked';
+          rec.revokedAtMs = nowMs;
+          rec.updatedAtIso = nowIso;
+        }
+      }
+
+      const finalRecord: PasswordResetTokenRecord = {
+        ...tokenRecord,
+        userId: user.id,
+        email: user.email,
+        status: 'active',
+        deliveryState: 'persisted',
+        updatedAtIso: nowIso,
+      };
+      tokens.push(finalRecord);
+      snapshot.passwordResetTokens = tokens;
+
+      return {
+        result: { outcome: 'persisted', user, tokenRecord: finalRecord },
+        persist: true,
+      };
+    }
+  );
+
+  if (localRes.persisted) {
+    applySnapshot(localRes.snapshot);
+  }
+  return localRes.result;
+}
+
+async function updateResetTokenAfterDelivery(
+  tokenRecord: PasswordResetTokenRecord,
+  patch: {
+    status?: 'active' | 'revoked';
+    deliveryState: NonNullable<PasswordResetTokenRecord['deliveryState']>;
+    providerMessageId?: string;
+    revokedAtMs?: number;
+  }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const mode = getPersistenceBackendMode();
+
+  if (mode === 'firestore') {
+    const updated = await runFirestoreTransaction<PasswordResetTokenRecord | null>(async (tx) => {
+      const ref = { collectionPath: 'passwordResetTokens', docId: tokenRecord.tokenHash };
+      const existing = await tx.get(ref);
+      if (!existing) return null;
+      const rec = existing as unknown as PasswordResetTokenRecord;
+      if (rec.status === 'used' || rec.usedAtMs) {
+        // Never overwrite an already-consumed token
+        return rec;
+      }
+      const next: PasswordResetTokenRecord = {
+        ...rec,
+        ...(patch.status ? { status: patch.status } : {}),
+        ...(patch.revokedAtMs ? { revokedAtMs: patch.revokedAtMs } : {}),
+        ...(patch.providerMessageId ? { providerMessageId: patch.providerMessageId } : {}),
+        deliveryState: patch.deliveryState,
+        updatedAtIso: nowIso,
+      };
+      tx.set(ref, next as unknown as Record<string, unknown>, { merge: false });
+      return next;
+    });
+    if (updated) {
+      passwordResetTokensStore.set(updated.tokenHash, updated);
+    }
+    return;
+  }
+
+  const localRes = await withLocalJournalTransaction<PasswordResetTokenRecord | null>(
+    buildSnapshot,
+    (snapshot) => {
+      const tokens = snapshot.passwordResetTokens || [];
+      const idx = tokens.findIndex((t) => t.tokenHash === tokenRecord.tokenHash);
+      if (idx === -1) return { result: null, persist: false };
+      const rec = tokens[idx];
+      if (rec.status === 'used' || rec.usedAtMs) {
+        return { result: rec, persist: false };
+      }
+      rec.deliveryState = patch.deliveryState;
+      rec.updatedAtIso = nowIso;
+      if (patch.status) rec.status = patch.status;
+      if (patch.revokedAtMs) rec.revokedAtMs = patch.revokedAtMs;
+      if (patch.providerMessageId) rec.providerMessageId = patch.providerMessageId;
+      return { result: rec, persist: true };
+    }
+  );
+  if (localRes.persisted) {
+    applySnapshot(localRes.snapshot);
+  }
+}
+
 export async function requestPasswordReset(emailRaw: string) {
   const email = (emailRaw || '').trim().toLowerCase();
-  const genericMessage =
-    'If an eligible account matches that email address, password reset instructions will be sent.';
-  const recoveryGuidance =
-    'Accounts created with Google Sign-In do not have an AVELON password—continue with Google. Firebase email/password accounts may also use the standard Firebase reset email.';
-  const providerConfigured = isPasswordResetEmailConfigured();
-  const defaultStatus = providerConfigured ? 'sent' : 'provider_unavailable';
 
   if (!isValidEmail(email)) {
-    return {
-      ok: true as const,
-      message: genericMessage,
-      deliveryStatus: defaultStatus,
-      recoveryGuidance,
-    };
+    logInternalResetEvent({
+      action: 'password_reset_failed',
+      outcomeCode: 'invalid_email',
+      outcome: 'warning',
+    });
+    return makeUniformResetResponse();
   }
 
-  // Fail closed & non-enumerating: check provider availability BEFORE user lookup so unknown/known emails return identically
-  if (!providerConfigured) {
-    return {
-      ok: true as const,
-      message:
-        'Backend password reset email delivery is currently unavailable. Please use Google Sign-In or contact support if you need help accessing your account.',
-      deliveryStatus: 'provider_unavailable' as const,
-      recoveryGuidance,
-    };
+  // Check provider availability BEFORE user lookup so unknown/known emails behave identically
+  if (!isPasswordResetEmailConfigured()) {
+    logInternalResetEvent({
+      action: 'password_reset_failed',
+      outcomeCode: 'provider_unavailable',
+      outcome: 'warning',
+    });
+    return makeUniformResetResponse();
   }
 
-  // Non-enumerating per-email cooldown to prevent reset-token flooding / email abuse
+  // Fast per-process cooldown check (durable multi-instance check also executes inside transaction)
   const emailHash = sha256Hex(email);
   const nowMs = Date.now();
   const lastAt = resetCooldownByEmailHash.get(emailHash) || 0;
   if (nowMs - lastAt < PASSWORD_RESET_COOLDOWN_MS) {
-    return {
-      ok: true as const,
-      message: genericMessage,
-      deliveryStatus: defaultStatus,
-      recoveryGuidance,
-    };
-  }
-  resetCooldownByEmailHash.set(emailHash, nowMs);
-
-  const userId = usersByEmailStore.get(email);
-  const user = userId ? usersStore.get(userId) : undefined;
-  if (!user || !user.passwordHash) {
-    // Non-enumerating: identical response even when email does not exist or uses Google/Firebase OAuth only
-    return {
-      ok: true as const,
-      message: genericMessage,
-      deliveryStatus: defaultStatus,
-      recoveryGuidance,
-    };
-  }
-
-  if (user.status === 'deletion_requested' || isUserDeletionRestricted(user.id)) {
-    // Never let password reset bypass deletion_requested state
-    logAudit({
-      actorId: user.id,
-      actorLabel: user.fullName,
-      actorRole: user.role,
+    logInternalResetEvent({
       action: 'password_reset_failed',
-      targetSummary: 'Ignored password reset for deletion_requested account',
-      outcome: 'blocked',
+      outcomeCode: 'cooldown_active',
+      outcome: 'warning',
     });
-    return {
-      ok: true as const,
-      message: genericMessage,
-      deliveryStatus: defaultStatus,
-      recoveryGuidance,
-    };
-  }
-
-  // Revoke any prior active reset tokens for this user durably
-  for (const rec of passwordResetTokensStore.values()) {
-    if (rec.userId === user.id && !rec.usedAtMs && !rec.revokedAtMs) {
-      rec.revokedAtMs = nowMs;
-      rec.status = 'revoked';
-      markPasswordResetTokenDirty(rec);
-    }
+    return makeUniformResetResponse();
   }
 
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = sha256Hex(rawToken);
   const recordId = `PWR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-  const tokenRecord: PasswordResetTokenRecord = {
+  const draftRecord: PasswordResetTokenRecord = {
     id: recordId,
     tokenHash,
-    userId: user.id,
-    email: user.email,
+    userId: '',
+    email,
     status: 'active',
+    deliveryState: 'persisted',
     createdAtMs: nowMs,
     expiresAtMs: nowMs + PASSWORD_RESET_TTL_MS,
   };
-  passwordResetTokensStore.set(tokenHash, tokenRecord);
-  markPasswordResetTokenDirty(tokenRecord);
 
-  // Dispatch email via real provider adapter; never log raw token or reset URL
-  const sendResult = await sendPasswordResetEmail({
-    to: user.email,
-    resetLink: buildPasswordResetLink(rawToken),
-    expiresInMinutes: Math.round(PASSWORD_RESET_TTL_MS / 60_000),
-  });
+  // STEP 1 (STRICT ORDERING): Durably persist hashed token BEFORE sending email.
+  let persisted: PersistResetOutcome;
+  try {
+    persisted = await persistResetTokenBeforeSend(email, draftRecord, nowMs);
+  } catch {
+    // Persistence failed -> NEVER send email, NEVER claim delivery, return uniform public response
+    logInternalResetEvent({
+      action: 'password_reset_failed',
+      outcomeCode: 'persistence_failed',
+      recordId,
+      outcome: 'warning',
+    });
+    return makeUniformResetResponse();
+  }
+
+  if (persisted.outcome === 'account_ineligible') {
+    logInternalResetEvent({
+      action: 'password_reset_failed',
+      outcomeCode: 'account_ineligible',
+      outcome: 'warning',
+    });
+    return makeUniformResetResponse();
+  }
+
+  if (persisted.outcome === 'deletion_restricted') {
+    logInternalResetEvent({
+      actorId: persisted.user.id,
+      actorLabel: persisted.user.fullName,
+      actorRole: persisted.user.role,
+      action: 'password_reset_failed',
+      outcomeCode: 'deletion_restricted',
+      outcome: 'blocked',
+    });
+    return makeUniformResetResponse();
+  }
+
+  if (persisted.outcome === 'cooldown_active') {
+    resetCooldownByEmailHash.set(emailHash, nowMs);
+    logInternalResetEvent({
+      actorId: persisted.user.id,
+      actorLabel: persisted.user.fullName,
+      actorRole: persisted.user.role,
+      action: 'password_reset_failed',
+      outcomeCode: 'cooldown_active',
+      outcome: 'warning',
+    });
+    return makeUniformResetResponse();
+  }
+
+  const { user, tokenRecord } = persisted;
+
+  // STEP 2: Dispatch email ONLY after durable persistence succeeded.
+  let sendResult: Awaited<ReturnType<typeof sendPasswordResetEmail>>;
+  try {
+    sendResult = await sendPasswordResetEmail({
+      to: user.email,
+      resetLink: buildPasswordResetLink(rawToken),
+      expiresInMinutes: Math.round(PASSWORD_RESET_TTL_MS / 60_000),
+    });
+  } catch {
+    sendResult = {
+      status: 'delivery_failed',
+      provider: 'resend',
+      errorCode: 'EMAIL_ADAPTER_EXCEPTION',
+    };
+  }
 
   if (sendResult.status !== 'sent') {
-    // Revoke token immediately if outbound delivery failed or provider was unavailable
-    tokenRecord.revokedAtMs = Date.now();
-    tokenRecord.status = 'revoked';
-    markPasswordResetTokenDirty(tokenRecord);
-    logAudit({
+    const failureState =
+      sendResult.status === 'provider_unavailable'
+        ? 'provider_unavailable'
+        : 'provider_rejected';
+    try {
+      await updateResetTokenAfterDelivery(tokenRecord, {
+        status: 'revoked',
+        deliveryState: failureState,
+        revokedAtMs: Date.now(),
+      });
+    } catch {
+      // Token was never emailed; log internal warning without leaking to caller
+      logInternalResetEvent({
+        actorId: user.id,
+        actorLabel: user.fullName,
+        actorRole: user.role,
+        action: 'password_reset_failed',
+        outcomeCode: 'post_delivery_revoke_failed',
+        recordId,
+        outcome: 'warning',
+      });
+    }
+    logInternalResetEvent({
       actorId: user.id,
       actorLabel: user.fullName,
       actorRole: user.role,
       action: 'password_reset_failed',
-      targetSummary: `Reset email delivery failed (${recordId}, status=${sendResult.status})`,
+      outcomeCode: failureState,
+      recordId,
       outcome: 'warning',
     });
-    return {
-      ok: true as const,
-      message:
-        sendResult.status === 'provider_unavailable'
-          ? 'Backend password reset email delivery is currently unavailable.'
-          : 'We could not deliver the password reset email right now. Please try again later.',
-      deliveryStatus: sendResult.status,
-      recoveryGuidance,
-    };
+    return makeUniformResetResponse();
+  }
+
+  // Provider accepted the email -> record cooldown & durable delivery metadata
+  resetCooldownByEmailHash.set(emailHash, nowMs);
+  try {
+    await updateResetTokenAfterDelivery(tokenRecord, {
+      deliveryState: 'provider_accepted',
+      ...(sendResult.messageId ? { providerMessageId: sendResult.messageId } : {}),
+    });
+  } catch {
+    // Non-fatal: token itself is already durably persisted as active
+    logInternalResetEvent({
+      actorId: user.id,
+      actorLabel: user.fullName,
+      actorRole: user.role,
+      action: 'password_reset_failed',
+      outcomeCode: 'post_delivery_metadata_update_failed',
+      recordId,
+      outcome: 'warning',
+    });
   }
 
   if (process.env.NODE_ENV === 'test' || process.env.AVELON_TEST_MODE === '1') {
     lastTestResetToken = { email: user.email, token: rawToken };
   }
 
-  logAudit({
+  logInternalResetEvent({
     actorId: user.id,
     actorLabel: user.fullName,
     actorRole: user.role,
     action: 'password_reset_requested',
-    targetSummary: `Reset email accepted by provider (${recordId})`,
+    outcomeCode: 'provider_accepted',
+    recordId,
     outcome: 'success',
   });
 
-  return {
-    ok: true as const,
-    message: genericMessage,
-    deliveryStatus: 'sent' as const,
-    recoveryGuidance,
-  };
+  return makeUniformResetResponse();
 }
 
-export function confirmPasswordReset(rawToken: string, newPassword: string) {
+export async function confirmPasswordReset(rawToken: string, newPassword: string) {
   const token = (rawToken || '').trim();
   const pw = newPassword || '';
   if (token.length < 20) {
@@ -1021,45 +1385,322 @@ export function confirmPasswordReset(rawToken: string, newPassword: string) {
   if (pw.length < 8) {
     return { ok: false as const, status: 400, error: 'New password must be at least 8 characters.' };
   }
+
   const tokenHash = sha256Hex(token);
-  const rec = passwordResetTokensStore.get(tokenHash);
+  const newPasswordHash = hashSecret(pw); // Compute scrypt hash outside DB transaction
   const nowMs = Date.now();
-  if (
-    !rec ||
-    rec.status === 'used' ||
-    rec.status === 'revoked' ||
-    rec.usedAtMs ||
-    rec.revokedAtMs ||
-    nowMs > rec.expiresAtMs
-  ) {
-    logAudit({
-      actorId: 'anonymous',
-      actorLabel: 'Password Reset',
-      actorRole: 'anonymous',
+  const nowIso = new Date(nowMs).toISOString();
+  const mode = getPersistenceBackendMode();
+
+  if (mode === 'firestore') {
+    type TxOutcome =
+      | { kind: 'invalid'; revokedToken?: PasswordResetTokenRecord }
+      | { kind: 'deletion_restricted'; user: ServerUser; revokedToken: PasswordResetTokenRecord }
+      | {
+          kind: 'completed';
+          user: ServerUser;
+          tokenRecord: PasswordResetTokenRecord;
+          revokedSessions: ServerSession[];
+          overflowSessions: ServerSession[];
+          auditEvent: AuditEvent;
+        };
+
+    let txOutcome: TxOutcome;
+    try {
+      txOutcome = await runFirestoreTransaction<TxOutcome>(async (tx) => {
+        // --- READ PHASE (strictly all reads before any writes) ---
+        const tokenRef = { collectionPath: 'passwordResetTokens', docId: tokenHash };
+        const rawTok = await tx.get(tokenRef);
+        const rec = rawTok ? (rawTok as unknown as PasswordResetTokenRecord) : null;
+        if (
+          !rec ||
+          rec.status === 'used' ||
+          rec.status === 'revoked' ||
+          rec.usedAtMs ||
+          rec.revokedAtMs ||
+          nowMs > rec.expiresAtMs ||
+          !rec.userId
+        ) {
+          return { kind: 'invalid' };
+        }
+
+        const [rawUser, rawRestriction, userSessionDocs] = await Promise.all([
+          tx.get({ collectionPath: 'users', docId: rec.userId }),
+          tx.get({ collectionPath: 'accountRestrictions', docId: rec.userId }),
+          tx.queryByFieldEquals('serverSessions', 'userId', rec.userId),
+        ]);
+
+        const user = rawUser ? (rawUser as unknown as ServerUser) : null;
+        const restriction = rawRestriction
+          ? (rawRestriction as unknown as AccountRestrictionRecord)
+          : null;
+
+        if (!user || (user.email || '').trim().toLowerCase() !== (rec.email || '').trim().toLowerCase()) {
+          const revokedToken: PasswordResetTokenRecord = {
+            ...rec,
+            status: 'revoked',
+            revokedAtMs: nowMs,
+            updatedAtIso: nowIso,
+          };
+          tx.set(tokenRef, revokedToken as unknown as Record<string, unknown>, { merge: false });
+          return { kind: 'invalid', revokedToken };
+        }
+
+        if (
+          user.status === 'deletion_requested' ||
+          restriction?.status === 'deletion_requested' ||
+          hasUserDeletionTombstone(user.id)
+        ) {
+          const revokedToken: PasswordResetTokenRecord = {
+            ...rec,
+            status: 'revoked',
+            revokedAtMs: nowMs,
+            updatedAtIso: nowIso,
+          };
+          tx.set(tokenRef, revokedToken as unknown as Record<string, unknown>, { merge: false });
+          return { kind: 'deletion_restricted', user, revokedToken };
+        }
+
+        // --- WRITE PHASE (SINGLE ATOMIC COMMIT) ---
+        const usedToken: PasswordResetTokenRecord = {
+          ...rec,
+          status: 'used',
+          usedAtMs: nowMs,
+          updatedAtIso: nowIso,
+        };
+        const updatedUser: ServerUser = {
+          ...user,
+          passwordHash: newPasswordHash,
+          failedPasswordAttempts: 0,
+          lockedUntil: 0,
+          status: user.status === 'locked' ? 'active' : user.status,
+          passwordChangedAtMs: nowMs,
+        };
+
+        tx.set(tokenRef, usedToken as unknown as Record<string, unknown>, { merge: false });
+        tx.set(
+          { collectionPath: 'users', docId: updatedUser.id },
+          updatedUser as unknown as Record<string, unknown>,
+          { merge: false }
+        );
+
+        const activeSessions = userSessionDocs
+          .map((d) => d.data as unknown as ServerSession)
+          .filter((s) => s && s.id && !s.revoked);
+        const revokedInTx = activeSessions.slice(0, MAX_FIRESTORE_TX_SESSION_REVOCATIONS);
+        const overflowSessions = activeSessions.slice(MAX_FIRESTORE_TX_SESSION_REVOCATIONS);
+        const revokedSessions: ServerSession[] = [];
+        for (const sess of revokedInTx) {
+          const updatedSess: ServerSession = { ...sess, revoked: true };
+          tx.set(
+            { collectionPath: 'serverSessions', docId: updatedSess.id },
+            updatedSess as unknown as Record<string, unknown>,
+            { merge: false }
+          );
+          revokedSessions.push(updatedSess);
+        }
+
+        const auditEvent: AuditEvent = {
+          id: generateRefId('AUD', 4),
+          actorId: updatedUser.id,
+          actorLabel: updatedUser.fullName,
+          actorRole: updatedUser.role,
+          action: 'password_reset_completed',
+          targetSummary: `Password reset completed atomically; ${activeSessions.length} session(s) invalidated`,
+          outcome: 'success',
+          timestamp: formatTimeAgo(new Date(nowMs)),
+          createdAtMs: nowMs,
+          createdAtIso: nowIso,
+        };
+        tx.set(
+          { collectionPath: 'auditLogs', docId: auditEvent.id },
+          auditEvent as unknown as Record<string, unknown>,
+          { merge: false }
+        );
+
+        return {
+          kind: 'completed',
+          user: updatedUser,
+          tokenRecord: usedToken,
+          revokedSessions,
+          overflowSessions,
+          auditEvent,
+        };
+      });
+    } catch {
+      // Transaction aborted/failed/conflicted -> ZERO in-memory mutations, never report success
+      return {
+        ok: false as const,
+        status: 503,
+        error: 'Unable to complete password reset right now. Please try again.',
+      };
+    }
+
+    if (txOutcome.kind === 'invalid') {
+      if (txOutcome.revokedToken) {
+        passwordResetTokensStore.set(txOutcome.revokedToken.tokenHash, txOutcome.revokedToken);
+      }
+      logInternalResetEvent({
+        action: 'password_reset_failed',
+        outcomeCode: 'invalid_or_replayed_token',
+        outcome: 'blocked',
+      });
+      return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
+    }
+
+    if (txOutcome.kind === 'deletion_restricted') {
+      passwordResetTokensStore.set(txOutcome.revokedToken.tokenHash, txOutcome.revokedToken);
+      logInternalResetEvent({
+        actorId: txOutcome.user.id,
+        actorLabel: txOutcome.user.fullName,
+        actorRole: txOutcome.user.role,
+        action: 'password_reset_failed',
+        outcomeCode: 'deletion_restricted_confirm',
+        outcome: 'blocked',
+      });
+      return {
+        ok: false as const,
+        status: 403,
+        error: 'Account deletion is pending. Cancel deletion before resetting your password.',
+      };
+    }
+
+    // Sync local caches strictly AFTER durable ACID commit succeeded
+    passwordResetTokensStore.set(txOutcome.tokenRecord.tokenHash, txOutcome.tokenRecord);
+    usersStore.set(txOutcome.user.id, txOutcome.user);
+    usersByEmailStore.set(txOutcome.user.email.trim().toLowerCase(), txOutcome.user.id);
+    for (const s of txOutcome.revokedSessions) {
+      sessionsStore.set(s.id, s);
+    }
+    // Any overflow sessions (>390) are already rejected by passwordChangedAtMs cutoff; queue cleanup
+    for (const s of txOutcome.overflowSessions) {
+      const updatedSess: ServerSession = { ...s, revoked: true };
+      sessionsStore.set(updatedSess.id, updatedSess);
+      markSessionDirty(updatedSess);
+    }
+    auditLogStore.unshift(txOutcome.auditEvent);
+    if (auditLogStore.length > 500) auditLogStore.length = 500;
+    return { ok: true as const };
+  }
+
+  // local_journal mode: cross-process locked atomic reload -> validate -> mutate -> fsync+rename
+  type LocalConfirmOutcome =
+    | { kind: 'invalid' }
+    | { kind: 'deletion_restricted'; user: ServerUser }
+    | { kind: 'completed'; user: ServerUser };
+
+  let localOutcome: {
+    result: LocalConfirmOutcome;
+    snapshot: ReturnType<typeof buildSnapshot>;
+    persisted: boolean;
+  };
+  try {
+    localOutcome = await withLocalJournalTransaction<LocalConfirmOutcome>(
+      buildSnapshot,
+      (snapshot) => {
+        const tokens = snapshot.passwordResetTokens || [];
+        const rec = tokens.find((t) => t.tokenHash === tokenHash);
+        if (
+          !rec ||
+          rec.status === 'used' ||
+          rec.status === 'revoked' ||
+          rec.usedAtMs ||
+          rec.revokedAtMs ||
+          nowMs > rec.expiresAtMs ||
+          !rec.userId
+        ) {
+          return { result: { kind: 'invalid' }, persist: false };
+        }
+
+        const user = (snapshot.users || []).find((u) => u.id === rec.userId);
+        if (
+          !user ||
+          (user.email || '').trim().toLowerCase() !== (rec.email || '').trim().toLowerCase()
+        ) {
+          rec.revokedAtMs = nowMs;
+          rec.status = 'revoked';
+          rec.updatedAtIso = nowIso;
+          return { result: { kind: 'invalid' }, persist: true };
+        }
+
+        const restriction = (snapshot.accountRestrictions || []).find(
+          (r) => r.uid === user.id
+        );
+        const hasTb = (snapshot.deletionTombstones || []).some(
+          (tb) => tb.collectionPath === 'users' && tb.docId === user.id
+        );
+        if (
+          user.status === 'deletion_requested' ||
+          restriction?.status === 'deletion_requested' ||
+          hasTb
+        ) {
+          rec.revokedAtMs = nowMs;
+          rec.status = 'revoked';
+          rec.updatedAtIso = nowIso;
+          return { result: { kind: 'deletion_restricted', user }, persist: true };
+        }
+
+        rec.usedAtMs = nowMs;
+        rec.status = 'used';
+        rec.updatedAtIso = nowIso;
+        user.passwordHash = newPasswordHash;
+        user.failedPasswordAttempts = 0;
+        user.lockedUntil = 0;
+        if (user.status === 'locked') user.status = 'active';
+        user.passwordChangedAtMs = nowMs;
+
+        let revokedCount = 0;
+        for (const s of snapshot.sessions || []) {
+          if (s.userId === user.id && !s.revoked) {
+            s.revoked = true;
+            revokedCount += 1;
+          }
+        }
+
+        const auditEvent: AuditEvent = {
+          id: generateRefId('AUD', 4),
+          actorId: user.id,
+          actorLabel: user.fullName,
+          actorRole: user.role,
+          action: 'password_reset_completed',
+          targetSummary: `Password reset completed atomically; ${revokedCount} session(s) invalidated`,
+          outcome: 'success',
+          timestamp: formatTimeAgo(new Date(nowMs)),
+          createdAtMs: nowMs,
+          createdAtIso: nowIso,
+        };
+        snapshot.auditLogs = [auditEvent, ...(snapshot.auditLogs || [])].slice(0, 500);
+        return { result: { kind: 'completed', user }, persist: true };
+      }
+    );
+  } catch {
+    return {
+      ok: false as const,
+      status: 503,
+      error: 'Unable to complete password reset right now. Please try again.',
+    };
+  }
+
+  if (localOutcome.persisted) {
+    applySnapshot(localOutcome.snapshot);
+  }
+
+  if (localOutcome.result.kind === 'invalid') {
+    logInternalResetEvent({
       action: 'password_reset_failed',
-      targetSummary: 'Rejected invalid, expired, revoked, or reused reset token',
+      outcomeCode: 'invalid_or_replayed_token',
       outcome: 'blocked',
     });
     return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
   }
 
-  const user = usersStore.get(rec.userId);
-  if (!user || user.email.trim().toLowerCase() !== rec.email.trim().toLowerCase()) {
-    rec.revokedAtMs = nowMs;
-    rec.status = 'revoked';
-    markPasswordResetTokenDirty(rec);
-    return { ok: false as const, status: 400, error: 'Invalid or expired password reset link.' };
-  }
-  if (user.status === 'deletion_requested' || isUserDeletionRestricted(user.id)) {
-    rec.revokedAtMs = nowMs;
-    rec.status = 'revoked';
-    markPasswordResetTokenDirty(rec);
-    logAudit({
-      actorId: user.id,
-      actorLabel: user.fullName,
-      actorRole: user.role,
+  if (localOutcome.result.kind === 'deletion_restricted') {
+    logInternalResetEvent({
+      actorId: localOutcome.result.user.id,
+      actorLabel: localOutcome.result.user.fullName,
+      actorRole: localOutcome.result.user.role,
       action: 'password_reset_failed',
-      targetSummary: 'Blocked reset confirmation on deletion_requested account',
+      outcomeCode: 'deletion_restricted_confirm',
       outcome: 'blocked',
     });
     return {
@@ -1069,25 +1710,6 @@ export function confirmPasswordReset(rawToken: string, newPassword: string) {
     };
   }
 
-  rec.usedAtMs = nowMs;
-  rec.status = 'used';
-  markPasswordResetTokenDirty(rec);
-  user.passwordHash = hashSecret(pw);
-  user.failedPasswordAttempts = 0;
-  user.lockedUntil = 0;
-  if (user.status === 'locked') user.status = 'active';
-  revokeAllSessionsForUser(user.id);
-  markUserDirty(user);
-  flushIfLocalJournal();
-
-  logAudit({
-    actorId: user.id,
-    actorLabel: user.fullName,
-    actorRole: user.role,
-    action: 'password_reset_completed',
-    targetSummary: 'Password reset completed and prior sessions revoked',
-    outcome: 'success',
-  });
   return { ok: true as const };
 }
 

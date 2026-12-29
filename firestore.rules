@@ -264,7 +264,7 @@ service cloud.firestore {
           'panDetailsJson',
           'serviceModule', 'serviceOption', 'serviceRoute',
           'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
-          'requestMode', 'contactConsent',
+          'requestMode',
           'createdAt', 'updatedAt'
         ])
         && data.id == appId
@@ -274,8 +274,9 @@ service cloud.firestore {
         && !('assignedPartnerUserId' in data)
         && !('adminRemarks' in data)
         && !('encryptedContactPhone' in data)
+        && !('contactConsent' in data)
+        && !('contactConsentHistory' in data)
         && (!('requestMode' in data) || data.requestMode in ['pay_now', 'consult_first'])
-        && (!('contactConsent' in data) || (data.contactConsent is map))
         && (!('payoutStatus' in data) || data.payoutStatus == 'not_applicable')
         && (
           data.paymentStatus in ['upi_pending_verify', 'initiated', 'pending']
@@ -689,8 +690,37 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        // Stage 6.1.2-A: Consent, consent history, encrypted contact phone, and payment/order integrity fields
+        // are strictly backend-managed (Admin SDK) and immutable from EVERY client role, including admins.
+        && !incoming().diff(existing()).affectedKeys().hasAny([
+          'contactConsent',
+          'contactConsentHistory',
+          'encryptedContactPhone',
+          'razorpayOrderId',
+          'razorpayPaymentId',
+          'standardBaseFee',
+          'selectedBaseFee',
+          'currency',
+          'feeCalculationVersion',
+          'calculatedAtIso',
+          'catalogueVersion',
+          'serviceConfigSnapshot',
+          'requestMode'
+        ])
         && (
-          isAdmin() ||
+          // Administrator operational updates via explicit field allowlist (consent & order-binding fields excluded)
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paymentStatus', 'paymentMode', 'upiRefMasked',
+              'assignedTo', 'assignedTeamType', 'assignedPartnerUserId', 'assignmentHistory',
+              'actionRequiredDocLabel', 'notes', 'documents',
+              'payoutStatus', 'settledAt', 'escalated', 'escalationReason',
+              'panServiceType', 'panFormType', 'panApplicantType', 'panCategory',
+              'panProcessingMethod', 'panDispatchMode', 'panAckNumber',
+              'adminRemarks', 'correctionRequestNote', 'ackDocName', 'finalPanDocName', 'panDetailsJson',
+              'serviceOption', 'serviceRoute', 'officialRefNumber', 'appointmentDetails', 'serviceDetailsJson',
+              'docVersion', 'updatedAtMs', 'updatedAt'
+            ])) ||
           (!(existing().status in ['Completed', 'Rejected', 'Cancelled']) && (
             // Customer action: escalate overdue request
             (existing().ownerId == request.auth.uid
