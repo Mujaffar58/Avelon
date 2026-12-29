@@ -114,11 +114,15 @@ export type ApiResult<T> = { ok: true; data: T } | { ok: false; err: ApiError };
 async function request<T>(
   path: string,
   options: RequestInit = {},
-  scopeOverride?: SessionScope
+  scopeOverride?: SessionScope,
+  opts?: { skipBackendIdentityHeaders?: boolean }
 ): Promise<ApiResult<T>> {
+  const identityHeaders = opts?.skipBackendIdentityHeaders
+    ? {}
+    : getIdentityHeaders(scopeOverride);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...getIdentityHeaders(scopeOverride),
+    ...identityHeaders,
     ...((options.headers as Record<string, string>) || {}),
   };
 
@@ -285,18 +289,28 @@ export async function fetchCurrentSession(scopeOverride?: SessionScope) {
 export async function fetchBackendProfile(options?: {
   scopeOverride?: SessionScope;
   firebaseIdToken?: string;
+  expectedAccountId?: string;
 }) {
+  const isFirebase = Boolean(options?.firebaseIdToken);
   const extraHeaders: Record<string, string> = {};
-  if (options?.firebaseIdToken) {
+  if (isFirebase && options?.firebaseIdToken) {
     extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
     extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  } else if (options?.expectedAccountId) {
+    extraHeaders['X-Avelon-Expected-User'] = options.expectedAccountId;
   }
   const result = await request<{ user: AuthUser }>(
     '/api/auth/profile',
     { headers: extraHeaders },
-    options?.scopeOverride
+    options?.scopeOverride,
+    { skipBackendIdentityHeaders: isFirebase }
   );
-  if (result.ok && !options?.firebaseIdToken) {
+  // Only update session context when caller explicitly expects no mismatch or matches expectedAccountId
+  if (
+    result.ok &&
+    !isFirebase &&
+    (!options?.expectedAccountId || result.data.user.id === options.expectedAccountId)
+  ) {
     setSessionContext(result.data.user);
   }
   return result;
@@ -310,12 +324,15 @@ export async function updateCustomerProfile(
     state?: string;
     language?: 'en' | 'hi';
   },
-  options?: { firebaseIdToken?: string }
+  options?: { firebaseIdToken?: string; expectedAccountId?: string; scopeOverride?: SessionScope }
 ) {
+  const isFirebase = Boolean(options?.firebaseIdToken);
   const extraHeaders: Record<string, string> = {};
-  if (options?.firebaseIdToken) {
+  if (isFirebase && options?.firebaseIdToken) {
     extraHeaders.Authorization = `Bearer ${options.firebaseIdToken}`;
     extraHeaders['X-Avelon-Auth-Type'] = 'firebase';
+  } else if (options?.expectedAccountId) {
+    extraHeaders['X-Avelon-Expected-User'] = options.expectedAccountId;
   }
   return request<{ ok: boolean; user: AuthUser; updatedFields: string[] }>(
     '/api/auth/profile',
@@ -323,7 +340,9 @@ export async function updateCustomerProfile(
       method: 'PATCH',
       headers: extraHeaders,
       body: JSON.stringify(input),
-    }
+    },
+    options?.scopeOverride,
+    { skipBackendIdentityHeaders: isFirebase }
   );
 }
 

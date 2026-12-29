@@ -52,12 +52,14 @@ import {
   DEFAULT_USER_PREFERENCES,
   getPrefsStorageKey,
   getProfileCacheStorageKey,
+  hasIdentityMismatch,
   LEGACY_PROFILE_STORAGE_KEY,
   mergeAuthoritativeProfile,
   parsePreferencesCache,
   parseProfileDisplayCache,
   ProfileSyncState,
   shouldApplyHydrationResponse,
+  shouldApplySaveResponse,
   UserPreferencesCache,
   validateAvatarUrl,
 } from './utils/profileState';
@@ -216,7 +218,9 @@ export default function App() {
   const [receiptApp, setReceiptApp] = useState<ApplicationRecord | null>(null);
   const [notifRefresh, setNotifRefresh] = useState(0);
   const profileHydrationSeqRef = useRef(0);
+  const accountGenerationRef = useRef(0);
   const activeAccountIdRef = useRef('');
+  const prevFirebaseUidRef = useRef('');
 
   const [isAdminPortal, setIsAdminPortal] = useState<boolean>(() => detectAdminPortalUrl());
   const [adminTab, setAdminTab] = useState<AdminTab>('queue');
@@ -385,9 +389,28 @@ export default function App() {
     : Boolean(authUser || firebaseUser);
   const activeAccountId = isAdminConsole ? authUser?.id || '' : authUser?.id || firebaseUser?.uid || '';
 
-  useEffect(() => {
-    activeAccountIdRef.current = activeAccountId;
-  }, [activeAccountId]);
+  const invalidatePendingAccountRequests = useCallback(() => {
+    profileHydrationSeqRef.current += 1;
+    accountGenerationRef.current += 1;
+  }, []);
+
+  const clearVisibleCustomerState = useCallback(() => {
+    setProfile(EMPTY_PROFILE);
+    setProfileSyncState('idle');
+    setProfileSyncError('');
+    setVaultDocs([]);
+    setApplications([]);
+    setReceiptApp(null);
+    setIsAppLocked(false);
+    setIsCloudLocked(false);
+    setMpinSetupOpen(false);
+    setFirstTimeSetupOpen(false);
+    setCloudHasPassword(false);
+    setCloudHasMpin(false);
+    setCloudSecurityLoadedForUid('');
+    setPasswordSkipUid('');
+    setJustCompletedSetupUid('');
+  }, []);
 
   const readAccountPreferences = useCallback((accountId: string): UserPreferencesCache => {
     if (!accountId) return { ...DEFAULT_USER_PREFERENCES };
@@ -448,44 +471,65 @@ export default function App() {
   const hydrateAuthoritativeProfile = useCallback(
     async (options: {
       expectedAccountId: string;
+      expectedEmail?: string;
       scopeOverride?: 'customer' | 'partner';
       firebaseIdToken?: string;
       googlePhotoUrl?: string;
-      fallbackIdentity?: { fullName?: string; email?: string };
       seedUser?: AuthUser;
     }) => {
       const {
         expectedAccountId,
+        expectedEmail,
         scopeOverride,
         firebaseIdToken,
         googlePhotoUrl,
-        fallbackIdentity,
         seedUser,
       } = options;
       if (!expectedAccountId || isAdminConsole) return;
 
+      const isSwitchingAccount =
+        Boolean(activeAccountIdRef.current) &&
+        activeAccountIdRef.current !== expectedAccountId;
+      if (isSwitchingAccount) {
+        accountGenerationRef.current += 1;
+      }
       const seq = ++profileHydrationSeqRef.current;
+      const requestGen = accountGenerationRef.current;
       activeAccountIdRef.current = expectedAccountId;
+
       const prefs = readAccountPreferences(expectedAccountId);
 
-      // Immediately clear previous-account fields while hydrating; show only scoped non-sensitive cache if present
+      // Immediately clear previous account's visible profile & errors on account switch or when no confirmed backend seedUser exists
       if (seedUser) {
         const mergedSeed = mergeAuthoritativeProfile(seedUser, prefs, googlePhotoUrl);
         setProfile(mergedSeed.profile);
         setLang(mergedSeed.language);
         writeAccountProfileCache(expectedAccountId, seedUser);
+      } else {
+        setProfile(EMPTY_PROFILE);
       }
       setProfileSyncState('loading');
       setProfileSyncError('');
 
-      const res = await fetchBackendProfile({ scopeOverride, firebaseIdToken });
+      const isFirebaseOnly = Boolean(firebaseIdToken);
+      const res = await fetchBackendProfile({
+        scopeOverride,
+        firebaseIdToken,
+        expectedAccountId: isFirebaseOnly ? undefined : expectedAccountId,
+      });
 
       if (
         !shouldApplyHydrationResponse({
           requestSeq: seq,
           latestSeq: profileHydrationSeqRef.current,
+          requestGeneration: requestGen,
+          currentGeneration: accountGenerationRef.current,
           requestAccountId: expectedAccountId,
           currentAccountId: activeAccountIdRef.current,
+          returnedUserId: res.ok ? res.data.user?.id : undefined,
+          returnedUserEmail: res.ok ? res.data.user?.email : undefined,
+          expectedEmail: expectedEmail ?? seedUser?.email,
+          requireExactUserId: !isFirebaseOnly,
         })
       ) {
         return;
@@ -503,7 +547,6 @@ export default function App() {
         setProfileSyncState('synced');
         setProfileSyncError('');
         writeAccountProfileCache(serverUser.id, serverUser);
-        // Also ensure Firebase-only accountId key stays aligned if distinct
         if (expectedAccountId !== serverUser.id) {
           activeAccountIdRef.current = serverUser.id;
           writeAccountProfileCache(expectedAccountId, serverUser);
@@ -511,20 +554,22 @@ export default function App() {
         return;
       }
 
-      // Differentiate network/offline vs expired session (401) vs server unavailable (503)
+      // Network/offline: display ONLY this account's previously confirmed cache — never Firebase displayName/email
       if (!res.ok && res.err.status === 0) {
         const cached = readAccountProfileCache(expectedAccountId);
         const offline = buildOfflineCachedProfile(cached, prefs, {
-          fullName: fallbackIdentity?.fullName ?? seedUser?.fullName,
-          email: fallbackIdentity?.email ?? seedUser?.email,
+          expectedEmail: expectedEmail ?? seedUser?.email,
           googlePhotoUrl,
         });
-        setProfile(offline.profile);
-        if (offline.fromCache) {
+        if (offline.fromCache && offline.profile) {
+          setProfile(offline.profile);
           setLang(offline.language);
           setProfileSyncState('offline_cached');
           setProfileSyncError('You appear to be offline. Showing your last confirmed profile.');
         } else {
+          if (!seedUser) {
+            setProfile(EMPTY_PROFILE);
+          }
           setProfileSyncState('error');
           setProfileSyncError('Unable to reach Avelon to load your profile.');
         }
@@ -532,12 +577,16 @@ export default function App() {
       }
 
       if (!res.ok && res.err.status === 401) {
+        setProfile(EMPTY_PROFILE);
         setProfileSyncState('error');
         setProfileSyncError('Your session has expired. Please sign in again to refresh your profile.');
         return;
       }
 
-      // 503 or other backend failure: keep confirmed seedUser if present, never overwrite with stale cache
+      // 503 or other backend failure: keep confirmed seedUser if already verified, otherwise keep EMPTY_PROFILE
+      if (!seedUser) {
+        setProfile(EMPTY_PROFILE);
+      }
       setProfileSyncState('error');
       setProfileSyncError(
         !res.ok && res.err.error
@@ -557,26 +606,19 @@ export default function App() {
   // Register automatic cleanup if the server detects a cross-window account/role mismatch (409)
   useEffect(() => {
     registerSessionMismatchHandler(() => {
-      profileHydrationSeqRef.current += 1;
+      invalidatePendingAccountRequests();
       activeAccountIdRef.current = '';
       setAuthToken(null);
       setSessionContext(null);
       setAuthUser(null);
-      setIsAppLocked(false);
-      setMpinSetupOpen(false);
-      setProfile(EMPTY_PROFILE);
-      setProfileSyncState('idle');
-      setProfileSyncError('');
-      setVaultDocs([]);
-      setApplications([]);
-      setReceiptApp(null);
+      clearVisibleCustomerState();
       setNotifRefresh((n) => n + 1);
       setScreen(isAdminPortal ? 'admin' : 'login');
     });
     return () => {
       registerSessionMismatchHandler(null);
     };
-  }, [isAdminPortal]);
+  }, [isAdminPortal, invalidatePendingAccountRequests, clearVisibleCustomerState]);
 
   // Restore ONLY this window's role-scoped HttpOnly cookie session
   useEffect(() => {
@@ -600,8 +642,11 @@ export default function App() {
       return;
     }
     const scopeToRestore = requestedScope === 'partner' ? 'partner' : 'customer';
+    const restoreGen = accountGenerationRef.current;
     void fetchCurrentSession(scopeToRestore).then((res) => {
-      if (cancelled || !res.ok || !res.data.user) return;
+      if (cancelled || restoreGen !== accountGenerationRef.current || !res.ok || !res.data.user) {
+        return;
+      }
       const user = res.data.user;
       if (user.role === 'admin') {
         return;
@@ -610,11 +655,11 @@ export default function App() {
         void logoutSession('partner');
         return;
       }
-      if (
-        firebaseUser &&
-        (firebaseUser.email || '').trim().toLowerCase() !== user.email.trim().toLowerCase()
-      ) {
+      if (firebaseUser && hasIdentityMismatch(firebaseUser.email, user.email)) {
+        // Never allow Firebase identity and backend session identity to silently disagree
         setSessionContext(null);
+        setAuthToken(null);
+        setAuthUser(null);
         return;
       }
       const savedVault = readStorage<VaultDocument[]>(
@@ -622,10 +667,11 @@ export default function App() {
         []
       );
       const googlePhotoUrl =
-        firebaseUser &&
-        (firebaseUser.email || '').trim().toLowerCase() === user.email.trim().toLowerCase()
+        firebaseUser && !hasIdentityMismatch(firebaseUser.email, user.email)
           ? firebaseUser.photoURL || ''
           : '';
+      activeAccountIdRef.current = user.id;
+      setSessionContext(user);
       setAuthUser(user);
       setVaultDocs(Array.isArray(savedVault) ? savedVault : []);
       setDevConfig((prev) => ({
@@ -639,6 +685,7 @@ export default function App() {
       // Hydrate strictly from backend GET /api/auth/profile
       void hydrateAuthoritativeProfile({
         expectedAccountId: user.id,
+        expectedEmail: user.email,
         scopeOverride: scopeToRestore,
         googlePhotoUrl,
         seedUser: user,
@@ -652,71 +699,113 @@ export default function App() {
   // Hydrate authoritative backend profile & Smart Vault when signed in via Google (never on Admin Console)
   useEffect(() => {
     if (!authReady || isAdminConsole) return;
+    const nextFbUid = firebaseUser?.uid || '';
+    const prevFbUid = prevFirebaseUidRef.current;
+    const fbUidChanged = Boolean(prevFbUid && prevFbUid !== nextFbUid);
+    prevFirebaseUidRef.current = nextFbUid;
+
     if (!firebaseUser) {
+      if (fbUidChanged && authUser) {
+        // Signed out of Google while backend session belonged to same email/no backend session left
+        invalidatePendingAccountRequests();
+      }
       if (!authUser) {
-        profileHydrationSeqRef.current += 1;
+        invalidatePendingAccountRequests();
         activeAccountIdRef.current = '';
-        setProfile(EMPTY_PROFILE);
-        setProfileSyncState('idle');
-        setProfileSyncError('');
-        setVaultDocs([]);
-        setApplications([]);
-        setReceiptApp(null);
+        clearVisibleCustomerState();
       }
       return;
     }
 
     const googleEmail = (firebaseUser.email || '').trim().toLowerCase();
-    if (authUser && authUser.email.trim().toLowerCase() !== googleEmail) {
-      return;
+
+    // Detect direct Firebase account switch (uid_A -> uid_B) or Firebase/backend email disagreement
+    const mismatchWithAuthUser = Boolean(
+      authUser && hasIdentityMismatch(firebaseUser.email, authUser.email)
+    );
+    if (fbUidChanged || mismatchWithAuthUser) {
+      invalidatePendingAccountRequests();
+      clearVisibleCustomerState();
+      if (mismatchWithAuthUser) {
+        setAuthToken(null);
+        setSessionContext(null);
+        setAuthUser(null);
+      }
     }
+
+    const effectiveAuthUser = mismatchWithAuthUser ? null : authUser;
+    const expectedAccountId = effectiveAuthUser?.id || firebaseUser.uid;
+    // Establish the new account identity synchronously BEFORE starting async profile requests
+    if (activeAccountIdRef.current !== expectedAccountId) {
+      invalidatePendingAccountRequests();
+      clearVisibleCustomerState();
+      activeAccountIdRef.current = expectedAccountId;
+    }
+    const effectGen = accountGenerationRef.current;
 
     let cancelled = false;
     const savedVault = readStorage<VaultDocument[]>(
-      `${STORAGE_KEYS.vault}_${firebaseUser.uid}`,
+      `${STORAGE_KEYS.vault}_${expectedAccountId}`,
       []
     );
 
-    if (!authUser) {
+    if (!effectiveAuthUser) {
       setVaultDocs(Array.isArray(savedVault) ? savedVault : []);
     }
 
     void (async () => {
       try {
-        const fbToken = await firebaseUser.getIdToken();
-        if (!cancelled) {
-          await hydrateAuthoritativeProfile({
-            expectedAccountId: authUser?.id || firebaseUser.uid,
-            firebaseIdToken: authUser ? undefined : fbToken,
-            googlePhotoUrl: firebaseUser.photoURL || '',
-            fallbackIdentity: {
-              fullName: firebaseUser.displayName || '',
-              email: firebaseUser.email || '',
-            },
-          });
+        const fbToken = effectiveAuthUser ? undefined : await firebaseUser.getIdToken();
+        if (
+          cancelled ||
+          effectGen !== accountGenerationRef.current ||
+          activeAccountIdRef.current !== expectedAccountId
+        ) {
+          return;
         }
+        await hydrateAuthoritativeProfile({
+          expectedAccountId,
+          expectedEmail: effectiveAuthUser?.email || googleEmail,
+          scopeOverride: effectiveAuthUser?.role === 'partner' ? 'partner' : 'customer',
+          firebaseIdToken: fbToken,
+          googlePhotoUrl: firebaseUser.photoURL || '',
+          seedUser: effectiveAuthUser || undefined,
+        });
       } catch {
-        if (!cancelled) {
-          const prefs = readAccountPreferences(authUser?.id || firebaseUser.uid);
-          const cached = readAccountProfileCache(authUser?.id || firebaseUser.uid);
-          const offline = buildOfflineCachedProfile(cached, prefs, {
-            fullName: firebaseUser.displayName || '',
-            email: firebaseUser.email || '',
-            googlePhotoUrl: firebaseUser.photoURL || '',
-          });
+        if (
+          cancelled ||
+          effectGen !== accountGenerationRef.current ||
+          activeAccountIdRef.current !== expectedAccountId
+        ) {
+          return;
+        }
+        const prefs = readAccountPreferences(expectedAccountId);
+        const cached = readAccountProfileCache(expectedAccountId);
+        const offline = buildOfflineCachedProfile(cached, prefs, {
+          expectedEmail: effectiveAuthUser?.email || googleEmail,
+          googlePhotoUrl: firebaseUser.photoURL || '',
+        });
+        if (offline.fromCache && offline.profile) {
           setProfile(offline.profile);
-          setProfileSyncState(offline.fromCache ? 'offline_cached' : 'error');
-          setProfileSyncError(
-            offline.fromCache
-              ? 'Showing your last confirmed profile while offline.'
-              : 'Unable to reach Avelon to load your profile.'
-          );
+          setLang(offline.language);
+          setProfileSyncState('offline_cached');
+          setProfileSyncError('Showing your last confirmed profile while offline.');
+        } else {
+          setProfile(EMPTY_PROFILE);
+          setProfileSyncState('error');
+          setProfileSyncError('Unable to reach Avelon to load your profile.');
         }
       }
 
       try {
         const remoteVault = await loadVaultDocsFromFirestore();
-        if (!cancelled && Array.isArray(remoteVault) && remoteVault.length > 0) {
+        if (
+          !cancelled &&
+          effectGen === accountGenerationRef.current &&
+          activeAccountIdRef.current === expectedAccountId &&
+          Array.isArray(remoteVault) &&
+          remoteVault.length > 0
+        ) {
           setVaultDocs((prev) => {
             const byId = new Map<string, VaultDocument>();
             for (const item of prev) byId.set(item.id, item);
@@ -778,6 +867,7 @@ export default function App() {
   /**
    * Single authoritative profile save handler routing editable fields exclusively
    * through backend PATCH /api/auth/profile for BOTH backend-session and Firebase-only users.
+   * Strictly bound to the account identity and generation active when the save started.
    */
   const handleSaveAuthoritativeProfile = useCallback(
     async (input: {
@@ -786,19 +876,26 @@ export default function App() {
       state: string;
       language: 'en' | 'hi';
     }): Promise<{ ok: boolean; error?: string }> => {
-      const accountId = activeAccountIdRef.current || activeAccountId;
+      const requestAccountId = activeAccountIdRef.current || activeAccountId;
+      const requestGen = accountGenerationRef.current;
+      const isFirebaseOnly = Boolean(!authUser && firebaseUser);
+      const expectedEmail = authUser?.email || firebaseUser?.email || '';
       const googlePhotoUrl =
         firebaseUser &&
-        (!authUser ||
-          (firebaseUser.email || '').trim().toLowerCase() ===
-            authUser.email.trim().toLowerCase())
+        (!authUser || !hasIdentityMismatch(firebaseUser.email, authUser.email))
           ? firebaseUser.photoURL || ''
           : '';
-      const prefs = readAccountPreferences(accountId);
+      const prefs = readAccountPreferences(requestAccountId);
 
       if (authUser || firebaseUser) {
+        if (authUser && firebaseUser && hasIdentityMismatch(firebaseUser.email, authUser.email)) {
+          return {
+            ok: false,
+            error: 'Signed-in account mismatch detected. Please sign in again before saving.',
+          };
+        }
         let fbToken: string | undefined;
-        if (!authUser && firebaseUser) {
+        if (isFirebaseOnly && firebaseUser) {
           try {
             fbToken = await firebaseUser.getIdToken();
           } catch {
@@ -806,6 +903,12 @@ export default function App() {
               ok: false,
               error: 'Unable to verify your sign-in session. Please retry.',
             };
+          }
+          if (
+            requestGen !== accountGenerationRef.current ||
+            activeAccountIdRef.current !== requestAccountId
+          ) {
+            return { ok: false, error: 'Account changed before save started.' };
           }
         }
         const res = await updateCustomerProfile(
@@ -815,8 +918,32 @@ export default function App() {
             state: input.state,
             language: input.language,
           },
-          { firebaseIdToken: fbToken }
+          {
+            firebaseIdToken: fbToken,
+            expectedAccountId: isFirebaseOnly ? undefined : requestAccountId,
+            scopeOverride: authUser?.role === 'partner' ? 'partner' : 'customer',
+          }
         );
+
+        // Discard stale or cross-account save results completely — never mutate new account's UI
+        if (
+          !shouldApplySaveResponse({
+            requestGeneration: requestGen,
+            currentGeneration: accountGenerationRef.current,
+            requestAccountId,
+            currentAccountId: activeAccountIdRef.current,
+            returnedUserId: res.ok ? res.data.user?.id : undefined,
+            returnedUserEmail: res.ok ? res.data.user?.email : undefined,
+            expectedEmail,
+            requireExactUserId: !isFirebaseOnly,
+          })
+        ) {
+          return {
+            ok: false,
+            error: 'Your active account changed before this save finished. Please review and try again.',
+          };
+        }
+
         if (!res.ok) {
           setProfileSyncState('error');
           setProfileSyncError(res.err.error || 'Could not save your profile right now.');
@@ -833,8 +960,8 @@ export default function App() {
         setProfileSyncState('synced');
         setProfileSyncError('');
         writeAccountProfileCache(confirmedUser.id, confirmedUser);
-        if (accountId && accountId !== confirmedUser.id) {
-          writeAccountProfileCache(accountId, confirmedUser);
+        if (requestAccountId && requestAccountId !== confirmedUser.id) {
+          writeAccountProfileCache(requestAccountId, confirmedUser);
         }
         return { ok: true };
       }
@@ -859,28 +986,34 @@ export default function App() {
   );
 
   const handleRetryProfileSync = useCallback(() => {
-    const accountId = authUser?.id || firebaseUser?.uid || '';
+    const isMismatch = Boolean(
+      authUser && firebaseUser && hasIdentityMismatch(firebaseUser.email, authUser.email)
+    );
+    const accountId = isMismatch ? '' : authUser?.id || firebaseUser?.uid || '';
     if (!accountId || isAdminConsole) return;
+    const retryGen = accountGenerationRef.current;
     void (async () => {
       let fbToken: string | undefined;
       if (!authUser && firebaseUser) {
         try {
           fbToken = await firebaseUser.getIdToken();
         } catch {
-          setProfileSyncState('error');
-          setProfileSyncError('Unable to refresh your sign-in session. Please sign in again.');
+          if (retryGen === accountGenerationRef.current && activeAccountIdRef.current === accountId) {
+            setProfileSyncState('error');
+            setProfileSyncError('Unable to refresh your sign-in session. Please sign in again.');
+          }
+          return;
+        }
+        if (retryGen !== accountGenerationRef.current || activeAccountIdRef.current !== accountId) {
           return;
         }
       }
       await hydrateAuthoritativeProfile({
         expectedAccountId: accountId,
+        expectedEmail: authUser?.email || firebaseUser?.email || '',
         scopeOverride: authUser?.role === 'partner' ? 'partner' : 'customer',
         firebaseIdToken: fbToken,
         googlePhotoUrl: firebaseUser?.photoURL || '',
-        fallbackIdentity: {
-          fullName: firebaseUser?.displayName || authUser?.fullName || '',
-          email: firebaseUser?.email || authUser?.email || '',
-        },
       });
     })();
   }, [authUser, firebaseUser, isAdminConsole, hydrateAuthoritativeProfile]);
@@ -1073,26 +1206,49 @@ export default function App() {
   };
 
   const handleAuthSuccess = (user: AuthUser) => {
-    setAuthUser(user);
-    setIsAppLocked(false);
-    setMpinSetupOpen(false);
+    const prevAccountId = activeAccountIdRef.current || authUser?.id || '';
+    const switchingAccounts = Boolean(prevAccountId && prevAccountId !== user.id);
+
+    // Immediately invalidate all pending hydration & save requests from any previous account
+    invalidatePendingAccountRequests();
+
     if (user.role === 'admin') {
       // Admin session stays strictly in-memory / admin cookie and never touches customer localStorage
-      profileHydrationSeqRef.current += 1;
       activeAccountIdRef.current = '';
+      clearVisibleCustomerState();
+      setSessionContext(user);
+      setAuthUser(user);
       setIsAdminPortal(true);
       setAdminTab('queue');
       navigateTo('admin');
       void refreshApplications(user);
       return;
     }
+
+    // Never allow a previous Firebase account to silently disagree with the newly signed-in backend account
+    const googleMatchesUser = Boolean(
+      firebaseUser && !hasIdentityMismatch(firebaseUser.email, user.email)
+    );
+    if (firebaseUser && !googleMatchesUser) {
+      void signOutGoogle();
+      prevFirebaseUidRef.current = '';
+    }
+
+    // Immediately clear previous account's visible profile, errors, vault, applications, and security flags
+    if (switchingAccounts) {
+      clearVisibleCustomerState();
+    }
+
+    // Establish the new account identity synchronously BEFORE starting its profile request
+    activeAccountIdRef.current = user.id;
+    setSessionContext(user);
+    setAuthUser(user);
+    setIsAppLocked(false);
+    setMpinSetupOpen(false);
+
     const savedVault = readStorage<VaultDocument[]>(
       `${STORAGE_KEYS.vault}_${user.id}`,
       []
-    );
-    const googleMatchesUser = Boolean(
-      firebaseUser &&
-        (firebaseUser.email || '').trim().toLowerCase() === user.email.trim().toLowerCase()
     );
     setVaultDocs(Array.isArray(savedVault) ? savedVault : []);
     const mappedRole = user.role === 'partner' ? 'partner' : 'customer';
@@ -1107,6 +1263,7 @@ export default function App() {
     // Always hydrate authoritative profile from backend GET /api/auth/profile
     void hydrateAuthoritativeProfile({
       expectedAccountId: user.id,
+      expectedEmail: user.email,
       scopeOverride: mappedRole,
       googlePhotoUrl: googleMatchesUser ? firebaseUser?.photoURL || '' : '',
       seedUser: user,
@@ -1157,10 +1314,12 @@ export default function App() {
       return;
     }
 
+    // Immediately invalidate all pending hydration & save requests BEFORE any async work
     const prevAuthId = authUser?.id;
     const prevFbId = firebaseUser?.uid;
-    profileHydrationSeqRef.current += 1;
+    invalidatePendingAccountRequests();
     activeAccountIdRef.current = '';
+    prevFirebaseUidRef.current = '';
 
     const scopeToClear =
       authUser?.role === 'partner'
@@ -1190,21 +1349,7 @@ export default function App() {
       // ignore storage errors
     }
     setAuthUser(null);
-    setIsAppLocked(false);
-    setIsCloudLocked(false);
-    setMpinSetupOpen(false);
-    setFirstTimeSetupOpen(false);
-    setCloudHasPassword(false);
-    setCloudHasMpin(false);
-    setCloudSecurityLoadedForUid('');
-    setPasswordSkipUid('');
-    setJustCompletedSetupUid('');
-    setProfile(EMPTY_PROFILE);
-    setProfileSyncState('idle');
-    setProfileSyncError('');
-    setVaultDocs([]);
-    setApplications([]);
-    setReceiptApp(null);
+    clearVisibleCustomerState();
     setNotifRefresh((n) => n + 1);
     navigateTo('login');
   };

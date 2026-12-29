@@ -115,12 +115,29 @@ export function ProfileView({
   const [photoError, setPhotoError] = useState('');
   const [photoBusy, setPhotoBusy] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const viewAccountKey = authUser?.id || profile.email || '';
+  const viewAccountKeyRef = useRef(viewAccountKey);
+  viewAccountKeyRef.current = viewAccountKey;
+  const prevAccountKeyRef = useRef(viewAccountKey);
 
+  // Reset edit mode, unsaved draft, errors, notices, and revealed ID masks on account switch
   useEffect(() => {
+    if (prevAccountKeyRef.current !== viewAccountKey) {
+      prevAccountKeyRef.current = viewAccountKey;
+      setEditing(false);
+      setDraft(profile);
+      setRevealedIds({});
+      setSavedNotice(false);
+      setSavingProfile(false);
+      setSaveError('');
+      setPhotoError('');
+      setPhotoBusy(false);
+      return;
+    }
     if (!editing) {
       setDraft(profile);
     }
-  }, [profile, editing]);
+  }, [viewAccountKey, profile, editing]);
 
   const cardSurface =
     cardStyle === 'elevated'
@@ -136,6 +153,7 @@ export function ProfileView({
       return;
     }
 
+    const requestAccountKey = viewAccountKeyRef.current;
     setSavingProfile(true);
     const res = await onSaveProfile({
       fullName: trimmedName,
@@ -143,6 +161,10 @@ export function ProfileView({
       state: draft.state.trim(),
       language: lang,
     });
+    // Ignore stale completion if the user switched accounts or signed out while saving
+    if (viewAccountKeyRef.current !== requestAccountKey) {
+      return;
+    }
     setSavingProfile(false);
     if (!res.ok) {
       setSaveError(res.error || 'Could not save your profile right now. Please try again.');

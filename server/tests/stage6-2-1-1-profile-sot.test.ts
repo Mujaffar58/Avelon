@@ -234,19 +234,19 @@ async function main() {
       const offlineWithCache = buildOfflineCachedProfile(
         parsedFromRawPhone,
         { avatarUrl: '', twoFactorPreview: false },
-        { fullName: 'Fallback', email: 'f@avelon.test' }
+        { expectedEmail: 't@avelon.test' }
       );
       assert.equal(offlineWithCache.fromCache, true);
-      assert.equal(offlineWithCache.profile.fullName, 'Test User');
-      assert.equal(offlineWithCache.profile.phone, '+91 •••••• 6655');
+      assert.equal(offlineWithCache.profile?.fullName, 'Test User');
+      assert.equal(offlineWithCache.profile?.phone, '+91 •••••• 6655');
 
       const offlineNoCache = buildOfflineCachedProfile(
         null,
         { avatarUrl: '', twoFactorPreview: false },
-        { fullName: 'Google User', email: 'g@avelon.test' }
+        { expectedEmail: 'g@avelon.test' }
       );
       assert.equal(offlineNoCache.fromCache, false);
-      assert.equal(offlineNoCache.profile.phone, '');
+      assert.equal(offlineNoCache.profile, null);
 
       const removed: string[] = [];
       clearAccountProfileStorage({ removeItem: (k) => removed.push(k) }, 'acct_123');

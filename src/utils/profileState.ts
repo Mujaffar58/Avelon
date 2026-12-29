@@ -192,59 +192,140 @@ export function mergeAuthoritativeProfile(
 }
 
 /**
- * Builds a temporary display-only profile strictly for offline/unreachable states.
- * Never overwrites confirmed server state.
+ * Builds a temporary display-only profile strictly from a previously confirmed,
+ * account-scoped backend cache during offline/unreachable states.
+ * NEVER synthesizes a confirmed profile from Firebase displayName or email,
+ * and NEVER falls back to another account's cache.
  */
 export function buildOfflineCachedProfile(
   cache: ProfileDisplayCache | null,
   prefs: UserPreferencesCache,
-  fallbackIdentity?: { fullName?: string; email?: string; googlePhotoUrl?: string }
-): { profile: UserProfile; language: 'en' | 'hi'; fromCache: boolean } {
-  const safeAvatar = prefs.avatarUrl || validateAvatarUrl(fallbackIdentity?.googlePhotoUrl);
-  if (cache) {
+  options?: { expectedEmail?: string; googlePhotoUrl?: string }
+): { profile: UserProfile | null; language: 'en' | 'hi'; fromCache: boolean } {
+  if (!cache) {
     return {
-      profile: {
-        fullName: cache.fullName || fallbackIdentity?.fullName || '',
-        email: cache.email || fallbackIdentity?.email || '',
-        phone: sanitizeMaskedPhone(cache.phoneMasked),
-        city: cache.city,
-        state: cache.state,
-        avatarUrl: safeAvatar,
-        dpdpConsentAccepted: true,
-        twoFactorPreview: Boolean(prefs.twoFactorPreview),
-      },
-      language: cache.language,
-      fromCache: true,
+      profile: null,
+      language: 'en',
+      fromCache: false,
     };
   }
+  // Reject cached entry if its email disagrees with the newly active account identity
+  const expectedEmail = (options?.expectedEmail || '').trim().toLowerCase();
+  const cachedEmail = (cache.email || '').trim().toLowerCase();
+  if (expectedEmail && cachedEmail && expectedEmail !== cachedEmail) {
+    return {
+      profile: null,
+      language: 'en',
+      fromCache: false,
+    };
+  }
+  const safeAvatar = prefs.avatarUrl || validateAvatarUrl(options?.googlePhotoUrl);
   return {
     profile: {
-      fullName: clampText(fallbackIdentity?.fullName, 120),
-      email: clampText(fallbackIdentity?.email, 180),
-      phone: '',
-      city: '',
-      state: '',
+      fullName: cache.fullName,
+      email: cache.email,
+      phone: sanitizeMaskedPhone(cache.phoneMasked),
+      city: cache.city,
+      state: cache.state,
       avatarUrl: safeAvatar,
       dpdpConsentAccepted: true,
       twoFactorPreview: Boolean(prefs.twoFactorPreview),
     },
-    language: 'en',
-    fromCache: false,
+    language: cache.language,
+    fromCache: true,
   };
 }
 
 /**
+ * Checks whether a Firebase account email and backend session email disagree.
+ */
+export function hasIdentityMismatch(
+  firebaseEmail: string | null | undefined,
+  backendEmail: string | null | undefined
+): boolean {
+  const fb = (firebaseEmail || '').trim().toLowerCase();
+  const be = (backendEmail || '').trim().toLowerCase();
+  if (!fb || !be) return false;
+  return fb !== be;
+}
+
+/**
  * Race-condition & account-isolation guard for async profile hydration.
+ * Rejects stale sequence numbers, logout/empty active account, account switches,
+ * and responses whose returned user ID/email disagrees with the requested account.
  */
 export function shouldApplyHydrationResponse(params: {
   requestSeq: number;
   latestSeq: number;
   requestAccountId: string;
   currentAccountId: string;
+  requestGeneration?: number;
+  currentGeneration?: number;
+  returnedUserId?: string;
+  returnedUserEmail?: string;
+  expectedEmail?: string;
+  requireExactUserId?: boolean;
 }): boolean {
   if (!params.requestAccountId || !params.currentAccountId) return false;
   if (params.requestSeq !== params.latestSeq) return false;
-  return params.requestAccountId === params.currentAccountId;
+  if (
+    params.requestGeneration !== undefined &&
+    params.currentGeneration !== undefined &&
+    params.requestGeneration !== params.currentGeneration
+  ) {
+    return false;
+  }
+  if (params.requestAccountId !== params.currentAccountId) return false;
+  if (
+    params.requireExactUserId &&
+    params.returnedUserId &&
+    params.returnedUserId !== params.requestAccountId
+  ) {
+    return false;
+  }
+  if (
+    params.expectedEmail &&
+    params.returnedUserEmail &&
+    hasIdentityMismatch(params.expectedEmail, params.returnedUserEmail)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Race-condition & account-isolation guard for async profile saves.
+ * Prevents a save started under Account A from updating Account B's UI or
+ * silently accepting a response belonging to a different backend session.
+ */
+export function shouldApplySaveResponse(params: {
+  requestGeneration: number;
+  currentGeneration: number;
+  requestAccountId: string;
+  currentAccountId: string;
+  returnedUserId?: string;
+  returnedUserEmail?: string;
+  expectedEmail?: string;
+  requireExactUserId?: boolean;
+}): boolean {
+  if (!params.requestAccountId || !params.currentAccountId) return false;
+  if (params.requestGeneration !== params.currentGeneration) return false;
+  if (params.requestAccountId !== params.currentAccountId) return false;
+  if (
+    params.requireExactUserId &&
+    params.returnedUserId &&
+    params.returnedUserId !== params.requestAccountId
+  ) {
+    return false;
+  }
+  if (
+    params.expectedEmail &&
+    params.returnedUserEmail &&
+    hasIdentityMismatch(params.expectedEmail, params.returnedUserEmail)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export interface StorageLike {
