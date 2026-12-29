@@ -508,7 +508,13 @@ export function createTeamStatusHandler(roleScope: 'admin' | 'partner') {
         nextStatus === 'PAN Allotted' ||
         nextStatus === 'Approved / Issued / Updated')
     ) {
-      app.payoutStatus = 'pending';
+      const isPaid =
+        app.paymentStatus === 'verified' || app.paymentStatus === 'successful';
+      if (app.paymentStatus === 'refund_completed' || app.paymentStatus === 'cancelled' || app.paymentStatus === 'failed') {
+        app.payoutStatus = 'not_applicable';
+      } else {
+        app.payoutStatus = isPaid ? 'pending' : 'on_hold';
+      }
     }
     app.publicTimeline.push({
       id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,

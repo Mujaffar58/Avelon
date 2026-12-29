@@ -135,6 +135,16 @@ export async function handleGetVaultFile(req: AuthedRequest, res: Response) {
     });
   }
 
+  logAudit({
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    actorRole: req.user!.role,
+    action: 'vault_file_accessed',
+    targetSummary: `${entry.fileId} (${entry.mimeType}, ${plaintext.length}B)`,
+    outcome: 'success',
+  });
+  await flushOperationalStateAsync();
+
   res.setHeader('Content-Type', entry.mimeType);
   res.setHeader('Content-Disposition', `inline; filename="${entry.fileName}"`);
   res.setHeader('Cache-Control', 'no-store, private');

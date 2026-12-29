@@ -1550,9 +1550,56 @@ export function processRazorpayWebhook(
     tx.refundAmountPaise = newCumulativePaise;
     tx.updatedAtIso = nowIso;
 
+    const boundApp = tx.applicationId ? applicationsStore.get(tx.applicationId) : undefined;
+
     if (isFullRefund) {
       tx.refundState = 'full_refunded';
       tx.status = 'refund_completed';
+      if (boundApp) {
+        boundApp.paymentStatus = 'refund_completed';
+        boundApp.updatedAt = displayDate();
+        const wasSettled = boundApp.payoutStatus === 'settled';
+        if (!wasSettled) {
+          boundApp.payoutStatus = 'not_applicable';
+        }
+        boundApp.publicTimeline.push({
+          id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          authorRole: 'system',
+          authorLabel: 'Payment Reconciliation',
+          statusTag: boundApp.status,
+          message: `Full refund confirmed (${refundId}) for ₹${Math.round(newCumulativePaise / 100)}.`,
+          timestamp: shortTimestamp(),
+        });
+        markApplicationDirty(boundApp);
+        pushNotification({
+          recipientScope: `user:${boundApp.ownerId}`,
+          kind: 'payment',
+          title: `Refund completed · ${boundApp.id}`,
+          message: `Your full refund of ₹${Math.round(newCumulativePaise / 100)} has been processed.`,
+          targetScreen: 'applications',
+        });
+        pushNotification({
+          recipientScope: 'role:admin',
+          kind: 'payment',
+          title: wasSettled
+            ? `Clawback review required · ${boundApp.id}`
+            : `Full refund reconciled · ${boundApp.id}`,
+          message: wasSettled
+            ? `Full refund (${refundId}) processed AFTER partner payout was already settled. Manual clawback review required.`
+            : `Full refund (${refundId}) synced to application; unpaid partner payout cancelled.`,
+          targetScreen: 'admin',
+        });
+        if (wasSettled) {
+          logAudit({
+            actorId: 'webhook',
+            actorLabel: 'Razorpay Webhook',
+            actorRole: 'system',
+            action: 'payment_refund_completed',
+            targetSummary: `${orderId} / ${boundApp.id} full refund processed AFTER partner payout settled — manual clawback review required`,
+            outcome: 'warning',
+          });
+        }
+      }
       logAudit({
         actorId: 'webhook',
         actorLabel: 'Razorpay Webhook',
@@ -1564,6 +1611,28 @@ export function processRazorpayWebhook(
     } else {
       // Preserve verified payment record on partial refund; do NOT force inaccurate full reversal.
       tx.refundState = 'partial_pending_reconciliation';
+      if (boundApp) {
+        boundApp.updatedAt = displayDate();
+        if (boundApp.payoutStatus !== 'settled') {
+          boundApp.payoutStatus = 'on_hold';
+        }
+        boundApp.publicTimeline.push({
+          id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          authorRole: 'system',
+          authorLabel: 'Payment Reconciliation',
+          statusTag: boundApp.status,
+          message: `Partial refund recorded (${refundId}): ₹${Math.round(refundAmountPaise / 100)} refunded (cumulative ₹${Math.round(newCumulativePaise / 100)}). Final reconciliation pending.`,
+          timestamp: shortTimestamp(),
+        });
+        markApplicationDirty(boundApp);
+        pushNotification({
+          recipientScope: 'role:admin',
+          kind: 'payment',
+          title: `Partial refund reconciliation · ${boundApp.id}`,
+          message: `Cumulative ₹${Math.round(newCumulativePaise / 100)} / ₹${Math.round(tx.expectedAmountPaise / 100)} refunded (${refundId}). Partner payout held.`,
+          targetScreen: 'admin',
+        });
+      }
       logAudit({
         actorId: 'webhook',
         actorLabel: 'Razorpay Webhook',

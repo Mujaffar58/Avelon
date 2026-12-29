@@ -53,7 +53,12 @@ export function buildPayoutRow(app: ServerApplication, commissionRatePercent: nu
   const isVoidedCase =
     app.status === 'Cancelled' ||
     app.status === 'Rejected' ||
-    app.status === 'Refunded';
+    app.status === 'Refunded' ||
+    app.paymentStatus === 'refund_completed' ||
+    app.paymentStatus === 'failed' ||
+    app.paymentStatus === 'cancelled';
+  const isPaymentVerified =
+    app.paymentStatus === 'verified' || app.paymentStatus === 'successful';
   const isSettled = app.payoutStatus === 'settled';
   const partnerShare =
     isPartnerAssigned && (!isVoidedCase || isSettled)
@@ -69,9 +74,10 @@ export function buildPayoutRow(app: ServerApplication, commissionRatePercent: nu
   } else if (isVoidedCase) {
     derivedPayoutStatus = 'not_applicable';
   } else if (
-    app.status === 'Completed' ||
-    app.status === 'PAN Allotted' ||
-    app.status === 'Approved / Issued / Updated'
+    isPaymentVerified &&
+    (app.status === 'Completed' ||
+      app.status === 'PAN Allotted' ||
+      app.status === 'Approved / Issued / Updated')
   ) {
     derivedPayoutStatus = 'pending';
   } else {

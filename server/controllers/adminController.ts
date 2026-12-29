@@ -18,6 +18,7 @@ import {
   markRuntimeStateDirty,
   markTicketDirty,
   notificationsStore,
+  paymentTransactionsStore,
   pushNotification,
   runtimeState,
   ticketsStore,
@@ -223,6 +224,22 @@ export async function handleSettlePayout(req: AuthedRequest, res: Response) {
       return res.status(409).json({
         error: 'Payout can only be settled after customer payment is verified.',
       });
+    }
+    for (const tx of paymentTransactionsStore.values()) {
+      const matchesApp =
+        tx.applicationId === app.id ||
+        (Boolean(app.razorpayOrderId) && tx.orderId === app.razorpayOrderId);
+      if (!matchesApp) continue;
+      if (tx.status === 'refund_completed' || tx.refundState === 'full_refunded') {
+        return res.status(409).json({
+          error: 'Payout cannot be settled for a fully refunded application.',
+        });
+      }
+      if (tx.refundState === 'partial_pending_reconciliation') {
+        return res.status(409).json({
+          error: 'Payout cannot be settled while a partial refund reconciliation is pending.',
+        });
+      }
     }
   }
   app.payoutStatus = requestedRaw;

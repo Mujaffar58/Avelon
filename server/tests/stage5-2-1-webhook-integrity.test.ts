@@ -502,7 +502,12 @@ async function main() {
       assert.equal(tx.refundedTotalPaise, order.amountPaise);
       assert.equal(tx.refundEvents?.length, 1);
       assert.equal(tx.refundEvents?.[0].kind, 'full');
-      assert.deepEqual(applicationsStore.get(app.id)!, beforeApp, 'App snapshot preserved on refund webhook');
+      const afterApp = applicationsStore.get(app.id)!;
+      assert.equal(afterApp.paymentStatus, 'refund_completed', 'Stage 6.3 FIN-01: full refund reconciles linked app paymentStatus');
+      assert.equal(afterApp.status, beforeApp.status, 'Workflow status preserved on refund webhook');
+      assert.deepEqual(afterApp.serviceConfigSnapshot, beforeApp.serviceConfigSnapshot, 'Historical pricing snapshot preserved');
+      assert.equal(afterApp.totalAmount, beforeApp.totalAmount);
+      assert.deepEqual(afterApp.documents, beforeApp.documents);
 
       // Exact duplicate refund event -> 200 duplicate:true without double counting
       const snap = snapshotTxAndApp(order.orderId, app.id);
