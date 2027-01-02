@@ -80,6 +80,7 @@ import {
 import {
   handleAdminInitiateRefund,
   handleAdminListPayments,
+  handleAdminReconcileRefund,
   handleCreateOrder,
   handlePaymentConfig,
   handlePaymentReceipt,
@@ -167,6 +168,31 @@ apiRouter.get(
   })
 );
 
+const PUBLIC_NON_OPERATIONAL_PATHS = new Set([
+  '/health',
+  '/ready',
+  '/catalogue',
+  '/catalogue/summary',
+  '/support/config',
+  '/payments/config',
+]);
+
+function requirePersistenceReady(_req: Request, res: Response, next: NextFunction) {
+  const health = getOperationalPersistenceHealth();
+  if (!health.hydrated) {
+    return res.status(503).json({
+      error: 'Service persistence backend is temporarily unavailable. Requests cannot be processed safely right now.',
+      code: 'persistence_unavailable',
+    });
+  }
+  return next();
+}
+
+apiRouter.use((req: Request, res: Response, next: NextFunction) => {
+  if (PUBLIC_NON_OPERATIONAL_PATHS.has(req.path)) return next();
+  return requirePersistenceReady(req, res, next);
+});
+
 // --- Authentication & Admin Bootstrap ---
 apiRouter.get('/auth/admin/status', asyncHandler(handleAdminStatus));
 apiRouter.post('/auth/admin/claim', adminAuthRateLimit, asyncHandler(handleAdminClaim));
@@ -232,8 +258,9 @@ apiRouter.post('/admin/applications/:id/status', requireAuth, requireAdmin, asyn
 apiRouter.post('/admin/applications/:id/remarks', requireAuth, requireStaffOrAdmin, asyncHandler(createTeamRemarkHandler('admin')));
 apiRouter.post('/admin/applications/:id/internal-notes', requireAuth, requireStaffOrAdmin, asyncHandler(createInternalNoteHandler('admin')));
 apiRouter.get('/admin/analytics', requireAuth, requireAdmin, asyncHandler(handleAdminAnalytics));
-apiRouter.get('/admin/payments', requireAuth, requireAdmin, asyncHandler(handleAdminListPayments));
-apiRouter.post('/admin/payments/:orderId/refund', requireAuth, requireAdmin, paymentRateLimit, asyncHandler(handleAdminInitiateRefund));
+apiRouter.get('/admin/payments', requirePersistenceReady, requireAuth, requireAdmin, asyncHandler(handleAdminListPayments));
+apiRouter.post('/admin/payments/:orderId/refund', requirePersistenceReady, requireAuth, requireAdmin, paymentRateLimit, asyncHandler(handleAdminInitiateRefund));
+apiRouter.post('/admin/payments/:orderId/refunds/:requestId/reconcile', requirePersistenceReady, requireAuth, requireAdmin, paymentRateLimit, asyncHandler(handleAdminReconcileRefund));
 apiRouter.post('/admin/commission-rate', requireAuth, requireAdmin, asyncHandler(handleUpdateCommissionRate));
 apiRouter.post('/admin/payouts/:id/settle', requireAuth, requireAdmin, asyncHandler(handleSettlePayout));
 apiRouter.get('/admin/tickets', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminListTickets));

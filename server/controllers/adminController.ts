@@ -116,9 +116,34 @@ export async function handleAdminAuditEvent(req: AuthedRequest, res: Response) {
 }
 
 export function handleAdminListPartners(_req: AuthedRequest, res: Response) {
+  const allApps = Array.from(applicationsStore.values());
   const partners = Array.from(usersStore.values())
     .filter((u) => u.partnerDetails || u.role === 'partner' || u.role === 'partner_pending')
-    .map(serializeUser);
+    .map((u) => {
+      const assigned = allApps.filter((a) => a.assignedPartnerUserId === u.id);
+      const openApps = assigned.filter(
+        (a) =>
+          a.status !== 'Completed' &&
+          a.status !== 'Rejected' &&
+          a.status !== 'Cancelled' &&
+          a.status !== 'Refunded' &&
+          a.status !== 'PAN Allotted' &&
+          a.status !== 'Approved / Issued / Updated'
+      );
+      const payoutSummary = {
+        pending: assigned.filter((a) => a.payoutStatus === 'pending').length,
+        onHold: assigned.filter((a) => a.payoutStatus === 'on_hold').length,
+        settled: assigned.filter((a) => a.payoutStatus === 'settled').length,
+        notApplicable: assigned.filter((a) => !a.payoutStatus || a.payoutStatus === 'not_applicable').length,
+      };
+      return {
+        ...serializeUser(u),
+        assignmentCount: assigned.length,
+        openAssignmentCount: openApps.length,
+        openAssignmentIds: openApps.slice(0, 20).map((a) => a.id),
+        payoutSummary,
+      };
+    });
   return res.json({ partners });
 }
 

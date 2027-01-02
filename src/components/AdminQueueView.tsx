@@ -18,8 +18,8 @@ import { useLanguage } from '../i18n/LanguageContext';
 import {
   ApplicationRecord,
   ApplicationStatus,
-  AuthUser,
   CardStyle,
+  EnrichedPartnerUser,
   SecurityAuditEvent,
 } from '../types/avelon';
 import {
@@ -45,6 +45,11 @@ const AdminAnalyticsPanel = lazy(() =>
 const AdminCatalogueManager = lazy(() =>
   import('./AdminCatalogueManager').then((m) => ({ default: m.AdminCatalogueManager }))
 );
+const AdminPaymentReconciliationPanel = lazy(() =>
+  import('./AdminPaymentReconciliationPanel').then((m) => ({
+    default: m.AdminPaymentReconciliationPanel,
+  }))
+);
 const AdminWorkflowManager = lazy(() =>
   import('./AdminWorkflowManager').then((m) => ({ default: m.AdminWorkflowManager }))
 );
@@ -58,6 +63,7 @@ export type AdminTab =
   | 'catalogue'
   | 'workflows'
   | 'analytics'
+  | 'payments'
   | 'support'
   | 'partners'
   | 'audit';
@@ -161,16 +167,37 @@ export function AdminQueueView({
   const [inspectedApp, setInspectedApp] = useState<ApplicationRecord | null>(null);
   const [auditEvents, setAuditEvents] = useState<SecurityAuditEvent[]>([]);
   const [auditFilter, setAuditFilter] = useState<'all' | 'auth' | 'roles' | 'privacy'>('all');
-  const [partnerApps, setPartnerApps] = useState<AuthUser[]>([]);
+  const [partnerApps, setPartnerApps] = useState<EnrichedPartnerUser[]>([]);
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState('');
+
+  // Queue server-side pagination state
+  const QUEUE_PAGE_LIMIT = 25;
+  const [queueOffset, setQueueOffset] = useState(0);
+  const [queueTotal, setQueueTotal] = useState(0);
+  const [queueHasMore, setQueueHasMore] = useState(false);
+
+  // Manual payment verification modal state (replaces broken parameterless verify!)
+  const [manualVerifyApp, setManualVerifyApp] = useState<ApplicationRecord | null>(null);
+  const [manualRefInput, setManualRefInput] = useState('');
+  const [manualReasonInput, setManualReasonInput] = useState('');
+  const [manualEvidenceInput, setManualEvidenceInput] = useState('');
+  const [manualVerifyBusy, setManualVerifyBusy] = useState(false);
+  const [manualVerifyError, setManualVerifyError] = useState('');
+
+  // Partner lifecycle modal state
+  const [suspendTarget, setSuspendTarget] = useState<EnrichedPartnerUser | null>(null);
+  const [suspendReason, setSuspendReason] = useState('');
+  const [suspendPolicy, setSuspendPolicy] = useState<'hold' | 'Unassigned' | 'Internal Ops'>('hold');
+  const [partnerActionBusy, setPartnerActionBusy] = useState(false);
+  const [expandedPartnerId, setExpandedPartnerId] = useState<string | null>(null);
 
   const cardSurface =
     cardStyle === 'elevated'
       ? 'avelon-surface shadow-sm border'
       : 'avelon-surface border';
 
-  const loadAdminQueue = useCallback(async () => {
+  const loadAdminQueue = useCallback(async (targetOffset = queueOffset) => {
     if (!isAuthenticatedAdmin) {
       setServerApps([]);
       setCloudApps([]);
@@ -182,11 +209,18 @@ export function AdminQueueView({
     setCloudError('');
 
     if (hasServerAdminSession) {
-      const res = await fetchAdminApplications();
+      const res = await fetchAdminApplications({
+        limit: QUEUE_PAGE_LIMIT,
+        offset: targetOffset,
+        status: statusFilter !== 'All' ? statusFilter : undefined,
+      });
       if (res.ok) {
         setServerApps(res.data.applications);
         setDeletedIds(res.data.deletedIds || []);
         setApprovedPartners(res.data.approvedPartners);
+        setQueueTotal(res.data.total ?? res.data.applications.length);
+        setQueueHasMore(Boolean(res.data.hasMore));
+        setQueueOffset(targetOffset);
       } else {
         setCloudError(res.err.error || 'Unable to sync applications from the server queue.');
       }
@@ -194,6 +228,8 @@ export function AdminQueueView({
       setServerApps([]);
       setDeletedIds([]);
       setApprovedPartners([]);
+      setQueueTotal(0);
+      setQueueHasMore(false);
     }
 
     if (isFirebaseAdmin) {
@@ -215,7 +251,7 @@ export function AdminQueueView({
 
     setHasLoadedQueue(true);
     setLoading(false);
-  }, [isAuthenticatedAdmin, hasServerAdminSession, isFirebaseAdmin]);
+  }, [isAuthenticatedAdmin, hasServerAdminSession, isFirebaseAdmin, statusFilter, queueOffset]);
 
   // Real-time Firestore listener so newly submitted customer applications appear immediately
   useEffect(() => {
@@ -382,41 +418,78 @@ export function AdminQueueView({
     onRefreshParent();
   };
 
-  const handleQuickVerifyPayment = async (appId: string) => {
-    setCloudError('');
-    setFeedback('');
+  const openManualVerifyModal = (app: ApplicationRecord) => {
+    setManualVerifyApp(app);
+    setManualRefInput('');
+    setManualReasonInput('Verified against bank/UPI statement');
+    setManualEvidenceInput('');
+    setManualVerifyError('');
+  };
+
+  const handleSubmitManualVerify = async () => {
+    if (!manualVerifyApp) return;
     if (!isAuthenticatedAdmin || !hasServerAdminSession) {
-      setCloudError('Server Admin session required to verify UPI payment references.');
+      setManualVerifyError('Server Admin session required to verify manual payment references.');
       return;
     }
-    const res = await verifyApplicationPayment(appId, 'verify');
+    if (manualRefInput.trim().length < 6) {
+      setManualVerifyError('Enter a valid bank/UPI UTR reference number (6–64 alphanumeric characters).');
+      return;
+    }
+    if (manualReasonInput.trim().length < 4) {
+      setManualVerifyError('Enter a brief verification reason (minimum 4 characters).');
+      return;
+    }
+    setManualVerifyBusy(true);
+    setManualVerifyError('');
+    const res = await verifyApplicationPayment(manualVerifyApp.id, 'verify', {
+      referenceNumber: manualRefInput.trim(),
+      reason: manualReasonInput.trim(),
+      ...(manualEvidenceInput.trim() ? { evidenceNote: manualEvidenceInput.trim() } : {}),
+    });
+    setManualVerifyBusy(false);
     if (!res.ok) {
-      setCloudError(
+      setManualVerifyError(
         res.err.status === 401 || res.err.status === 403
           ? 'Admin session expired or unauthorized. Please sign in again.'
-          : res.err.error || `Unable to verify payment for ${appId}.`
+          : res.err.error || `Unable to verify payment for ${manualVerifyApp.id}.`
       );
       return;
     }
-    setFeedback(`Payment verified for ${appId}.`);
-    void loadAdminQueue();
+    const verifiedId = manualVerifyApp.id;
+    setManualVerifyApp(null);
+    setFeedback(`Payment manually verified for ${verifiedId} with atomic UTR reservation.`);
+    void loadAdminQueue(queueOffset);
     onRefreshParent();
   };
 
-  const handleDecision = async (userId: string, decision: 'approve' | 'reject') => {
+  const handleDecision = async (
+    userId: string,
+    decision: 'approve' | 'reject' | 'activate' | 'suspend' | 'reactivate',
+    options?: { reason?: string; reassignTo?: 'Unassigned' | 'Internal Ops' }
+  ) => {
     setFeedback('');
-    const res = await decidePartnerApplicant(userId, decision);
+    setCloudError('');
+    setPartnerActionBusy(true);
+    const res = await decidePartnerApplicant(userId, decision, options);
+    setPartnerActionBusy(false);
     if (!res.ok) {
-      setFeedback(res.err.error);
+      setCloudError(res.err.error || 'Partner lifecycle action failed.');
       return;
     }
-    setFeedback(
-      decision === 'approve'
-        ? 'Partner approved and granted Partner Desk access.'
-        : 'Partner application rejected.'
-    );
+    const labelMap: Record<typeof decision, string> = {
+      approve: 'Partner approved and granted Partner Desk access.',
+      reject: 'Partner application rejected.',
+      activate: 'Partner account activated.',
+      suspend: `Partner suspended${res.data.reassignedAppIds?.length ? ` (${res.data.reassignedAppIds.length} open assignment(s) reassigned)` : ''}${res.data.revokedSessionsCount ? `, ${res.data.revokedSessionsCount} session(s) revoked` : ''}.`,
+      reactivate: 'Partner reactivated and restored to Partner Desk access.',
+    };
+    setFeedback(labelMap[decision]);
+    setSuspendTarget(null);
+    setSuspendReason('');
+    setSuspendPolicy('hold');
     void loadProtectedData();
-    void loadAdminQueue();
+    void loadAdminQueue(queueOffset);
   };
 
   const handleDrawerUpdated = (updated: ApplicationRecord) => {
@@ -503,6 +576,7 @@ export function AdminQueueView({
                   { id: 'catalogue', label: 'Catalogue' },
                   { id: 'workflows', label: 'Workflows' },
                   { id: 'analytics', label: t.adminTabAnalytics },
+                  { id: 'payments', label: 'Payments' },
                   { id: 'support', label: 'Support & Alerts' },
                   { id: 'partners', label: t.adminTabPartners },
                   { id: 'audit', label: t.adminTabAudit },
@@ -805,16 +879,16 @@ export function AdminQueueView({
                           {app.paymentStatus === 'upi_pending_verify' ? (
                             <button
                               type="button"
-                              disabled={!hasServerAdminSession}
-                              onClick={() => void handleQuickVerifyPayment(app.id)}
+                              disabled={!hasServerAdminSession || Boolean(app.razorpayOrderId)}
+                              onClick={() => openManualVerifyModal(app)}
                               className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <CheckCircle2 className="w-3 h-3" />
-                              Verify UPI {app.upiRefMasked ? `(${app.upiRefMasked})` : ''}
+                              Manual Verify {app.upiRefMasked ? `(${app.upiRefMasked})` : ''}
                             </button>
                           ) : app.paymentStatus === 'verified' || app.paymentStatus === 'successful' ? (
                             <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 mt-0.5">
-                              Verified
+                              Verified · {app.paymentVerificationSource === 'manual' ? 'Manual' : 'Gateway'}
                             </p>
                           ) : app.paymentStatus === 'failed' || app.paymentStatus === 'cancelled' ? (
                             <p className="text-[11px] font-medium text-rose-700 dark:text-rose-400 mt-0.5">
@@ -908,6 +982,35 @@ export function AdminQueueView({
                 </tbody>
               </table>
             </div>
+            {hasServerAdminSession && (
+              <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+                <p className="text-slate-500">
+                  Showing{' '}
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {queueTotal === 0 ? 0 : queueOffset + 1}–{Math.min(queueTotal, queueOffset + serverApps.length)}
+                  </span>{' '}
+                  of <span className="font-semibold text-slate-900 dark:text-white">{queueTotal}</span>
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={queueOffset === 0 || loading}
+                    onClick={() => void loadAdminQueue(Math.max(0, queueOffset - QUEUE_PAGE_LIMIT))}
+                    className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!queueHasMore || loading}
+                    onClick={() => void loadAdminQueue(queueOffset + QUEUE_PAGE_LIMIT)}
+                    className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
 
           {!isAuthenticatedAdmin && (
@@ -947,15 +1050,35 @@ export function AdminQueueView({
         </Suspense>
       )}
 
+      {/* Payment Reconciliation & Refund Ledger Tab */}
+      {tab === 'payments' && isAuthenticatedAdmin && (
+        <Suspense
+          fallback={
+            <div className={`${cardSurface} p-8 text-center text-xs text-slate-500`}>
+              Loading payment ledger...
+            </div>
+          }
+        >
+          <AdminPaymentReconciliationPanel
+            cardSurface={cardSurface}
+            hasServerAdminSession={hasServerAdminSession}
+            onRefreshParent={() => {
+              void loadAdminQueue(queueOffset);
+              onRefreshParent();
+            }}
+          />
+        </Suspense>
+      )}
+
       {/* Protected Notice if viewing without real Admin session */}
-      {(tab === 'support' || tab === 'partners' || tab === 'audit') && !isAuthenticatedAdmin && (
+      {(tab === 'payments' || tab === 'support' || tab === 'partners' || tab === 'audit') && !isAuthenticatedAdmin && (
         <div className={`${cardSurface} p-8 text-center space-y-3`}>
           <ShieldAlert className="w-8 h-8 text-accent mx-auto" />
           <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
             Verified Admin Session Required
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-            Security audit logs and partner approvals are protected. Sign in through the Admin Portal to view and manage live records.
+            Payment reconciliation, security audit logs, and partner lifecycle controls are protected. Sign in through the Admin Portal to manage live records.
           </p>
           <button
             type="button"
@@ -997,54 +1120,300 @@ export function AdminQueueView({
 
           {partnerApps.length === 0 ? (
             <p className="text-xs text-slate-500 py-6 text-center">
-              No partner onboarding requests submitted yet. Submit one from the Partner tab on the Sign In screen to test approval flow.
+              No partner onboarding requests submitted yet.
             </p>
           ) : (
             <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
-              {partnerApps.map((p) => (
-                <div
-                  key={p.id}
-                  className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                >
-                  <div>
-                    <p className="font-semibold text-slate-900 dark:text-white">
-                      {p.partnerDetails?.businessName} — {p.fullName}
-                    </p>
-                    <p className="text-slate-500 mt-0.5">
-                      {p.partnerDetails?.specialty} · {p.partnerDetails?.city} · {p.email}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {p.partnerDetails?.status === 'pending' ? (
-                      <>
+              {partnerApps.map((p) => {
+                const st = p.partnerDetails?.status || 'pending';
+                const expanded = expandedPartnerId === p.id;
+                const history = p.partnerDetails?.lifecycleHistory || [];
+                const payout = p.payoutSummary || { pending: 0, onHold: 0, settled: 0, notApplicable: 0 };
+                return (
+                  <div key={p.id} className="py-4 space-y-3 text-xs">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold text-slate-900 dark:text-white">
+                            {p.partnerDetails?.businessName} — {p.fullName}
+                          </p>
+                          <span
+                            className={`px-2 py-0.5 rounded border text-[10px] font-semibold uppercase ${
+                              st === 'approved'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-900'
+                                : st === 'suspended'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-900'
+                                  : st === 'rejected'
+                                    ? 'bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900'
+                            }`}
+                          >
+                            {st}
+                          </span>
+                        </div>
+                        <p className="text-slate-500">
+                          {p.partnerDetails?.specialty} · {p.partnerDetails?.city} · {p.email}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span>
+                            Assignments:{' '}
+                            <strong className="font-mono">{p.openAssignmentCount ?? 0}</strong> open /{' '}
+                            <strong className="font-mono">{p.assignmentCount ?? 0}</strong> total
+                          </span>
+                          <span>
+                            Payouts: <strong className="text-emerald-700 dark:text-emerald-400">{payout.settled} settled</strong> ·{' '}
+                            <strong className="text-amber-700 dark:text-amber-400">{payout.pending} pending</strong> ·{' '}
+                            <strong>{payout.onHold} on hold</strong>
+                          </span>
+                        </div>
+                        {p.partnerDetails?.suspensionReason && st === 'suspended' && (
+                          <p className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">
+                            Suspension reason: {p.partnerDetails.suspensionReason}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {st === 'pending' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={partnerActionBusy}
+                              onClick={() => void handleDecision(p.id, 'approve')}
+                              className="min-h-[34px] px-3 rounded-lg bg-emerald-600 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={partnerActionBusy}
+                              onClick={() => void handleDecision(p.id, 'reject')}
+                              className="min-h-[34px] px-3 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              Reject
+                            </button>
+                          </>
+                        )}
+                        {st === 'approved' && (
+                          <button
+                            type="button"
+                            disabled={partnerActionBusy}
+                            onClick={() => {
+                              setSuspendTarget(p);
+                              setSuspendReason('');
+                              setSuspendPolicy('hold');
+                            }}
+                            className="min-h-[34px] px-3 rounded-lg border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 font-semibold cursor-pointer disabled:opacity-60"
+                          >
+                            Suspend
+                          </button>
+                        )}
+                        {st === 'suspended' && (
+                          <button
+                            type="button"
+                            disabled={partnerActionBusy}
+                            onClick={() => void handleDecision(p.id, 'reactivate')}
+                            className="min-h-[34px] px-3 rounded-lg bg-emerald-600 text-white font-semibold cursor-pointer disabled:opacity-60"
+                          >
+                            Reactivate
+                          </button>
+                        )}
+                        {st === 'rejected' && (
+                          <button
+                            type="button"
+                            disabled={partnerActionBusy}
+                            onClick={() => void handleDecision(p.id, 'activate')}
+                            className="min-h-[34px] px-3 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-semibold cursor-pointer disabled:opacity-60"
+                          >
+                            Activate
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => void handleDecision(p.id, 'approve')}
-                          className="min-h-[34px] px-3 rounded-full bg-emerald-600 text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          onClick={() => setExpandedPartnerId(expanded ? null : p.id)}
+                          className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold cursor-pointer"
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          Approve
+                          {expanded ? 'Hide History' : 'Lifecycle'}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDecision(p.id, 'reject')}
-                          className="min-h-[34px] px-3 rounded-full border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-400 font-semibold inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                          Reject
-                        </button>
-                      </>
-                    ) : (
-                      <span className="font-semibold uppercase text-[11px] text-accent">
-                        {p.partnerDetails?.status}
-                      </span>
+                      </div>
+                    </div>
+
+                    {expanded && (
+                      <div className="rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 p-3 space-y-2 text-[11px]">
+                        {p.openAssignmentIds && p.openAssignmentIds.length > 0 && (
+                          <p className="text-slate-600 dark:text-slate-300">
+                            Open Cases: <span className="font-mono">{p.openAssignmentIds.join(', ')}</span>
+                          </p>
+                        )}
+                        <p className="font-semibold text-slate-900 dark:text-white">Lifecycle History</p>
+                        {history.length === 0 ? (
+                          <p className="text-slate-500">Submitted at {p.partnerDetails?.submittedAt || '—'} (no subsequent lifecycle events).</p>
+                        ) : (
+                          <div className="space-y-1">
+                            {history.map((h, idx) => (
+                              <p key={`${h.atIso}-${idx}`} className="text-slate-600 dark:text-slate-300">
+                                <span className="font-semibold uppercase">{h.action}</span> → {h.newStatus} by{' '}
+                                {h.actorLabel} ({new Date(h.atIso).toLocaleString('en-IN')})
+                                {h.reason ? ` · ${h.reason}` : ''}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Suspend Partner Modal */}
+          {suspendTarget && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+              <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-5 space-y-3 text-xs shadow-2xl">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Suspend Partner Account
+                </h3>
+                <p className="text-slate-600 dark:text-slate-300">
+                  Suspending <strong>{suspendTarget.partnerDetails?.businessName}</strong> revokes active partner sessions immediately and blocks Partner Desk access.
+                </p>
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Suspension Reason
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={suspendReason}
+                    onChange={(e) => setSuspendReason(e.target.value)}
+                    placeholder="Document compliance or operational reason"
+                    className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
                 </div>
-              ))}
+                <div>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Open Assignments Policy ({suspendTarget.openAssignmentCount ?? 0} open)
+                  </label>
+                  <select
+                    value={suspendPolicy}
+                    onChange={(e) =>
+                      setSuspendPolicy(e.target.value as 'hold' | 'Unassigned' | 'Internal Ops')
+                    }
+                    className="w-full min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  >
+                    <option value="hold">Hold for manual admin reassignment</option>
+                    <option value="Unassigned">Reassign open cases to Unassigned queue</option>
+                    <option value="Internal Ops">Reassign open cases to Internal Ops</option>
+                  </select>
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={partnerActionBusy}
+                    onClick={() => setSuspendTarget(null)}
+                    className="min-h-[34px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={partnerActionBusy}
+                    onClick={() =>
+                      void handleDecision(suspendTarget.id, 'suspend', {
+                        reason: suspendReason.trim() || undefined,
+                        reassignTo: suspendPolicy === 'hold' ? undefined : suspendPolicy,
+                      })
+                    }
+                    className="min-h-[34px] px-3.5 rounded-lg bg-rose-600 text-white font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {partnerActionBusy ? 'Suspending...' : 'Confirm Suspend'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </section>
+      )}
+
+      {/* Manual Payment Verification Modal */}
+      {manualVerifyApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-5 space-y-3 text-xs shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Manual Payment Verification
+                </h3>
+                <p className="text-slate-500 mt-0.5">
+                  {manualVerifyApp.id} · {formatINR(manualVerifyApp.totalAmount)} · {manualVerifyApp.applicantName}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={() => setManualVerifyApp(null)}
+                className="cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[11px] text-amber-800 dark:text-amber-300 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-2.5">
+              UTR uniqueness is reserved atomically across the backend store. Duplicate references are blocked.
+            </p>
+            <div>
+              <label className="block font-medium mb-1">Bank / UPI UTR Reference Number *</label>
+              <input
+                type="text"
+                value={manualRefInput}
+                onChange={(e) => setManualRefInput(e.target.value)}
+                placeholder="e.g., UTR1234567890"
+                className="w-full min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Verification Reason *</label>
+              <input
+                type="text"
+                value={manualReasonInput}
+                onChange={(e) => setManualReasonInput(e.target.value)}
+                placeholder="e.g., Matched bank settlement entry"
+                className="w-full min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block font-medium mb-1">Evidence Note (optional)</label>
+              <textarea
+                rows={2}
+                value={manualEvidenceInput}
+                onChange={(e) => setManualEvidenceInput(e.target.value)}
+                placeholder="Optional statement line or receipt note"
+                className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </div>
+            {manualVerifyError && (
+              <p className="text-rose-700 dark:text-rose-400 font-medium">{manualVerifyError}</p>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={manualVerifyBusy}
+                onClick={() => setManualVerifyApp(null)}
+                className="min-h-[34px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={manualVerifyBusy}
+                onClick={() => void handleSubmitManualVerify()}
+                className="min-h-[34px] px-4 rounded-lg bg-emerald-600 text-white font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {manualVerifyBusy ? 'Verifying...' : 'Confirm Manual Verify'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Security Audit Trail Tab */}

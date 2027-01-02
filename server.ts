@@ -10,6 +10,7 @@ import {
 } from './server/config/env.js';
 import { errorHandler } from './server/middleware/errorHandler.js';
 import { initializeCataloguePersistence } from './server/repositories/catalogueRepo.js';
+import { runPersistenceReadinessCheck } from './server/repositories/persistence.js';
 import { initializePersistence } from './server/repositories/store.js';
 import { apiRouter } from './server/routes/index.js';
 import type { AuthedRequest } from './server/types/index.js';
@@ -106,6 +107,17 @@ async function startServer() {
   }
   assertVaultKeyReadyForProduction();
   await initializePersistence();
+  if (IS_PRODUCTION) {
+    const readiness = await runPersistenceReadinessCheck({
+      probeDatabase: startupCheck.mode === 'firestore',
+      probeStorage: false,
+    });
+    if (!readiness.ready) {
+      throw new Error(
+        `Startup aborted: persistence backend "${startupCheck.mode}" failed readiness verification.`
+      );
+    }
+  }
   await initializeCataloguePersistence();
 
   if (!IS_PRODUCTION) {

@@ -16,9 +16,11 @@ import {
   logAudit,
   markApplicationDirty,
   messagesStore,
+  normalizePaymentReference,
   pushNotification,
   usersStore,
   vaultMetaStore,
+  verifyManualPaymentWithAtomicUtr,
 } from '../repositories/store.js';
 import { updateEncryptedVaultFileLinkAsync } from '../repositories/vaultRepo.js';
 import {
@@ -471,14 +473,14 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
     });
   }
 
-  // Stage 6.3.1 OPS-01: Enforce auditable UTR/reference number + verification reason + duplicate reference prevention
+  // Stage 6.3.1 / 6.3.1.1 OPS-01: Enforce auditable UTR/reference number + verification reason + atomic uniqueness reservation
   const rawRef =
     typeof req.body?.referenceNumber === 'string'
       ? req.body.referenceNumber.trim()
       : typeof req.body?.utrNumber === 'string'
         ? req.body.utrNumber.trim()
         : '';
-  const referenceNormalized = rawRef.toUpperCase().replace(/\s+/g, '');
+  const referenceNormalized = normalizePaymentReference(rawRef);
   if (referenceNormalized.length < 6 || referenceNormalized.length > 64 || !/^[A-Z0-9/_-]+$/.test(referenceNormalized)) {
     return res.status(400).json({
       error: 'A valid bank/UPI UTR or payment reference number (6–64 alphanumeric characters) is required for manual verification.',
@@ -504,59 +506,47 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
     });
   }
 
-  // Prevent duplicate reuse of the same normalized UTR/reference across different applications
-  for (const otherApp of applicationsStore.values()) {
-    if (otherApp.id === app.id) continue;
-    const otherRef = otherApp.manualPaymentVerification?.referenceNormalized;
-    if (otherRef && otherRef === referenceNormalized) {
+  const nowIso = new Date().toISOString();
+  const atomicRes = await verifyManualPaymentWithAtomicUtr({
+    applicationId: app.id,
+    rawRef,
+    referenceNormalized,
+    reason,
+    evidenceNote,
+    evidenceVaultFileId,
+    actorId: req.user!.id,
+    actorLabel: req.user!.fullName,
+    displayDateStr: displayDate(),
+    timestampStr: shortTimestamp(),
+    nowIso,
+    terminalStatuses: TERMINAL_APPLICATION_STATUSES,
+  });
+
+  if (!atomicRes.ok) {
+    if (atomicRes.code === 'duplicate_utr') {
       logAudit({
         actorId: req.user!.id,
         actorLabel: req.user!.fullName,
         actorRole: 'admin',
         action: 'manual_payment_duplicate_ref_blocked',
-        targetSummary: `${app.id} blocked duplicate manual ref already used on ${otherApp.id}`,
+        targetSummary: `${app.id} blocked duplicate manual ref already used on ${atomicRes.existingAppId || 'another application'}`,
         outcome: 'blocked',
       });
       await flushOperationalStateAsync();
-      return res.status(409).json({
-        error: `This payment reference (${rawRef}) has already been used to verify application ${otherApp.id}.`,
-      });
     }
+    return res.status(atomicRes.status).json({ error: atomicRes.error });
   }
 
-  const nowIso = new Date().toISOString();
-  app.paymentStatus = 'verified';
-  app.paymentVerificationSource = 'manual';
-  app.upiRefMasked =
-    referenceNormalized.length > 4
-      ? `••••${referenceNormalized.slice(-4)}`
-      : referenceNormalized;
-  app.manualPaymentVerification = {
-    method: 'manual',
-    referenceNumber: rawRef.slice(0, 64),
-    referenceNormalized,
-    ...(evidenceNote ? { evidenceNote } : {}),
-    ...(evidenceVaultFileId ? { evidenceVaultFileId } : {}),
-    reason,
-    verifiedById: req.user!.id,
-    verifiedByLabel: req.user!.fullName,
-    verifiedAtIso: nowIso,
-  };
-  app.updatedAt = displayDate();
-  app.publicTimeline.push({
-    id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-    authorRole: 'admin',
-    authorLabel: req.user!.fullName,
-    statusTag: app.status,
-    message: `Payment manually verified by administrator (ref ${app.upiRefMasked}).`,
-    timestamp: shortTimestamp(),
-  });
-  markApplicationDirty(app);
+  if (atomicRes.duplicate) {
+    return res.json({ application: sanitizeForTeam(atomicRes.application), duplicate: true });
+  }
+
+  const verifiedApp = atomicRes.application;
   pushNotification({
-    recipientScope: `user:${app.ownerId}`,
+    recipientScope: `user:${verifiedApp.ownerId}`,
     kind: 'payment',
-    title: `Payment verified · ${app.id}`,
-    message: `Payment for ${app.serviceTitle} is confirmed.`,
+    title: `Payment verified · ${verifiedApp.id}`,
+    message: `Payment for ${verifiedApp.serviceTitle} is confirmed.`,
     targetScreen: 'applications',
   });
   logAudit({
@@ -564,11 +554,11 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
     actorLabel: req.user!.fullName,
     actorRole: 'admin',
     action: 'payment_verified',
-    targetSummary: `${app.id} manually verified (ref ${app.upiRefMasked}) · ${reason}`,
+    targetSummary: `${verifiedApp.id} manually verified (ref ${verifiedApp.upiRefMasked}) · ${reason}`,
     outcome: 'success',
   });
   await flushOperationalStateAsync();
-  return res.json({ application: sanitizeForTeam(app) });
+  return res.json({ application: sanitizeForTeam(verifiedApp) });
 }
 
 export async function handleAdminPanDetails(req: AuthedRequest, res: Response) {

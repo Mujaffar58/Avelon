@@ -266,6 +266,17 @@ export interface ApplicationRecord {
   totalAmount: number;
   status: ApplicationStatus;
   paymentStatus?: PaymentStatus;
+  paymentVerificationSource?: 'manual' | 'gateway' | 'sandbox';
+  manualPaymentVerification?: {
+    method: 'manual';
+    referenceNumber: string;
+    reason: string;
+    evidenceNote?: string;
+    evidenceVaultFileId?: string;
+    verifiedById: string;
+    verifiedByLabel: string;
+    verifiedAtIso: string;
+  };
   upiRefMasked?: string;
   assignedTo: string;
   assignedTeamType: string;
@@ -633,13 +644,184 @@ export interface ConsentRecord {
   deletionRetentionDays?: number;
 }
 
+export interface PartnerLifecycleEntry {
+  action: 'applied' | 'approved' | 'rejected' | 'activated' | 'suspended' | 'reactivated';
+  previousStatus?: string;
+  newStatus: string;
+  actorId: string;
+  actorLabel: string;
+  reason?: string;
+  atIso: string;
+}
+
 export interface PartnerDetails {
   businessName: string;
   specialty: 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
   city: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'suspended';
   submittedAt: string;
   reviewedAt?: string;
+  suspendedAt?: string;
+  suspensionReason?: string;
+  lifecycleHistory?: PartnerLifecycleEntry[];
+}
+
+export interface EnrichedPartnerUser extends AuthUser {
+  assignmentCount?: number;
+  openAssignmentCount?: number;
+  openAssignmentIds?: string[];
+  payoutSummary?: {
+    pending: number;
+    onHold: number;
+    settled: number;
+    notApplicable: number;
+  };
+}
+
+export type RefundRequestStatus =
+  | 'created'
+  | 'submitting'
+  | 'pending'
+  | 'processed'
+  | 'failed'
+  | 'unknown_outcome'
+  | 'reconciliation_required';
+
+export interface AdminPaymentRefundEvent {
+  refundId: string;
+  paymentId: string;
+  amountPaise: number;
+  currency: 'INR';
+  recordedAtIso: string;
+  kind: 'partial' | 'full';
+}
+
+export interface AdminPaymentRefundRequest {
+  id: string;
+  idempotencyKey: string;
+  orderId: string;
+  paymentId: string;
+  applicationId?: string;
+  providerRefundId?: string;
+  amountPaise: number;
+  currency: 'INR';
+  kind: 'partial' | 'full';
+  status: RefundRequestStatus;
+  reason: string;
+  requestedById: string;
+  requestedByLabel: string;
+  requestedAtIso: string;
+  updatedAtIso: string;
+  failureReason?: string;
+  providerStatus?: string;
+  reconciliationNote?: string;
+  reconciledByLabel?: string;
+  reconciledAtIso?: string;
+  statusHistory?: Array<{
+    status: RefundRequestStatus;
+    atIso: string;
+    note?: string;
+    actorId?: string;
+  }>;
+}
+
+export interface AdminPaymentUnmatchedEvent {
+  id: string;
+  eventType: 'refund.processed' | 'refund.failed';
+  providerRefundId: string;
+  paymentId: string;
+  orderId?: string;
+  amountPaise?: number;
+  currency?: string;
+  reason: string;
+  detail: string;
+  receivedAtIso: string;
+  resolved?: boolean;
+}
+
+export interface AdminPaymentLedgerRow {
+  id: string;
+  orderId: string;
+  paymentId: string | null;
+  applicationId: string | null;
+  receipt: string;
+  mode: 'test' | 'live';
+  currency: 'INR';
+  serviceTitle: string;
+  serviceOption: string | null;
+  paymentStatus: PaymentStatus;
+  paymentVerificationSource: 'manual' | 'gateway' | 'sandbox' | null;
+  refundStatus: 'none' | 'partial_pending_reconciliation' | 'full_refunded';
+  reconciliationStatus: string;
+  originalAmountPaise: number;
+  capturedAmountPaise: number;
+  refundedAmountPaise: number;
+  pendingReservedRefundPaise: number;
+  remainingRefundablePaise: number;
+  netRealizedAmountPaise: number;
+  originalAmount: number;
+  capturedAmount: number;
+  refundedAmount: number;
+  netRealizedAmount: number;
+  remainingRefundableAmount: number;
+  govtFee: number;
+  serviceFee: number;
+  gstAmount: number;
+  canInitiateRefund: boolean;
+  blockingRefundReason: string | null;
+  blockingRefundRequestId: string | null;
+  hasUncertainRefund: boolean;
+  customer: {
+    id: string;
+    fullName: string;
+    email: string;
+  };
+  application: {
+    id: string;
+    status: ApplicationStatus;
+    paymentStatus?: PaymentStatus;
+    payoutStatus?: PayoutStatus;
+    assignedTo: string;
+  } | null;
+  refundEvents: AdminPaymentRefundEvent[];
+  refundRequests: AdminPaymentRefundRequest[];
+  unmatchedRefundEvents: AdminPaymentUnmatchedEvent[];
+  auditHistory: Array<{
+    id: string;
+    action: string;
+    actorLabel: string;
+    actorRole: string;
+    outcome: string;
+    summary: string;
+    timestamp: string;
+    createdAtIso?: string;
+  }>;
+  createdAtIso: string;
+  updatedAtIso: string;
+  verifiedAtIso: string | null;
+}
+
+export interface AdminPaymentLedgerResponse {
+  payments: AdminPaymentLedgerRow[];
+  summary: {
+    totalTransactions: number;
+    grossCapturedAmountPaise: number;
+    refundedAmountPaise: number;
+    netRealizedAmountPaise: number;
+    pendingReconciliationAmountPaise: number;
+    uncertainRefundCount: number;
+    unmatchedWebhookCount: number;
+  };
+  pagination: {
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+    nextOffset: number | null;
+  };
+  total: number;
+  hasMore: boolean;
+  nextOffset: number | null;
 }
 
 export interface AuthUser {
@@ -681,9 +863,20 @@ export type AuditActionType =
   | 'partner_applied'
   | 'partner_approved'
   | 'partner_rejected'
+  | 'partner_activated'
+  | 'partner_suspended'
+  | 'partner_reactivated'
   | 'app_submitted'
   | 'app_assigned'
   | 'payment_verified'
+  | 'payment_refund_requested'
+  | 'payment_refund_initiated'
+  | 'payment_refund_completed'
+  | 'payment_refund_failed'
+  | 'payment_refund_unknown_outcome'
+  | 'payment_refund_reconciled'
+  | 'payment_refund_webhook_unmatched'
+  | 'manual_payment_duplicate_ref_blocked'
   | 'status_updated'
   | 'remark_added'
   | 'internal_note_added'

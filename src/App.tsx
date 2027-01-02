@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
 import {
   BarChart3,
+  CreditCard,
   Briefcase,
   ClipboardList,
   GitBranch,
@@ -157,6 +158,7 @@ const ADMIN_DOCK_ITEMS: DockNavItem<AdminTab>[] = [
   { id: 'catalogue', label: 'Catalogue', icon: Layers },
   { id: 'workflows', label: 'Workflows', icon: GitBranch },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  { id: 'payments', label: 'Payments', icon: CreditCard },
   { id: 'support', label: 'Support', icon: LifeBuoy },
   { id: 'partners', label: 'Partners', icon: Briefcase },
   { id: 'audit', label: 'Audit', icon: ShieldCheck },

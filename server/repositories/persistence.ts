@@ -26,6 +26,7 @@ import type {
   ServerSupportTicket,
   SupportTicketMessage,
   ServerUser,
+  UtrReservationRecord,
 } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 
@@ -201,6 +202,7 @@ export interface PersistedStateSnapshot {
   deletionTombstones?: DeletionTombstone[];
   accountRestrictions?: AccountRestrictionRecord[];
   passwordResetTokens?: PasswordResetTokenRecord[];
+  utrReservations?: UtrReservationRecord[];
 }
 
 export interface PendingBatchMutation {
@@ -1478,6 +1480,7 @@ export function migrateLocalJournalFile(filePath = getJournalFilePath()): {
       deletionTombstones: parsed.state.deletionTombstones || [],
       accountRestrictions: parsed.state.accountRestrictions || [],
       passwordResetTokens: parsed.state.passwordResetTokens || [],
+      utrReservations: parsed.state.utrReservations || [],
       runtimeState: {
         ...parsed.state.runtimeState,
         docVersion: parsed.state.runtimeState?.docVersion ?? 1,
@@ -1701,6 +1704,7 @@ export function savePersistedStateSync(
     deletionTombstones: snapshot.deletionTombstones || [],
     accountRestrictions: snapshot.accountRestrictions || [],
     passwordResetTokens: snapshot.passwordResetTokens || [],
+    utrReservations: snapshot.utrReservations || [],
   };
   const integritySha256 = computeStateIntegrityHash(normalized);
   const envelope: JournalEnvelopeV2 = {
@@ -1768,6 +1772,7 @@ export async function loadPersistedStateFromFirestore(options?: {
       tombstoneDocs,
       accountRestrictionsDocs,
       passwordResetTokensDocs,
+      utrReservationsDocs,
     ] = await Promise.all([
       driver.listCollection('users'),
       driver.listCollection('serverSessions'),
@@ -1782,6 +1787,7 @@ export async function loadPersistedStateFromFirestore(options?: {
       safeListOptionalCollection(driver, 'deletionTombstones', missingOptionalCollections),
       safeListOptionalCollection(driver, 'accountRestrictions', missingOptionalCollections),
       safeListOptionalCollection(driver, 'passwordResetTokens', missingOptionalCollections),
+      safeListOptionalCollection(driver, 'utrReservations', missingOptionalCollections),
     ]);
 
     // Bounded batched concurrent reads for per-application message threads (eliminates sequential N+1 loop)
@@ -1937,6 +1943,9 @@ export async function loadPersistedStateFromFirestore(options?: {
       ),
       passwordResetTokens: passwordResetTokensDocs.map(
         (d) => d.data as unknown as PasswordResetTokenRecord
+      ),
+      utrReservations: utrReservationsDocs.map(
+        (d) => d.data as unknown as UtrReservationRecord
       ),
     };
   } catch (err) {
@@ -2109,6 +2118,7 @@ export async function withLocalJournalTransaction<T>(
     if (!working.accountRestrictions) working.accountRestrictions = [];
     if (!working.passwordResetTokens) working.passwordResetTokens = [];
     if (!working.deletionTombstones) working.deletionTombstones = [];
+    if (!working.utrReservations) working.utrReservations = [];
 
     const { result, persist } = fn(working);
     if (persist) {
@@ -2250,6 +2260,15 @@ export async function persistStateToFirestoreBatch(
       collectionPath: 'passwordResetTokens',
       docId: tokenRec.tokenHash,
       data: tokenRec as unknown as Record<string, unknown>,
+      merge: false,
+    });
+  }
+  for (const utrRec of snapshot.utrReservations || []) {
+    ops.push({
+      type: 'set',
+      collectionPath: 'utrReservations',
+      docId: utrRec.id,
+      data: utrRec as unknown as Record<string, unknown>,
       merge: false,
     });
   }

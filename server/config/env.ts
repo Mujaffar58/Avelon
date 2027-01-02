@@ -179,15 +179,35 @@ export function validateStartupEnvironment(
   }
 
   const rawBackend = (env.PERSISTENCE_BACKEND || '').trim().toLowerCase();
+  const firestoreOptIn = (env.FIRESTORE_ADMIN_ENABLED || '').trim().toLowerCase() === 'true';
   if (rawBackend && rawBackend !== 'local_journal' && rawBackend !== 'firestore') {
     errors.push(
       `Unsupported PERSISTENCE_BACKEND "${rawBackend}". Allowed values: "local_journal" or "firestore".`
     );
   }
   const mode: PersistenceBackendMode =
-    rawBackend === 'firestore' || (env.FIRESTORE_ADMIN_ENABLED || '').trim().toLowerCase() === 'true'
-      ? 'firestore'
-      : 'local_journal';
+    rawBackend === 'firestore' || firestoreOptIn ? 'firestore' : 'local_journal';
+
+  if (production) {
+    if (!rawBackend && !firestoreOptIn) {
+      errors.push(
+        'PERSISTENCE_BACKEND must be explicitly configured to "firestore" when NODE_ENV=production. Implicit fallback to local_journal is disabled.'
+      );
+    } else if (rawBackend === 'local_journal') {
+      errors.push(
+        'PERSISTENCE_BACKEND="local_journal" is forbidden when NODE_ENV=production. Configure an approved shared production backend ("firestore").'
+      );
+    } else if (mode === 'firestore') {
+      const projectId = (env.FIREBASE_PROJECT_ID || FIREBASE_CONFIG.projectId || '').trim();
+      if (!projectId) {
+        errors.push(
+          'FIREBASE_PROJECT_ID (or firebase-applet-config.json projectId) is required when PERSISTENCE_BACKEND=firestore in production.'
+        );
+      }
+    }
+  } else if (mode === 'local_journal' && env.NODE_ENV !== 'test') {
+    warnings.push('Using local_journal persistence backend (permitted for development/test only, forbidden in production).');
+  }
 
   const keyId = (env.RAZORPAY_KEY_ID || '').trim();
   const keySecret = (env.RAZORPAY_KEY_SECRET || '').trim();

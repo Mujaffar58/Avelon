@@ -65,67 +65,85 @@ export function AdminSupportPanel({
     null
   );
 
-  const loadTickets = useCallback(async () => {
-    if (!hasServerAdminSession) {
-      setTickets([]);
-      setCounts({
-        open: 0,
-        inProgress: 0,
-        waitingForCustomer: 0,
-        resolved: 0,
-        closed: 0,
-      });
-      setTicketFeedback({
-        kind: 'err',
-        text: 'Server Admin session required to view or manage support tickets.',
+  const TICKET_PAGE_LIMIT = 20;
+  const [ticketOffset, setTicketOffset] = useState(0);
+  const [ticketTotal, setTicketTotal] = useState(0);
+  const [ticketHasMore, setTicketHasMore] = useState(false);
+
+  const loadTickets = useCallback(
+    async (targetOffset = ticketOffset) => {
+      if (!hasServerAdminSession) {
+        setTickets([]);
+        setCounts({
+          open: 0,
+          inProgress: 0,
+          waitingForCustomer: 0,
+          resolved: 0,
+          closed: 0,
+        });
+        setTicketTotal(0);
+        setTicketHasMore(false);
+        setTicketFeedback({
+          kind: 'err',
+          text: 'Server Admin session required to view or manage support tickets.',
+        });
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      const res = await fetchAdminTickets({
+        limit: TICKET_PAGE_LIMIT,
+        offset: targetOffset,
+        status: filter !== 'All' ? filter : undefined,
       });
       setLoading(false);
-      return;
-    }
-    setLoading(true);
-    const res = await fetchAdminTickets();
-    setLoading(false);
-    if (!res.ok) {
-      setTickets([]);
-      setTicketFeedback({
-        kind: 'err',
-        text: res.err.error || 'Unable to load support tickets from the server.',
-      });
-      return;
-    }
-    const list = [...res.data.tickets].sort(
-      (a, b) =>
-        (b.updatedAtMs ?? Date.parse(b.updatedAt)) -
-        (a.updatedAtMs ?? Date.parse(a.updatedAt))
-    );
-    setTickets(list);
-    setCounts(
-      res.data.counts
-        ? {
-            open: res.data.counts.open,
-            inProgress: res.data.counts.inProgress,
-            waitingForCustomer: res.data.counts.waitingForCustomer ?? 0,
-            resolved: res.data.counts.resolved,
-            closed: res.data.counts.closed ?? 0,
-          }
-        : {
-            open: list.filter((i) => i.status === 'Open').length,
-            inProgress: list.filter((i) => i.status === 'In Progress').length,
-            waitingForCustomer: list.filter((i) => i.status === 'Waiting for Customer').length,
-            resolved: list.filter((i) => i.status === 'Resolved').length,
-            closed: list.filter((i) => i.status === 'Closed').length,
-          }
-    );
-    const nextStatuses: Record<string, SupportTicketStatus> = {};
-    for (const item of list) {
-      nextStatuses[item.id] = item.status;
-    }
-    setStatusDrafts(nextStatuses);
-  }, [hasServerAdminSession]);
+      if (!res.ok) {
+        setTickets([]);
+        setTicketFeedback({
+          kind: 'err',
+          text: res.err.error || 'Unable to load support tickets from the server.',
+        });
+        return;
+      }
+      const list = [...res.data.tickets].sort(
+        (a, b) =>
+          (b.updatedAtMs ?? Date.parse(b.updatedAt)) -
+          (a.updatedAtMs ?? Date.parse(a.updatedAt))
+      );
+      setTickets(list);
+      setTicketTotal(res.data.total ?? res.data.counts?.total ?? list.length);
+      setTicketHasMore(Boolean(res.data.hasMore));
+      setTicketOffset(targetOffset);
+      setCounts(
+        res.data.counts
+          ? {
+              open: res.data.counts.open,
+              inProgress: res.data.counts.inProgress,
+              waitingForCustomer: res.data.counts.waitingForCustomer ?? 0,
+              resolved: res.data.counts.resolved,
+              closed: res.data.counts.closed ?? 0,
+            }
+          : {
+              open: list.filter((i) => i.status === 'Open').length,
+              inProgress: list.filter((i) => i.status === 'In Progress').length,
+              waitingForCustomer: list.filter((i) => i.status === 'Waiting for Customer').length,
+              resolved: list.filter((i) => i.status === 'Resolved').length,
+              closed: list.filter((i) => i.status === 'Closed').length,
+            }
+      );
+      const nextStatuses: Record<string, SupportTicketStatus> = {};
+      for (const item of list) {
+        nextStatuses[item.id] = item.status;
+      }
+      setStatusDrafts(nextStatuses);
+    },
+    [hasServerAdminSession, filter, ticketOffset]
+  );
 
   useEffect(() => {
-    void loadTickets();
-  }, [loadTickets]);
+    void loadTickets(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasServerAdminSession, filter]);
 
   const handleSaveTicket = async (ticket: SupportTicket) => {
     if (!hasServerAdminSession) {
@@ -582,6 +600,35 @@ export function AdminSupportPanel({
                 </article>
               );
             })}
+          </div>
+        )}
+        {hasServerAdminSession && (
+          <div className="flex items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+            <p className="text-slate-500">
+              Showing{' '}
+              <span className="font-semibold text-slate-900 dark:text-white">
+                {ticketTotal === 0 ? 0 : ticketOffset + 1}–{Math.min(ticketTotal, ticketOffset + tickets.length)}
+              </span>{' '}
+              of <span className="font-semibold text-slate-900 dark:text-white">{ticketTotal}</span>
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={ticketOffset === 0 || loading}
+                onClick={() => void loadTickets(Math.max(0, ticketOffset - TICKET_PAGE_LIMIT))}
+                className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={!ticketHasMore || loading}
+                onClick={() => void loadTickets(ticketOffset + TICKET_PAGE_LIMIT)}
+                className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                Next
+              </button>
+            </div>
           </div>
         )}
       </section>

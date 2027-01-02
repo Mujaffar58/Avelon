@@ -492,18 +492,33 @@ export async function recordAdminAuditEvent(
 }
 
 export async function fetchPartnerApplicants() {
-  return request<{ partners: AuthUser[] }>('/api/admin/partners', {}, 'admin');
+  return request<{ partners: import('../types/avelon').EnrichedPartnerUser[] }>(
+    '/api/admin/partners',
+    {},
+    'admin'
+  );
 }
 
 export async function decidePartnerApplicant(
   userId: string,
-  decision: 'approve' | 'reject'
+  decision: 'approve' | 'reject' | 'activate' | 'suspend' | 'reactivate',
+  options?: { reason?: string; reassignTo?: 'Unassigned' | 'Internal Ops' }
 ) {
-  return request<{ partner: AuthUser }>(
+  return request<{
+    partner: import('../types/avelon').EnrichedPartnerUser;
+    openAssignmentIds?: string[];
+    reassignedAppIds?: string[];
+    revokedSessionsCount?: number;
+    assignmentPolicy?: string;
+  }>(
     `/api/admin/partners/${encodeURIComponent(userId)}/decision`,
     {
       method: 'POST',
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({
+        decision,
+        ...(options?.reason ? { reason: options.reason } : {}),
+        ...(options?.reassignTo ? { reassignTo: options.reassignTo } : {}),
+      }),
     },
     'admin'
   );

@@ -958,11 +958,20 @@ async function main() {
       });
       assert.equal(blockedLive.ok, false);
 
-      const validProd = validateStartupEnvironment({
+      const blockedLocalJournal = validateStartupEnvironment({
         NODE_ENV: 'production',
         PORT: '3000',
         VAULT_ENCRYPTION_KEY: 'x'.repeat(32),
         PERSISTENCE_BACKEND: 'local_journal',
+      });
+      assert.equal(blockedLocalJournal.ok, false);
+
+      const validProd = validateStartupEnvironment({
+        NODE_ENV: 'production',
+        PORT: '3000',
+        VAULT_ENCRYPTION_KEY: 'x'.repeat(32),
+        PERSISTENCE_BACKEND: 'firestore',
+        FIREBASE_PROJECT_ID: 'profound-robot-h5zxv',
       });
       assert.equal(validProd.ok, true);
 

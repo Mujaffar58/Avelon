@@ -14,6 +14,7 @@ import type {
   ServerSession,
   ServerSupportTicket,
   ServerUser,
+  UtrReservationRecord,
 } from '../types/index.js';
 import { generateRefId } from '../utils/crypto.js';
 import { formatTimeAgo } from '../utils/formatting.js';
@@ -67,6 +68,7 @@ export const auditLogStore: AuditEvent[] = [];
 export const deletionTombstonesStore: DeletionTombstone[] = [];
 export const passwordResetTokensStore = new Map<string, PasswordResetTokenRecord>();
 export const accountRestrictionsStore = new Map<string, AccountRestrictionRecord>();
+export const utrReservationsStore = new Map<string, UtrReservationRecord>();
 
 export const runtimeState: PersistedRuntimeState = {
   claimedAdminPasskeyHash: null,
@@ -753,6 +755,269 @@ export async function persistSessionRevocationAuthoritative(
   }
 }
 
+export function normalizePaymentReference(rawRef: string): string {
+  return rawRef.trim().toUpperCase().replace(/\s+/g, '');
+}
+
+export function computeUtrRefHash(normalizedRef: string): string {
+  return crypto.createHash('sha256').update(`avelon:utr:${normalizedRef}`).digest('hex');
+}
+
+export function maskUtrReference(normalizedRef: string): string {
+  return normalizedRef.length > 4 ? `••••${normalizedRef.slice(-4)}` : normalizedRef;
+}
+
+export interface AtomicUtrVerifyInput {
+  applicationId: string;
+  rawRef: string;
+  referenceNormalized: string;
+  reason: string;
+  evidenceNote?: string;
+  evidenceVaultFileId?: string;
+  actorId: string;
+  actorLabel: string;
+  displayDateStr: string;
+  timestampStr: string;
+  nowIso: string;
+  terminalStatuses: ReadonlySet<string>;
+}
+
+export type AtomicUtrVerifyResult =
+  | { ok: true; duplicate: boolean; application: ServerApplication; reservation?: UtrReservationRecord }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      code: 'not_found' | 'terminal' | 'razorpay_bound' | 'duplicate_utr' | 'persistence_unavailable';
+      existingAppId?: string;
+    };
+
+/**
+ * Transaction-safe manual payment verification with atomic UTR uniqueness reservation.
+ * - `firestore` mode: single ACID transaction reading & writing `utrReservations/{hash}` and `applications/{id}`.
+ * - `local_journal` mode: exclusive cross-process lockfile reloading authoritative snapshot from disk and
+ *   committing atomically via temp-file + fsync + rename.
+ * Failed validations or write failures NEVER leave stale permanent UTR reservations.
+ */
+export async function verifyManualPaymentWithAtomicUtr(
+  input: AtomicUtrVerifyInput
+): Promise<AtomicUtrVerifyResult> {
+  const refHash = computeUtrRefHash(input.referenceNormalized);
+  const maskedRef = maskUtrReference(input.referenceNormalized);
+
+  const applyVerificationToApp = (app: ServerApplication): ServerApplication => {
+    app.paymentStatus = 'verified';
+    app.paymentVerificationSource = 'manual';
+    app.upiRefMasked = maskedRef;
+    app.manualPaymentVerification = {
+      method: 'manual',
+      referenceNumber: input.rawRef.slice(0, 64),
+      referenceNormalized: input.referenceNormalized,
+      ...(input.evidenceNote ? { evidenceNote: input.evidenceNote } : {}),
+      ...(input.evidenceVaultFileId ? { evidenceVaultFileId: input.evidenceVaultFileId } : {}),
+      reason: input.reason,
+      verifiedById: input.actorId,
+      verifiedByLabel: input.actorLabel,
+      verifiedAtIso: input.nowIso,
+    };
+    app.updatedAt = input.displayDateStr;
+    app.publicTimeline = Array.isArray(app.publicTimeline) ? app.publicTimeline : [];
+    app.publicTimeline.push({
+      id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      authorRole: 'admin',
+      authorLabel: input.actorLabel,
+      statusTag: app.status,
+      message: `Payment manually verified by administrator (ref ${maskedRef}).`,
+      timestamp: input.timestampStr,
+    });
+    return app;
+  };
+
+  if (getPersistenceBackendMode() === 'firestore') {
+    try {
+      const txRes = await runFirestoreTransaction<AtomicUtrVerifyResult>(async (tx) => {
+        const appRef = { collectionPath: 'applications', docId: input.applicationId };
+        const utrRef = { collectionPath: 'utrReservations', docId: refHash };
+        const [rawApp, rawUtr] = await Promise.all([tx.get(appRef), tx.get(utrRef)]);
+        if (!rawApp) {
+          return { ok: false, status: 404, code: 'not_found', error: 'Application not found.' };
+        }
+        const app = structuredClone(rawApp as unknown as ServerApplication);
+        if (input.terminalStatuses.has(app.status)) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'terminal',
+            error: 'Payment verification cannot be changed on closed or terminal applications.',
+          };
+        }
+        if (app.paymentStatus === 'verified' || app.paymentStatus === 'successful') {
+          return { ok: true, duplicate: true, application: app };
+        }
+        if (app.razorpayOrderId) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'razorpay_bound',
+            error:
+              'Razorpay-bound orders cannot be manually verified. Reconcile via Razorpay signature verification or webhook.',
+          };
+        }
+        const existingUtr = rawUtr as unknown as UtrReservationRecord | null;
+        if (existingUtr && existingUtr.applicationId !== app.id) {
+          return {
+            ok: false,
+            status: 409,
+            code: 'duplicate_utr',
+            existingAppId: existingUtr.applicationId,
+            error: `This payment reference (${input.rawRef}) has already been used to verify application ${existingUtr.applicationId}.`,
+          };
+        }
+        const reservation: UtrReservationRecord = {
+          id: refHash,
+          maskedRef,
+          applicationId: app.id,
+          actorId: input.actorId,
+          status: 'verified',
+          createdAtIso: input.nowIso,
+          updatedAtIso: input.nowIso,
+        };
+        const updatedApp = applyVerificationToApp(app);
+        tx.set(utrRef, reservation as unknown as Record<string, unknown>, { merge: false });
+        tx.set(appRef, updatedApp as unknown as Record<string, unknown>, { merge: false });
+        return { ok: true, duplicate: false, application: updatedApp, reservation };
+      });
+      if (txRes.ok && !txRes.duplicate) {
+        applicationsStore.set(txRes.application.id, txRes.application);
+        if (txRes.reservation) {
+          utrReservationsStore.set(txRes.reservation.id, txRes.reservation);
+        }
+      }
+      return txRes;
+    } catch (err) {
+      recordPersistenceCommitFailure(err);
+      return {
+        ok: false,
+        status: 503,
+        code: 'persistence_unavailable',
+        error: 'Unable to verify payment atomically right now. Please retry.',
+      };
+    }
+  }
+
+  try {
+    const localRes = await withLocalJournalTransaction<AtomicUtrVerifyResult>(
+      buildSnapshot,
+      (snapshot) => {
+        const apps = snapshot.applications || [];
+        const reservations = snapshot.utrReservations || [];
+        snapshot.utrReservations = reservations;
+
+        const app = apps.find((a) => a.id === input.applicationId);
+        if (!app) {
+          return {
+            result: { ok: false, status: 404, code: 'not_found', error: 'Application not found.' },
+            persist: false,
+          };
+        }
+        if (input.terminalStatuses.has(app.status)) {
+          return {
+            result: {
+              ok: false,
+              status: 409,
+              code: 'terminal',
+              error: 'Payment verification cannot be changed on closed or terminal applications.',
+            },
+            persist: false,
+          };
+        }
+        if (app.paymentStatus === 'verified' || app.paymentStatus === 'successful') {
+          return { result: { ok: true, duplicate: true, application: structuredClone(app) }, persist: false };
+        }
+        if (app.razorpayOrderId) {
+          return {
+            result: {
+              ok: false,
+              status: 409,
+              code: 'razorpay_bound',
+              error:
+                'Razorpay-bound orders cannot be manually verified. Reconcile via Razorpay signature verification or webhook.',
+            },
+            persist: false,
+          };
+        }
+        // Check durable UTR reservation registry first, then legacy application records
+        const existingRes = reservations.find((r) => r.id === refHash);
+        if (existingRes && existingRes.applicationId !== app.id) {
+          return {
+            result: {
+              ok: false,
+              status: 409,
+              code: 'duplicate_utr',
+              existingAppId: existingRes.applicationId,
+              error: `This payment reference (${input.rawRef}) has already been used to verify application ${existingRes.applicationId}.`,
+            },
+            persist: false,
+          };
+        }
+        const legacyConflict = apps.find(
+          (other) =>
+            other.id !== app.id &&
+            other.manualPaymentVerification?.referenceNormalized &&
+            computeUtrRefHash(
+              normalizePaymentReference(other.manualPaymentVerification.referenceNormalized)
+            ) === refHash
+        );
+        if (legacyConflict) {
+          return {
+            result: {
+              ok: false,
+              status: 409,
+              code: 'duplicate_utr',
+              existingAppId: legacyConflict.id,
+              error: `This payment reference (${input.rawRef}) has already been used to verify application ${legacyConflict.id}.`,
+            },
+            persist: false,
+          };
+        }
+
+        const reservation: UtrReservationRecord = {
+          id: refHash,
+          maskedRef,
+          applicationId: app.id,
+          actorId: input.actorId,
+          status: 'verified',
+          createdAtIso: input.nowIso,
+          updatedAtIso: input.nowIso,
+        };
+        const existingIdx = reservations.findIndex((r) => r.id === refHash);
+        if (existingIdx >= 0) {
+          reservations[existingIdx] = reservation;
+        } else {
+          reservations.push(reservation);
+        }
+        applyVerificationToApp(app);
+        return {
+          result: { ok: true, duplicate: false, application: structuredClone(app), reservation },
+          persist: true,
+        };
+      }
+    );
+    if (localRes.persisted && localRes.result.ok) {
+      applySnapshot(localRes.snapshot);
+    }
+    return localRes.result;
+  } catch (err) {
+    recordPersistenceCommitFailure(err);
+    return {
+      ok: false,
+      status: 503,
+      code: 'persistence_unavailable',
+      error: 'Unable to persist manual payment verification atomically. Please retry.',
+    };
+  }
+}
+
 export async function listActiveSessionsForUserAuthoritative(
   userId: string
 ): Promise<{ ok: true; sessions: ServerSession[] } | { ok: false; error: string }> {
@@ -830,6 +1095,7 @@ export function buildSnapshot(): PersistedStateSnapshot {
     deletionTombstones: deletionTombstonesStore.slice(0, 500),
     accountRestrictions: Array.from(accountRestrictionsStore.values()),
     passwordResetTokens: Array.from(passwordResetTokensStore.values()),
+    utrReservations: Array.from(utrReservationsStore.values()),
   };
 }
 
@@ -910,6 +1176,11 @@ export function applySnapshot(snapshot: PersistedStateSnapshot): void {
   passwordResetTokensStore.clear();
   for (const tok of snapshot.passwordResetTokens || []) {
     if (tok && tok.tokenHash) passwordResetTokensStore.set(tok.tokenHash, tok);
+  }
+
+  utrReservationsStore.clear();
+  for (const rec of snapshot.utrReservations || []) {
+    if (rec && rec.id) utrReservationsStore.set(rec.id, rec);
   }
 
   if (snapshot.runtimeState) {
@@ -1148,6 +1419,16 @@ export function getOperationalPersistenceHealth() {
     pendingMutations: pendingMutations.size,
     lastError: lastPersistenceError,
   };
+}
+
+/** Test-only hook to exercise fail-closed 503 middleware behavior without altering production paths. */
+export function setPersistenceReadyForTest(ready: boolean, error: string | null = null): void {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('setPersistenceReadyForTest may only be called in test mode.');
+  }
+  markPersistenceHydrated(ready);
+  persistenceReady = ready;
+  lastPersistenceError = error;
 }
 
 export function logAudit(entry: {

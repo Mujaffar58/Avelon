@@ -477,6 +477,14 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /utrReservations/{refHash} {
+      allow read, write: if false;
+    }
+
+    match /unmatchedRefundEvents/{eventId} {
+      allow read, write: if false;
+    }
+
     // ---- Verified Payment Ledger (Customers can never mark payment verified) ----
     match /payments/{paymentId} {
       allow get: if isShortId(paymentId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());

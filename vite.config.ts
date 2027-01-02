@@ -76,6 +76,7 @@ export default defineConfig(() => {
             'pwa-*.png',
             '**/AdminAnalyticsPanel-*.js',
             '**/AdminCatalogueManager-*.js',
+            '**/AdminPaymentReconciliationPanel-*.js',
             '**/AdminQueueView-*.js',
             '**/AdminWorkflowManager-*.js',
             '**/CaseInspectorDrawer-*.js',

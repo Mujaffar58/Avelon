@@ -58,37 +58,62 @@ export function PartnerDeskView({
   const [inspectedApp, setInspectedApp] = useState<ApplicationRecord | null>(null);
   const [feedback, setFeedback] = useState('');
 
+  const PARTNER_PAGE_LIMIT = 20;
+  const [appsOffset, setAppsOffset] = useState(0);
+  const [appsTotal, setAppsTotal] = useState(0);
+  const [appsHasMore, setAppsHasMore] = useState(false);
+  const [payoutsOffset, setPayoutsOffset] = useState(0);
+  const [payoutsTotal, setPayoutsTotal] = useState(0);
+  const [payoutsHasMore, setPayoutsHasMore] = useState(false);
+  const [loadError, setLoadError] = useState('');
+
   const cardSurface =
     cardStyle === 'elevated'
       ? 'avelon-surface shadow-sm border'
       : 'avelon-surface border';
 
-  const loadPartnerQueue = useCallback(async () => {
-    if (!isAuthenticatedPartner) {
-      setServerApps(null);
-      setPayoutData(null);
-      return;
-    }
-    setLoading(true);
-    const [appsRes, payRes] = await Promise.all([
-      fetchPartnerApplications(),
-      fetchPartnerPayouts(),
-    ]);
-    setLoading(false);
-    if (appsRes.ok) {
-      setServerApps(appsRes.data.applications);
-      setInspectedApp((prev) =>
-        prev ? appsRes.data.applications.find((a) => a.id === prev.id) ?? null : null
-      );
-    }
-    if (payRes.ok) {
-      setPayoutData(payRes.data);
-    }
-  }, [isAuthenticatedPartner]);
+  const loadPartnerQueue = useCallback(
+    async (targetAppsOffset = appsOffset, targetPayoutsOffset = payoutsOffset) => {
+      if (!isAuthenticatedPartner) {
+        setServerApps(null);
+        setPayoutData(null);
+        setLoadError('');
+        return;
+      }
+      setLoading(true);
+      setLoadError('');
+      const [appsRes, payRes] = await Promise.all([
+        fetchPartnerApplications({ limit: PARTNER_PAGE_LIMIT, offset: targetAppsOffset }),
+        fetchPartnerPayouts({ limit: PARTNER_PAGE_LIMIT, offset: targetPayoutsOffset }),
+      ]);
+      setLoading(false);
+      if (appsRes.ok) {
+        setServerApps(appsRes.data.applications);
+        setAppsTotal(appsRes.data.total ?? appsRes.data.applications.length);
+        setAppsHasMore(Boolean(appsRes.data.hasMore));
+        setAppsOffset(targetAppsOffset);
+        setInspectedApp((prev) =>
+          prev ? appsRes.data.applications.find((a) => a.id === prev.id) ?? null : null
+        );
+      } else {
+        setLoadError(appsRes.err.error || 'Could not load partner tasks.');
+      }
+      if (payRes.ok) {
+        setPayoutData(payRes.data);
+        setPayoutsTotal(payRes.data.total ?? payRes.data.rows.length);
+        setPayoutsHasMore(Boolean(payRes.data.hasMore));
+        setPayoutsOffset(targetPayoutsOffset);
+      } else if (!loadError) {
+        setLoadError(payRes.err.error || 'Could not load payout ledger.');
+      }
+    },
+    [isAuthenticatedPartner, appsOffset, payoutsOffset, loadError]
+  );
 
   useEffect(() => {
-    void loadPartnerQueue();
-  }, [loadPartnerQueue]);
+    void loadPartnerQueue(0, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticatedPartner]);
 
   const assigned =
     isAuthenticatedPartner && serverApps
@@ -370,6 +395,40 @@ export function PartnerDeskView({
               </div>
             ))
           )}
+          {loadError && (
+            <div className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 p-3 text-xs text-rose-700 dark:text-rose-300">
+              {loadError}
+            </div>
+          )}
+          {isAuthenticatedPartner && serverApps && (
+            <div className="flex items-center justify-between gap-3 pt-2 text-xs">
+              <p className="text-slate-500">
+                Showing{' '}
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {appsTotal === 0 ? 0 : appsOffset + 1}–{Math.min(appsTotal, appsOffset + assigned.length)}
+                </span>{' '}
+                of <span className="font-semibold text-slate-900 dark:text-white">{appsTotal}</span>
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={appsOffset === 0 || loading}
+                  onClick={() => void loadPartnerQueue(Math.max(0, appsOffset - PARTNER_PAGE_LIMIT), payoutsOffset)}
+                  className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={!appsHasMore || loading}
+                  onClick={() => void loadPartnerQueue(appsOffset + PARTNER_PAGE_LIMIT, payoutsOffset)}
+                  className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <section className={`${cardSurface} rounded-2xl overflow-hidden`}>
@@ -435,6 +494,35 @@ export function PartnerDeskView({
               </tbody>
             </table>
           </div>
+          {isAuthenticatedPartner && payoutData && (
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <p className="text-slate-500">
+                Showing{' '}
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {payoutsTotal === 0 ? 0 : payoutsOffset + 1}–{Math.min(payoutsTotal, payoutsOffset + payoutRows.length)}
+                </span>{' '}
+                of <span className="font-semibold text-slate-900 dark:text-white">{payoutsTotal}</span>
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={payoutsOffset === 0 || loading}
+                  onClick={() => void loadPartnerQueue(appsOffset, Math.max(0, payoutsOffset - PARTNER_PAGE_LIMIT))}
+                  className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={!payoutsHasMore || loading}
+                  onClick={() => void loadPartnerQueue(appsOffset, payoutsOffset + PARTNER_PAGE_LIMIT)}
+                  className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
 

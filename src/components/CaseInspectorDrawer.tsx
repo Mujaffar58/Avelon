@@ -275,6 +275,11 @@ export function CaseInspectorDrawer({
     setFeedback({ kind: 'ok', text: 'PAN acknowledgement, remarks & document references saved.' });
   };
 
+  const [manualVerifyOpen, setManualVerifyOpen] = useState(false);
+  const [manualRefDraft, setManualRefDraft] = useState('');
+  const [manualReasonDraft, setManualReasonDraft] = useState('');
+  const [manualEvidenceDraft, setManualEvidenceDraft] = useState('');
+
   const handlePaymentToggle = async (decision: 'verified' | 'pending') => {
     if (!application || roleScope !== 'admin') return;
     if (!canEdit) {
@@ -284,10 +289,36 @@ export function CaseInspectorDrawer({
       });
       return;
     }
+    if (decision === 'verified') {
+      if (manualRefDraft.trim().length < 6) {
+        setFeedback({
+          kind: 'err',
+          text: 'Enter a valid bank/UPI UTR or reference number (6–64 chars).',
+        });
+        return;
+      }
+      if (manualReasonDraft.trim().length < 4) {
+        setFeedback({
+          kind: 'err',
+          text: 'Enter a brief verification reason (minimum 4 chars).',
+        });
+        return;
+      }
+    }
     setBusy(true);
     setFeedback(null);
     const apiDecision = decision === 'verified' ? 'verify' : 'reject';
-    const res = await verifyApplicationPayment(application.id, apiDecision);
+    const res = await verifyApplicationPayment(
+      application.id,
+      apiDecision,
+      decision === 'verified'
+        ? {
+            referenceNumber: manualRefDraft.trim(),
+            reason: manualReasonDraft.trim(),
+            ...(manualEvidenceDraft.trim() ? { evidenceNote: manualEvidenceDraft.trim() } : {}),
+          }
+        : undefined
+    );
     setBusy(false);
     if (!res.ok) {
       setFeedback({
@@ -299,13 +330,17 @@ export function CaseInspectorDrawer({
       });
       return;
     }
+    setManualVerifyOpen(false);
+    setManualRefDraft('');
+    setManualReasonDraft('');
+    setManualEvidenceDraft('');
     onApplicationUpdated(res.data.application);
     setFeedback({
       kind: 'ok',
       text:
         decision === 'verified'
-          ? 'Payment marked verified on ledger.'
-          : 'Payment returned to pending verification.',
+          ? 'Payment manually verified and UTR reserved on ledger.'
+          : 'Payment marked failed / pending verification.',
     });
   };
 
@@ -490,7 +525,16 @@ export function CaseInspectorDrawer({
                     </span>
                     {application.upiRefMasked && (
                       <p className="font-mono text-[11px] text-slate-500">
-                        UPI Ref: {application.upiRefMasked}
+                        Ref: {application.upiRefMasked}
+                        {application.paymentVerificationSource
+                          ? ` · Source: ${application.paymentVerificationSource.toUpperCase()}`
+                          : ''}
+                      </p>
+                    )}
+                    {application.manualPaymentVerification && (
+                      <p className="text-[11px] text-slate-500">
+                        Manually verified by {application.manualPaymentVerification.verifiedByLabel} ·{' '}
+                        {new Date(application.manualPaymentVerification.verifiedAtIso).toLocaleString('en-IN')}
                       </p>
                     )}
                   </div>
@@ -501,17 +545,17 @@ export function CaseInspectorDrawer({
                       application.paymentStatus === 'successful' ? (
                         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          Verified
+                          Verified ({application.paymentVerificationSource || 'gateway'})
                         </span>
                       ) : !application.razorpayOrderId ? (
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handlePaymentToggle('verified')}
+                          onClick={() => setManualVerifyOpen((v) => !v)}
                           className="min-h-[32px] px-3 rounded-lg bg-emerald-600 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          Verify Payment
+                          {manualVerifyOpen ? 'Close Form' : 'Manual Verify'}
                         </button>
                       ) : (
                         <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
@@ -521,6 +565,53 @@ export function CaseInspectorDrawer({
                     </div>
                   )}
                 </div>
+
+                {roleScope === 'admin' && manualVerifyOpen && !application.razorpayOrderId && (
+                  <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-700 space-y-2">
+                    <p className="font-semibold text-slate-900 dark:text-white text-[11px]">
+                      Manual Bank / UPI Payment Verification
+                    </p>
+                    <input
+                      type="text"
+                      value={manualRefDraft}
+                      onChange={(e) => setManualRefDraft(e.target.value)}
+                      placeholder="Bank / UPI UTR reference number (required, 6–64 chars)"
+                      className="w-full min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={manualReasonDraft}
+                      onChange={(e) => setManualReasonDraft(e.target.value)}
+                      placeholder="Verification reason (required, e.g., Verified in bank statement)"
+                      className="w-full min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={manualEvidenceDraft}
+                      onChange={(e) => setManualEvidenceDraft(e.target.value)}
+                      placeholder="Optional evidence note or bank statement ref"
+                      className="w-full min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handlePaymentToggle('verified')}
+                        className="min-h-[32px] px-3 rounded-lg bg-emerald-600 text-white font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        Confirm Manual Verify
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handlePaymentToggle('pending')}
+                        className="min-h-[32px] px-3 rounded-lg border border-rose-300 dark:border-rose-900 text-rose-700 dark:text-rose-400 font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        Reject Ref
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Status Update Control */}

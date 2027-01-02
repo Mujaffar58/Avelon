@@ -173,6 +173,9 @@ export type AuditAction =
   | 'payment_refund_initiated'
   | 'payment_refund_completed'
   | 'payment_refund_failed'
+  | 'payment_refund_unknown_outcome'
+  | 'payment_refund_reconciled'
+  | 'payment_refund_webhook_unmatched'
   | 'manual_payment_duplicate_ref_blocked'
   | 'status_updated'
   | 'remark_added'
@@ -546,16 +549,45 @@ export interface RecordedRefundEvent {
   kind: 'partial' | 'full';
 }
 
+export interface UtrReservationRecord {
+  /** SHA-256 hex hash of normalized UTR/reference number (avoids storing raw sensitive bank ref as doc ID). */
+  id: string;
+  maskedRef: string;
+  applicationId: string;
+  actorId: string;
+  status: 'reserved' | 'verified';
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type RefundRequestStatus =
+  | 'created'
+  | 'submitting'
+  | 'pending'
+  | 'processed'
+  | 'failed'
+  | 'unknown_outcome'
+  | 'reconciliation_required';
+
+export interface RefundStatusHistoryEntry {
+  status: RefundRequestStatus;
+  atIso: string;
+  note?: string;
+  actorId?: string;
+}
+
 export interface RefundRequestRecord {
   id: string;
   idempotencyKey: string;
   orderId: string;
   paymentId: string;
+  applicationId?: string;
+  customerId?: string;
   providerRefundId?: string;
   amountPaise: number;
   currency: 'INR';
   kind: 'partial' | 'full';
-  status: 'pending' | 'processed' | 'failed';
+  status: RefundRequestStatus;
   reason: string;
   requestedById: string;
   requestedByLabel: string;
@@ -563,6 +595,31 @@ export interface RefundRequestRecord {
   updatedAtIso: string;
   failureReason?: string;
   providerStatus?: string;
+  reconciliationNote?: string;
+  reconciledById?: string;
+  reconciledByLabel?: string;
+  reconciledAtIso?: string;
+  statusHistory?: RefundStatusHistoryEntry[];
+}
+
+export interface UnmatchedRefundEvent {
+  id: string;
+  eventType: 'refund.processed' | 'refund.failed';
+  providerRefundId: string;
+  paymentId: string;
+  orderId?: string;
+  amountPaise?: number;
+  currency?: string;
+  reason:
+    | 'no_matching_request_id'
+    | 'ambiguous_match'
+    | 'currency_mismatch'
+    | 'amount_mismatch'
+    | 'order_mismatch'
+    | 'unknown_payment';
+  detail: string;
+  receivedAtIso: string;
+  resolved?: boolean;
 }
 
 export type PaymentReconciliationStatus =
@@ -571,6 +628,8 @@ export type PaymentReconciliationStatus =
   | 'partial_refund_pending'
   | 'full_refund_reconciled'
   | 'refund_failed'
+  | 'unknown_outcome'
+  | 'reconciliation_required'
   | 'manual_review_required';
 
 export interface PaymentTransaction {
@@ -599,6 +658,7 @@ export interface PaymentTransaction {
   refundedTotalPaise?: number;
   refundEvents?: RecordedRefundEvent[];
   refundRequests?: RefundRequestRecord[];
+  unmatchedRefundEvents?: UnmatchedRefundEvent[];
   refundState?: 'none' | 'partial_pending_reconciliation' | 'full_refunded';
   reconciliationStatus?: PaymentReconciliationStatus;
   createdAtIso: string;

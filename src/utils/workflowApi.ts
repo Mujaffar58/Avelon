@@ -100,18 +100,42 @@ export async function syncApplicationsToServer(
   );
 }
 
-export async function fetchAdminApplications() {
+export interface PaginationQueryParams {
+  limit?: number;
+  offset?: number;
+  search?: string;
+  status?: string;
+}
+
+function buildQueryString(params?: Record<string, string | number | undefined>): string {
+  if (!params) return '';
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === '' || v === 'All' || v === 'all') continue;
+    sp.set(k, String(v));
+  }
+  const str = sp.toString();
+  return str ? `?${str}` : '';
+}
+
+export async function fetchAdminApplications(params?: PaginationQueryParams) {
   return workflowRequest<{
     applications: ApplicationRecord[];
     deletedIds?: string[];
     approvedPartners: { id: string; fullName: string; businessName: string; specialty: string; city?: string }[];
-  }>('/api/admin/applications');
+    total?: number;
+    hasMore?: boolean;
+    nextOffset?: number | null;
+  }>(`/api/admin/applications${buildQueryString(params as Record<string, string | number | undefined>)}`);
 }
 
-export async function fetchPartnerApplications() {
-  return workflowRequest<{ applications: ApplicationRecord[] }>(
-    '/api/partner/applications'
-  );
+export async function fetchPartnerApplications(params?: PaginationQueryParams) {
+  return workflowRequest<{
+    applications: ApplicationRecord[];
+    total?: number;
+    hasMore?: boolean;
+    nextOffset?: number | null;
+  }>(`/api/partner/applications${buildQueryString(params as Record<string, string | number | undefined>)}`);
 }
 
 export interface SubmitApplicationPayload {
@@ -214,13 +238,25 @@ export async function assignApplicationHandler(
 
 export async function verifyApplicationPayment(
   appId: string,
-  decision: 'verify' | 'reject'
+  decision: 'verify' | 'reject',
+  details?: {
+    referenceNumber?: string;
+    reason?: string;
+    evidenceNote?: string;
+    evidenceVaultFileId?: string;
+  }
 ) {
   return workflowRequest<{ application: ApplicationRecord; duplicate?: boolean }>(
     `/api/admin/applications/${encodeURIComponent(appId)}/verify-payment`,
     {
       method: 'POST',
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({
+        decision,
+        ...(details?.referenceNumber ? { referenceNumber: details.referenceNumber } : {}),
+        ...(details?.reason ? { reason: details.reason } : {}),
+        ...(details?.evidenceNote ? { evidenceNote: details.evidenceNote } : {}),
+        ...(details?.evidenceVaultFileId ? { evidenceVaultFileId: details.evidenceVaultFileId } : {}),
+      }),
     }
   );
 }
@@ -351,14 +387,91 @@ export async function settlePartnerPayout(
   );
 }
 
-export async function fetchPartnerPayouts() {
+export async function fetchPartnerPayouts(params?: PaginationQueryParams) {
   return workflowRequest<{
     commissionRatePercent: number;
     totalEarned: number;
     settledAmount: number;
     pendingAmount: number;
     rows: PayoutLedgerRow[];
-  }>('/api/partner/payouts');
+    total?: number;
+    hasMore?: boolean;
+    nextOffset?: number | null;
+  }>(`/api/partner/payouts${buildQueryString(params as Record<string, string | number | undefined>)}`);
+}
+
+export interface AdminPaymentsQuery {
+  search?: string;
+  paymentStatus?: string;
+  refundStatus?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  minAmount?: number | string;
+  maxAmount?: number | string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchAdminPayments(params?: AdminPaymentsQuery) {
+  return workflowRequest<import('../types/avelon').AdminPaymentLedgerResponse>(
+    `/api/admin/payments${buildQueryString(params as Record<string, string | number | undefined>)}`
+  );
+}
+
+export async function initiateAdminRefund(
+  orderId: string,
+  input: {
+    amountInr?: number;
+    amountPaise?: number;
+    reason: string;
+    idempotencyKey: string;
+  }
+) {
+  return workflowRequest<{
+    duplicate?: boolean;
+    refundRequest: import('../types/avelon').AdminPaymentRefundRequest;
+    transaction: {
+      orderId: string;
+      paymentId?: string;
+      status: string;
+      refundState?: string;
+      reconciliationStatus?: string;
+      refundedTotalPaise: number;
+      expectedAmountPaise: number;
+    };
+  }>(`/api/admin/payments/${encodeURIComponent(orderId)}/refund`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function reconcileAdminRefund(
+  orderId: string,
+  requestId: string,
+  input: {
+    outcome: 'processed' | 'failed';
+    providerRefundId?: string;
+    note: string;
+  }
+) {
+  return workflowRequest<{
+    refundRequest: import('../types/avelon').AdminPaymentRefundRequest;
+    transaction: {
+      orderId: string;
+      paymentId?: string;
+      status: string;
+      refundState?: string;
+      reconciliationStatus?: string;
+      refundedTotalPaise: number;
+      expectedAmountPaise: number;
+    };
+  }>(
+    `/api/admin/payments/${encodeURIComponent(orderId)}/refunds/${encodeURIComponent(requestId)}/reconcile`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
 }
 
 export async function fetchCaseMessages(appId: string) {
@@ -537,7 +650,7 @@ export async function assignAdminTicket(ticketId: string, assignedStaffId: strin
   );
 }
 
-export async function fetchAdminTickets() {
+export async function fetchAdminTickets(params?: PaginationQueryParams) {
   return workflowRequest<{
     tickets: import('../types/avelon').SupportTicket[];
     counts: {
@@ -548,7 +661,10 @@ export async function fetchAdminTickets() {
       closed?: number;
       total?: number;
     };
-  }>('/api/admin/tickets');
+    total?: number;
+    hasMore?: boolean;
+    nextOffset?: number | null;
+  }>(`/api/admin/tickets${buildQueryString(params as Record<string, string | number | undefined>)}`);
 }
 
 export async function sendAdminBroadcast(input: {
