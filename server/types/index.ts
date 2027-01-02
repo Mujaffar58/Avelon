@@ -80,13 +80,27 @@ export interface AssignmentHistoryEntry {
   atIso: string;
 }
 
+export interface PartnerLifecycleEntry {
+  action: 'approve' | 'reject' | 'activate' | 'suspend' | 'reactivate';
+  previousStatus: 'pending' | 'approved' | 'rejected' | 'suspended';
+  nextStatus: 'pending' | 'approved' | 'rejected' | 'suspended';
+  actorId: string;
+  actorLabel: string;
+  reason?: string;
+  atIso: string;
+}
+
 export interface PartnerDetails {
   businessName: string;
   specialty: 'CA Partner' | 'RTO Specialist' | 'Cyber Cafe Agent' | 'Insurance & Loan Partner';
   city: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'suspended';
   submittedAt: string;
   reviewedAt?: string;
+  suspendedAt?: string;
+  suspendedReason?: string;
+  reactivatedAt?: string;
+  lifecycleHistory?: PartnerLifecycleEntry[];
 }
 
 export interface ServerUser {
@@ -146,14 +160,20 @@ export type AuditAction =
   | 'partner_applied'
   | 'partner_approved'
   | 'partner_rejected'
+  | 'partner_activated'
+  | 'partner_suspended'
+  | 'partner_reactivated'
   | 'app_submitted'
   | 'app_assigned'
   | 'payment_verified'
   | 'payment_failed'
   | 'payment_conflict'
   | 'payment_cancelled'
+  | 'payment_refund_requested'
   | 'payment_refund_initiated'
   | 'payment_refund_completed'
+  | 'payment_refund_failed'
+  | 'manual_payment_duplicate_ref_blocked'
   | 'status_updated'
   | 'remark_added'
   | 'internal_note_added'
@@ -315,6 +335,8 @@ export interface ServerApplication {
   upiRefMasked?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
+  paymentVerificationSource?: 'manual' | 'gateway';
+  manualPaymentVerification?: ManualPaymentVerificationRecord;
   assignedTo: string;
   assignedTeamType: string;
   assignedPartnerUserId?: string;
@@ -503,6 +525,18 @@ export interface EncryptedVaultFile {
   storageObjectPath?: string;
 }
 
+export interface ManualPaymentVerificationRecord {
+  method: 'manual';
+  referenceNumber: string;
+  referenceNormalized: string;
+  evidenceNote?: string;
+  evidenceVaultFileId?: string;
+  reason: string;
+  verifiedById: string;
+  verifiedByLabel: string;
+  verifiedAtIso: string;
+}
+
 export interface RecordedRefundEvent {
   refundId: string;
   paymentId: string;
@@ -511,6 +545,33 @@ export interface RecordedRefundEvent {
   recordedAtIso: string;
   kind: 'partial' | 'full';
 }
+
+export interface RefundRequestRecord {
+  id: string;
+  idempotencyKey: string;
+  orderId: string;
+  paymentId: string;
+  providerRefundId?: string;
+  amountPaise: number;
+  currency: 'INR';
+  kind: 'partial' | 'full';
+  status: 'pending' | 'processed' | 'failed';
+  reason: string;
+  requestedById: string;
+  requestedByLabel: string;
+  requestedAtIso: string;
+  updatedAtIso: string;
+  failureReason?: string;
+  providerStatus?: string;
+}
+
+export type PaymentReconciliationStatus =
+  | 'not_captured'
+  | 'reconciled'
+  | 'partial_refund_pending'
+  | 'full_refund_reconciled'
+  | 'refund_failed'
+  | 'manual_review_required';
 
 export interface PaymentTransaction {
   id: string;
@@ -537,7 +598,9 @@ export interface PaymentTransaction {
   refundAmountPaise?: number;
   refundedTotalPaise?: number;
   refundEvents?: RecordedRefundEvent[];
+  refundRequests?: RefundRequestRecord[];
   refundState?: 'none' | 'partial_pending_reconciliation' | 'full_refunded';
+  reconciliationStatus?: PaymentReconciliationStatus;
   createdAtIso: string;
   updatedAtIso: string;
   verifiedAtIso?: string;

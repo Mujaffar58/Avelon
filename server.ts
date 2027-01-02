@@ -6,6 +6,7 @@ import {
   PORT,
   ROOT_DIR,
   getAllowedOrigins,
+  validateStartupEnvironment,
 } from './server/config/env.js';
 import { errorHandler } from './server/middleware/errorHandler.js';
 import { initializeCataloguePersistence } from './server/repositories/catalogueRepo.js';
@@ -96,6 +97,13 @@ app.use('/api', apiRouter);
 app.use('/api', errorHandler);
 
 async function startServer() {
+  const startupCheck = validateStartupEnvironment();
+  for (const warning of startupCheck.warnings) {
+    logger.warn('startup_env_warning', { message: warning });
+  }
+  if (!startupCheck.ok) {
+    throw new Error(`Startup aborted due to invalid configuration:\n- ${startupCheck.errors.join('\n- ')}`);
+  }
   assertVaultKeyReadyForProduction();
   await initializePersistence();
   await initializeCataloguePersistence();

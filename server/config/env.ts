@@ -158,3 +158,69 @@ export function getPublicSupportConfig(): PublicSupportConfig {
   };
 }
 
+export interface StartupValidationResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  mode: PersistenceBackendMode;
+  production: boolean;
+}
+
+export function validateStartupEnvironment(
+  env: NodeJS.ProcessEnv = process.env
+): StartupValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const production = env.NODE_ENV === 'production';
+
+  const portRaw = env.PORT !== undefined && env.PORT !== '' ? Number(env.PORT) : 3000;
+  if (!Number.isInteger(portRaw) || portRaw < 1 || portRaw > 65535) {
+    errors.push(`Invalid PORT "${String(env.PORT)}". Expected integer 1–65535.`);
+  }
+
+  const rawBackend = (env.PERSISTENCE_BACKEND || '').trim().toLowerCase();
+  if (rawBackend && rawBackend !== 'local_journal' && rawBackend !== 'firestore') {
+    errors.push(
+      `Unsupported PERSISTENCE_BACKEND "${rawBackend}". Allowed values: "local_journal" or "firestore".`
+    );
+  }
+  const mode: PersistenceBackendMode =
+    rawBackend === 'firestore' || (env.FIRESTORE_ADMIN_ENABLED || '').trim().toLowerCase() === 'true'
+      ? 'firestore'
+      : 'local_journal';
+
+  const keyId = (env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = (env.RAZORPAY_KEY_SECRET || '').trim();
+  if (keyId.startsWith('rzp_live_') && env.RAZORPAY_ALLOW_LIVE !== 'true') {
+    errors.push(
+      'Live Razorpay key (rzp_live_*) detected while RAZORPAY_ALLOW_LIVE is not "true". Aborting to prevent unintended live charges.'
+    );
+  }
+  if ((keyId && !keySecret) || (!keyId && keySecret)) {
+    errors.push('Incomplete Razorpay credentials: both RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET must be set together.');
+  }
+
+  const vaultKey = (env.VAULT_ENCRYPTION_KEY || '').trim();
+  if (production && vaultKey.length < 16) {
+    errors.push(
+      'VAULT_ENCRYPTION_KEY (minimum 16 characters, recommended 32+) is required when NODE_ENV=production.'
+    );
+  } else if (production && vaultKey.length < 32) {
+    warnings.push('VAULT_ENCRYPTION_KEY is shorter than the recommended 32 characters.');
+  }
+
+  if (production && !env.APP_URL) {
+    warnings.push('APP_URL is not configured; CORS will default to localhost origins only.');
+  }
+  if (!keyId && !keySecret) {
+    warnings.push('Razorpay TEST credentials are not configured; online payment and refund endpoints will return HTTP 503.');
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    mode,
+    production,
+  };
+}

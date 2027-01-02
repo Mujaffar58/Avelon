@@ -10,7 +10,16 @@ import type {
   ServerSupportTicket,
   WorkflowStatus,
 } from '../types/index.js';
-import { logAudit } from '../repositories/store.js';
+import { logAudit, usersStore } from '../repositories/store.js';
+
+function isPartnerAccountEligible(actor: { id: string; role: AccountRole }): boolean {
+  if (actor.role !== 'partner') return true;
+  const user = usersStore.get(actor.id);
+  if (!user) return true;
+  if (user.status !== 'active') return false;
+  if (user.partnerDetails?.status && user.partnerDetails.status !== 'approved') return false;
+  return true;
+}
 
 export type Permission =
   | 'admin:console'
@@ -170,13 +179,16 @@ export type PolicyActor = Pick<CallerIdentity, 'id' | 'role'>;
 export function canReadApplication(actor: PolicyActor, app: ServerApplication): boolean {
   if (actor.role === 'admin' || actor.role === 'staff') return true;
   if (app.ownerId === actor.id) return true;
-  if (actor.role === 'partner' && app.assignedPartnerUserId === actor.id) return true;
+  if (actor.role === 'partner' && app.assignedPartnerUserId === actor.id) {
+    return isPartnerAccountEligible(actor);
+  }
   return false;
 }
 
 export function isPartnerAssignedToApplication(actor: PolicyActor, app: ServerApplication): boolean {
   if (actor.role === 'admin') return true;
   if (actor.role !== 'partner') return false;
+  if (!isPartnerAccountEligible(actor)) return false;
   return app.assignedPartnerUserId === actor.id;
 }
 
@@ -192,6 +204,9 @@ export function canUpdateApplicationStatus(
     return { allowed: false, reason: 'Application is in a terminal state and cannot be modified.' };
   }
   if (actor.role === 'partner') {
+    if (!isPartnerAccountEligible(actor)) {
+      return { allowed: false, reason: 'Suspended or unapproved partner accounts cannot update applications.' };
+    }
     if (app.assignedPartnerUserId !== actor.id) {
       return { allowed: false, reason: 'Not assigned to this application.' };
     }
@@ -237,7 +252,9 @@ export function canEscalateApplication(
 export function canAccessApplicationThread(actor: PolicyActor, app: ServerApplication): boolean {
   if (actor.role === 'admin' || actor.role === 'staff') return true;
   if (app.ownerId === actor.id) return true;
-  if (actor.role === 'partner' && app.assignedPartnerUserId === actor.id) return true;
+  if (actor.role === 'partner' && app.assignedPartnerUserId === actor.id) {
+    return isPartnerAccountEligible(actor);
+  }
   return false;
 }
 
@@ -254,6 +271,7 @@ export function canAccessVaultFile(
   if (actor.role === 'admin') return true;
   if (entry.ownerId === actor.id) return true;
   if (actor.role === 'partner' && entry.linkedAppId) {
+    if (!isPartnerAccountEligible(actor)) return false;
     const app = lookupApp(entry.linkedAppId);
     return Boolean(app && app.assignedPartnerUserId === actor.id);
   }

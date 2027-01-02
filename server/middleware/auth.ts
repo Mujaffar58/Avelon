@@ -399,6 +399,13 @@ async function validateSessionTokenAuthoritative(
       error: 'Account access is disabled. Please contact support.',
     };
   }
+  if (user.status === 'locked' || restriction?.status === 'locked') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Account access is temporarily restricted. Please contact support.',
+    };
+  }
 
   return { ok: true, user, session };
 }
@@ -473,7 +480,13 @@ export function findActiveSession(
       if (Date.now() - s.createdAtMs > SESSION_TTL_MS) return null;
       const user = usersStore.get(s.userId);
       if (!user) return null;
-      if (user.status === 'deletion_requested' || user.status === 'disabled') return null;
+      if (
+        user.status === 'deletion_requested' ||
+        user.status === 'disabled' ||
+        user.status === 'locked'
+      ) {
+        return null;
+      }
       const currentVer = getUserAuthSecurityVersion(user);
       const sessVer = typeof s.securityVersion === 'number' ? s.securityVersion : 0;
       if (sessVer !== currentVer) return null;
@@ -573,7 +586,10 @@ export async function authenticateRequest(req: AuthedRequest): Promise<AuthResol
           error: 'Account access is disabled. Please contact support.',
         };
       }
-      if (authoritative.restriction?.status === 'locked') {
+      if (
+        authoritative.user?.status === 'locked' ||
+        authoritative.restriction?.status === 'locked'
+      ) {
         return {
           ok: false,
           status: 403,
@@ -700,7 +716,45 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
 
 export const requireAdmin = requireRoles('admin');
 export const requireStaffOrAdmin = requireRoles('staff', 'admin');
-export const requirePartnerOrAdmin = requireRoles('partner', 'admin');
+export function requirePartnerOrAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
+  const actor = req.user;
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  }
+  if (actor.role === 'admin') {
+    return next();
+  }
+  if (actor.role !== 'partner') {
+    logAudit({
+      actorId: actor.id,
+      actorLabel: actor.fullName,
+      actorRole: actor.role,
+      action: 'rbac_denied',
+      targetSummary: `${req.method} ${req.path}: Partner or admin role required`,
+      outcome: 'blocked',
+    });
+    return res.status(403).json({ error: 'You do not have permission to access this resource.' });
+  }
+  if (actor.partnerDetails?.status === 'suspended') {
+    logAudit({
+      actorId: actor.id,
+      actorLabel: actor.fullName,
+      actorRole: actor.role,
+      action: 'rbac_denied',
+      targetSummary: `${req.method} ${req.path}: Suspended partner blocked`,
+      outcome: 'blocked',
+    });
+    return res.status(403).json({
+      error: 'Your partner account is currently suspended. Please contact AVELON Admin.',
+    });
+  }
+  if (actor.partnerDetails?.status !== 'approved') {
+    return res.status(403).json({
+      error: 'Partner account is not approved for operational access.',
+    });
+  }
+  return next();
+}
 
 export async function resolveSubmissionCaller(req: AuthedRequest): Promise<CallerIdentity | null> {
   if (req.caller) return req.caller;

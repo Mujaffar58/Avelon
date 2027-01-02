@@ -78,6 +78,8 @@ import {
   handleSaveCatalogueDraft,
 } from '../controllers/catalogueController.js';
 import {
+  handleAdminInitiateRefund,
+  handleAdminListPayments,
   handleCreateOrder,
   handlePaymentConfig,
   handlePaymentReceipt,
@@ -230,6 +232,8 @@ apiRouter.post('/admin/applications/:id/status', requireAuth, requireAdmin, asyn
 apiRouter.post('/admin/applications/:id/remarks', requireAuth, requireStaffOrAdmin, asyncHandler(createTeamRemarkHandler('admin')));
 apiRouter.post('/admin/applications/:id/internal-notes', requireAuth, requireStaffOrAdmin, asyncHandler(createInternalNoteHandler('admin')));
 apiRouter.get('/admin/analytics', requireAuth, requireAdmin, asyncHandler(handleAdminAnalytics));
+apiRouter.get('/admin/payments', requireAuth, requireAdmin, asyncHandler(handleAdminListPayments));
+apiRouter.post('/admin/payments/:orderId/refund', requireAuth, requireAdmin, paymentRateLimit, asyncHandler(handleAdminInitiateRefund));
 apiRouter.post('/admin/commission-rate', requireAuth, requireAdmin, asyncHandler(handleUpdateCommissionRate));
 apiRouter.post('/admin/payouts/:id/settle', requireAuth, requireAdmin, asyncHandler(handleSettlePayout));
 apiRouter.get('/admin/tickets', requireAuth, requireStaffOrAdmin, asyncHandler(handleAdminListTickets));

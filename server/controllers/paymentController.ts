@@ -4,6 +4,8 @@ import {
   createRazorpayOrder,
   getPublicPaymentConfig,
   getVerifiedReceipt,
+  initiateAdminRazorpayRefund,
+  listAdminPaymentLedger,
   processRazorpayWebhook,
   verifyRazorpayPayment,
 } from '../services/paymentService.js';
@@ -62,4 +64,56 @@ export function handlePaymentReceipt(req: AuthedRequest, res: Response) {
   const result = getVerifiedReceipt(req.user!, String(req.params.orderId || ''));
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   return res.json({ receipt: result.receipt });
+}
+
+export function handleAdminListPayments(req: AuthedRequest, res: Response) {
+  const rawLimit = Number(req.query.limit ?? 50);
+  const rawOffset = Number(req.query.offset ?? 0);
+  const result = listAdminPaymentLedger({
+    search: typeof req.query.search === 'string' ? req.query.search : undefined,
+    paymentStatus:
+      typeof req.query.paymentStatus === 'string' ? req.query.paymentStatus : undefined,
+    refundStatus:
+      typeof req.query.refundStatus === 'string' ? req.query.refundStatus : undefined,
+    limit: Number.isFinite(rawLimit) ? rawLimit : 50,
+    offset: Number.isFinite(rawOffset) ? rawOffset : 0,
+  });
+  return res.json(result);
+}
+
+export async function handleAdminInitiateRefund(req: AuthedRequest, res: Response) {
+  const result = await initiateAdminRazorpayRefund(
+    req.user!,
+    String(req.params.orderId || ''),
+    {
+      amountPaise:
+        typeof req.body?.amountPaise === 'number' ? req.body.amountPaise : undefined,
+      amountInr:
+        typeof req.body?.amountInr === 'number' ? req.body.amountInr : undefined,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      idempotencyKey:
+        typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey : undefined,
+    }
+  );
+  if (!result.ok) {
+    return res.status(result.status).json({
+      error: result.error,
+      ...('refundRequest' in result && result.refundRequest
+        ? { refundRequest: result.refundRequest }
+        : {}),
+    });
+  }
+  return res.status(result.duplicate ? 200 : 201).json({
+    duplicate: result.duplicate,
+    refundRequest: result.refundRequest,
+    transaction: {
+      orderId: result.transaction.orderId,
+      paymentId: result.transaction.paymentId,
+      status: result.transaction.status,
+      refundState: result.transaction.refundState,
+      reconciliationStatus: result.transaction.reconciliationStatus,
+      refundedTotalPaise: result.transaction.refundedTotalPaise ?? 0,
+      expectedAmountPaise: result.transaction.expectedAmountPaise,
+    },
+  });
 }

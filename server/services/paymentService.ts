@@ -10,6 +10,7 @@ import {
 } from '../repositories/catalogueRepo.js';
 import {
   applicationsStore,
+  auditLogStore,
   flushOperationalState,
   flushOperationalStateAsync,
   logAudit,
@@ -19,10 +20,14 @@ import {
   paymentTransactionsStore,
   processedWebhookPayments,
   pushNotification,
+  usersStore,
 } from '../repositories/store.js';
+import { paginateRecords } from '../repositories/persistence.js';
 import type {
+  PaymentReconciliationStatus,
   PaymentTransaction,
   RecordedRefundEvent,
+  RefundRequestRecord,
   RequestMode,
   ServerApplication,
   ServerUser,
@@ -1550,10 +1555,26 @@ export function processRazorpayWebhook(
     tx.refundAmountPaise = newCumulativePaise;
     tx.updatedAtIso = nowIso;
 
+    // Reconcile any pending admin-initiated refund request matching this provider refund ID
+    if (Array.isArray(tx.refundRequests) && tx.refundRequests.length > 0) {
+      const matchedReq = tx.refundRequests.find(
+        (r) =>
+          r.providerRefundId === refundId ||
+          (r.status === 'pending' && r.amountPaise === refundAmountPaise)
+      );
+      if (matchedReq) {
+        matchedReq.providerRefundId = refundId;
+        matchedReq.status = 'processed';
+        matchedReq.providerStatus = 'processed';
+        matchedReq.updatedAtIso = nowIso;
+      }
+    }
+
     const boundApp = tx.applicationId ? applicationsStore.get(tx.applicationId) : undefined;
 
     if (isFullRefund) {
       tx.refundState = 'full_refunded';
+      tx.reconciliationStatus = 'full_refund_reconciled';
       tx.status = 'refund_completed';
       if (boundApp) {
         boundApp.paymentStatus = 'refund_completed';
@@ -1611,6 +1632,7 @@ export function processRazorpayWebhook(
     } else {
       // Preserve verified payment record on partial refund; do NOT force inaccurate full reversal.
       tx.refundState = 'partial_pending_reconciliation';
+      tx.reconciliationStatus = 'partial_refund_pending';
       if (boundApp) {
         boundApp.updatedAt = displayDate();
         if (boundApp.payoutStatus !== 'settled') {
@@ -1643,6 +1665,59 @@ export function processRazorpayWebhook(
       });
     }
     markPaymentDirty(tx);
+  } else if (event === 'refund.failed') {
+    const refundEntityRaw = isPlainObject(payload.refund)
+      ? payload.refund.entity
+      : undefined;
+    const refundEntity = isPlainObject(refundEntityRaw) ? refundEntityRaw : null;
+    if (!refundEntity) {
+      return rejectWebhook('refund.failed missing refund.entity', 400, 'Invalid refund.failed payload.');
+    }
+    const refundId = readTrimmedString(refundEntity.id);
+    const refundPaymentId = readTrimmedString(refundEntity.payment_id);
+    const reason =
+      readTrimmedString(refundEntity.status_details) ||
+      readTrimmedString(refundEntity.error_description) ||
+      'Provider reported refund failure.';
+    if (!refundId || !refundPaymentId) {
+      return rejectWebhook('refund.failed missing id or payment_id', 400, 'Refund ID and payment ID are required.');
+    }
+    const tx = findTxByPaymentId(refundPaymentId);
+    if (!tx) {
+      return rejectWebhook(`refund.failed unknown payment ${refundPaymentId}`, 404, 'Payment transaction not found.');
+    }
+    const idempotencyKey = `${event}:${refundId}`;
+    if (processedWebhookPayments.has(idempotencyKey)) {
+      return ackDuplicate(`Ignored duplicate webhook refund.failed for ${tx.orderId} (${refundId})`);
+    }
+    processedWebhookPayments.add(idempotencyKey);
+    markWebhookProcessedDirty(idempotencyKey);
+    const nowIso = new Date().toISOString();
+    if (Array.isArray(tx.refundRequests)) {
+      const matched = tx.refundRequests.find(
+        (r) => r.providerRefundId === refundId || (r.status === 'pending' && r.paymentId === refundPaymentId)
+      );
+      if (matched) {
+        matched.providerRefundId = refundId;
+        matched.status = 'failed';
+        matched.providerStatus = 'failed';
+        matched.failureReason = reason.slice(0, 240);
+        matched.updatedAtIso = nowIso;
+      }
+    }
+    if (tx.refundState !== 'full_refunded' && tx.refundState !== 'partial_pending_reconciliation') {
+      tx.reconciliationStatus = 'refund_failed';
+    }
+    tx.updatedAtIso = nowIso;
+    markPaymentDirty(tx);
+    logAudit({
+      actorId: 'webhook',
+      actorLabel: 'Razorpay Webhook',
+      actorRole: 'system',
+      action: 'payment_refund_failed',
+      targetSummary: `${tx.orderId} refund failed (${refundId}): ${reason.slice(0, 120)}`,
+      outcome: 'warning',
+    });
   } else {
     // Unsupported well-formed event types are acknowledged without mutating transactions or idempotency state.
     logAudit({
@@ -1684,4 +1759,581 @@ export function getVerifiedReceipt(caller: ServerUser, orderId: string) {
     };
   }
   return { ok: true as const, receipt: tx };
+}
+
+// ---- Stage 6.3.1 FIN-02: Admin Payment Reconciliation Ledger ----
+
+function computeReconciliationStatus(tx: PaymentTransaction): PaymentReconciliationStatus {
+  if (tx.refundState === 'full_refunded' || tx.status === 'refund_completed') {
+    return 'full_refund_reconciled';
+  }
+  if (tx.refundState === 'partial_pending_reconciliation') {
+    return 'partial_refund_pending';
+  }
+  if (Array.isArray(tx.refundRequests)) {
+    if (tx.refundRequests.some((r) => r.status === 'pending')) {
+      return 'partial_refund_pending';
+    }
+    if (tx.refundRequests.some((r) => r.status === 'failed')) {
+      return 'refund_failed';
+    }
+  }
+  if (tx.reconciliationStatus) {
+    return tx.reconciliationStatus;
+  }
+  if (tx.status === 'successful' || tx.status === 'verified') {
+    return 'reconciled';
+  }
+  return 'not_captured';
+}
+
+function getPendingReservedRefundPaise(tx: PaymentTransaction): number {
+  if (!Array.isArray(tx.refundRequests)) return 0;
+  return tx.refundRequests
+    .filter((r) => r.status === 'pending')
+    .reduce((sum, r) => sum + (Number.isFinite(r.amountPaise) ? Math.max(0, Math.round(r.amountPaise)) : 0), 0);
+}
+
+export function listAdminPaymentLedger(query: {
+  search?: string;
+  paymentStatus?: string;
+  refundStatus?: string;
+  limit?: number;
+  offset?: number;
+}) {
+  const searchTerm = (query.search || '').trim().toLowerCase();
+  const paymentStatusFilter = (query.paymentStatus || '').trim().toLowerCase();
+  const refundStatusFilter = (query.refundStatus || '').trim().toLowerCase();
+
+  const entries = Array.from(paymentTransactionsStore.values())
+    .sort((a, b) => {
+      const tb = Date.parse(b.updatedAtIso || b.createdAtIso || '') || 0;
+      const ta = Date.parse(a.updatedAtIso || a.createdAtIso || '') || 0;
+      if (tb !== ta) return tb - ta;
+      return b.orderId.localeCompare(a.orderId);
+    })
+    .map((tx) => {
+      const app = tx.applicationId ? applicationsStore.get(tx.applicationId) : undefined;
+      const owner = usersStore.get(tx.ownerId);
+      const isCaptured =
+        tx.status === 'successful' ||
+        tx.status === 'verified' ||
+        tx.status === 'refund_completed' ||
+        tx.status === 'refund_initiated' ||
+        getCumulativeRefundedPaise(tx) > 0;
+      const originalAmountPaise = Math.max(0, Math.round(tx.expectedAmountPaise || 0));
+      const capturedAmountPaise = isCaptured ? originalAmountPaise : 0;
+      const refundedAmountPaise = getCumulativeRefundedPaise(tx);
+      const pendingReservedPaise = getPendingReservedRefundPaise(tx);
+      const remainingRefundablePaise = isCaptured
+        ? Math.max(0, capturedAmountPaise - refundedAmountPaise - pendingReservedPaise)
+        : 0;
+      const refundStatus = tx.refundState || 'none';
+      const reconciliationStatus = computeReconciliationStatus(tx);
+
+      // Attach non-sensitive payment/refund audit events scoped to this orderId or applicationId
+      const auditHistory = auditLogStore
+        .filter((ev) => {
+          const summary = ev.targetSummary || '';
+          return (
+            summary.includes(tx.orderId) ||
+            (Boolean(tx.paymentId) && summary.includes(tx.paymentId!)) ||
+            (Boolean(tx.applicationId) && summary.includes(tx.applicationId!))
+          );
+        })
+        .slice(-25)
+        .map((ev) => ({
+          id: ev.id,
+          action: ev.action,
+          actorLabel: ev.actorLabel,
+          actorRole: ev.actorRole,
+          outcome: ev.outcome,
+          summary: ev.targetSummary,
+          timestamp: ev.timestamp,
+          createdAtIso: ev.createdAtIso,
+        }));
+
+      return {
+        id: tx.id,
+        orderId: tx.orderId,
+        paymentId: tx.paymentId || null,
+        applicationId: tx.applicationId || null,
+        receipt: tx.receipt,
+        mode: tx.mode,
+        currency: tx.currency,
+        serviceTitle: tx.serviceTitle,
+        paymentStatus: tx.status,
+        paymentVerificationSource: app?.paymentVerificationSource || (isCaptured ? 'gateway' : null),
+        refundStatus,
+        reconciliationStatus,
+        originalAmountPaise,
+        capturedAmountPaise,
+        refundedAmountPaise,
+        pendingReservedRefundPaise: pendingReservedPaise,
+        remainingRefundablePaise,
+        originalAmount: Math.round(originalAmountPaise / 100),
+        capturedAmount: Math.round(capturedAmountPaise / 100),
+        refundedAmount: Math.round(refundedAmountPaise / 100),
+        remainingRefundableAmount: Math.round(remainingRefundablePaise / 100),
+        govtFee: tx.govtFee,
+        serviceFee: tx.serviceFee,
+        gstAmount: tx.gstAmount,
+        customer: {
+          id: tx.ownerId,
+          fullName: owner?.fullName || app?.applicantName || 'Unknown',
+          email: owner?.email || app?.email || '',
+        },
+        application: app
+          ? {
+              id: app.id,
+              status: app.status,
+              paymentStatus: app.paymentStatus,
+              payoutStatus: app.payoutStatus,
+              assignedTo: app.assignedTo,
+            }
+          : null,
+        refundEvents: Array.isArray(tx.refundEvents) ? tx.refundEvents : [],
+        refundRequests: Array.isArray(tx.refundRequests) ? tx.refundRequests : [],
+        auditHistory,
+        createdAtIso: tx.createdAtIso,
+        updatedAtIso: tx.updatedAtIso,
+        verifiedAtIso: tx.verifiedAtIso || null,
+      };
+    })
+    .filter((entry) => {
+      if (paymentStatusFilter && paymentStatusFilter !== 'all') {
+        if (entry.paymentStatus.toLowerCase() !== paymentStatusFilter) return false;
+      }
+      if (refundStatusFilter && refundStatusFilter !== 'all') {
+        if (entry.refundStatus.toLowerCase() !== refundStatusFilter) return false;
+      }
+      if (searchTerm) {
+        const hay = [
+          entry.applicationId || '',
+          entry.orderId || '',
+          entry.paymentId || '',
+          entry.receipt || '',
+          entry.customer.fullName || '',
+          entry.customer.email || '',
+          entry.serviceTitle || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(searchTerm)) return false;
+      }
+      return true;
+    });
+
+  // Also include summary counts reconciled across the filtered ledger
+  const summary = {
+    totalTransactions: entries.length,
+    grossCapturedAmountPaise: entries.reduce((s, e) => s + e.capturedAmountPaise, 0),
+    refundedAmountPaise: entries.reduce((s, e) => s + e.refundedAmountPaise, 0),
+    netRealizedAmountPaise: entries.reduce(
+      (s, e) => s + Math.max(0, e.capturedAmountPaise - e.refundedAmountPaise),
+      0
+    ),
+    pendingReconciliationAmountPaise: entries
+      .filter((e) => e.reconciliationStatus === 'partial_refund_pending')
+      .reduce((s, e) => s + Math.max(0, e.capturedAmountPaise - e.refundedAmountPaise), 0),
+  };
+
+  const page = paginateRecords(entries, {
+    limit: query.limit ?? 50,
+    offset: query.offset ?? 0,
+  });
+
+  return {
+    payments: page.items,
+    summary,
+    pagination: {
+      total: page.total,
+      limit: Math.min(200, Math.max(1, Math.floor(query.limit ?? 50))),
+      offset: Math.max(0, Math.floor(query.offset ?? 0)),
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+    },
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  };
+}
+
+// ---- Stage 6.3.1 FIN-03: Admin-Initiated Razorpay TEST-Mode Refund Workflow ----
+
+export interface RazorpayRefundTransportRequest {
+  paymentId: string;
+  amountPaise: number;
+  idempotencyKey: string;
+  notes: Record<string, string>;
+}
+
+export interface RazorpayRefundTransportResponse {
+  ok: boolean;
+  status: number;
+  providerRefundId?: string;
+  providerStatus?: 'processed' | 'pending' | 'failed';
+  error?: string;
+}
+
+export type RazorpayRefundTransportFn = (
+  req: RazorpayRefundTransportRequest
+) => Promise<RazorpayRefundTransportResponse>;
+
+let testRefundTransport: RazorpayRefundTransportFn | null = null;
+
+/** Strictly for automated tests under NODE_ENV=test or AVELON_TEST_MODE=1. Never active in production. */
+export function setRazorpayRefundTransportForTest(fn: RazorpayRefundTransportFn | null): void {
+  if (process.env.NODE_ENV !== 'test' && process.env.AVELON_TEST_MODE !== '1') {
+    throw new Error('Test refund transport hook is disabled outside test mode.');
+  }
+  testRefundTransport = fn;
+}
+
+const refundingOrders = new Set<string>();
+
+export async function initiateAdminRazorpayRefund(
+  admin: ServerUser,
+  orderIdRaw: string,
+  input: {
+    amountPaise?: number;
+    amountInr?: number;
+    reason?: string;
+    idempotencyKey?: string;
+  }
+) {
+  const orderId = orderIdRaw.trim();
+  if (!orderId) {
+    return { ok: false as const, status: 400, error: 'Order ID is required.' };
+  }
+  const tx = paymentTransactionsStore.get(orderId);
+  if (!tx) {
+    return { ok: false as const, status: 404, error: 'Payment transaction not found.' };
+  }
+  if (tx.mode === 'live') {
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Live-mode Razorpay refunds are disabled in this build. Only TEST-mode refunds are permitted.',
+    };
+  }
+  const cfg = getRazorpayConfig();
+  if (cfg.isLiveKey) {
+    return {
+      ok: false as const,
+      status: 403,
+      error: 'Live Razorpay keys are blocked for refunds in Stage 6.3.1.',
+    };
+  }
+  const usingTestTransport =
+    Boolean(testRefundTransport) &&
+    (process.env.NODE_ENV === 'test' || process.env.AVELON_TEST_MODE === '1');
+  if (!usingTestTransport && !cfg.configured) {
+    return {
+      ok: false as const,
+      status: 503,
+      error: 'Razorpay TEST-mode credentials are not configured on the server. Refund cannot be initiated.',
+    };
+  }
+
+  const eligible =
+    tx.status === 'successful' ||
+    tx.status === 'verified' ||
+    tx.status === 'refund_initiated';
+  if (!eligible || tx.refundState === 'full_refunded') {
+    return {
+      ok: false as const,
+      status: 409,
+      error: 'This payment is not eligible for refund (must be captured and not fully refunded).',
+    };
+  }
+  if (!tx.paymentId) {
+    return {
+      ok: false as const,
+      status: 409,
+      error: 'No captured Razorpay payment ID is bound to this order.',
+    };
+  }
+
+  // Verify linked application ownership integrity if linked
+  const boundApp = tx.applicationId ? applicationsStore.get(tx.applicationId) : undefined;
+  if (tx.applicationId && boundApp && boundApp.ownerId !== tx.ownerId) {
+    return {
+      ok: false as const,
+      status: 409,
+      error: 'Payment owner does not match the linked application owner.',
+    };
+  }
+
+  const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 240) : '';
+  if (reason.length < 4) {
+    return { ok: false as const, status: 400, error: 'A refund reason (at least 4 characters) is required.' };
+  }
+  const idempotencyKey =
+    typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim().slice(0, 120) : '';
+  if (idempotencyKey.length < 6) {
+    return {
+      ok: false as const,
+      status: 400,
+      error: 'A unique idempotencyKey (at least 6 characters) is required to prevent duplicate refunds.',
+    };
+  }
+
+  if (!Array.isArray(tx.refundRequests)) tx.refundRequests = [];
+  const existingReq = tx.refundRequests.find((r) => r.idempotencyKey === idempotencyKey);
+  if (existingReq) {
+    return {
+      ok: true as const,
+      duplicate: true,
+      refundRequest: existingReq,
+      transaction: tx,
+    };
+  }
+
+  const alreadyRefundedPaise = getCumulativeRefundedPaise(tx);
+  const pendingReservedPaise = getPendingReservedRefundPaise(tx);
+  const remainingPaise = Math.max(0, tx.expectedAmountPaise - alreadyRefundedPaise - pendingReservedPaise);
+
+  let amountPaise: number;
+  if (typeof input.amountPaise === 'number' && Number.isFinite(input.amountPaise)) {
+    amountPaise = Math.round(input.amountPaise);
+    if (!Number.isInteger(input.amountPaise)) {
+      return { ok: false as const, status: 400, error: 'amountPaise must be an integer.' };
+    }
+  } else if (typeof input.amountInr === 'number' && Number.isFinite(input.amountInr)) {
+    amountPaise = Math.round(input.amountInr * 100);
+  } else {
+    return { ok: false as const, status: 400, error: 'Specify amountPaise or amountInr for refund.' };
+  }
+
+  if (amountPaise <= 0) {
+    return { ok: false as const, status: 400, error: 'Refund amount must be greater than zero.' };
+  }
+  if (amountPaise > remainingPaise) {
+    return {
+      ok: false as const,
+      status: 409,
+      error: `Requested refund (${amountPaise} paise) exceeds remaining refundable amount (${remainingPaise} paise).`,
+    };
+  }
+
+  if (refundingOrders.has(orderId)) {
+    return {
+      ok: false as const,
+      status: 409,
+      error: 'Another refund request is currently in progress for this order. Please retry shortly.',
+    };
+  }
+
+  refundingOrders.add(orderId);
+  try {
+    const nowIso = new Date().toISOString();
+    const isFullTarget = alreadyRefundedPaise + amountPaise === tx.expectedAmountPaise;
+    const reqRecord: RefundRequestRecord = {
+      id: `RREQ-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      idempotencyKey,
+      orderId: tx.orderId,
+      paymentId: tx.paymentId,
+      amountPaise,
+      currency: SUPPORTED_PAYMENT_CURRENCY,
+      kind: isFullTarget ? 'full' : 'partial',
+      status: 'pending',
+      reason,
+      requestedById: admin.id,
+      requestedByLabel: admin.fullName,
+      requestedAtIso: nowIso,
+      updatedAtIso: nowIso,
+    };
+
+    // Persist pending intent before calling Razorpay provider API
+    tx.refundRequests.push(reqRecord);
+    tx.reconciliationStatus = 'partial_refund_pending';
+    tx.updatedAtIso = nowIso;
+    markPaymentDirty(tx);
+    logAudit({
+      actorId: admin.id,
+      actorLabel: admin.fullName,
+      actorRole: 'admin',
+      action: 'payment_refund_requested',
+      targetSummary: `${tx.orderId} (${tx.paymentId}) refund requested: ${amountPaise} paise (${reqRecord.kind}) · ${reason}`,
+      outcome: 'success',
+    });
+    await flushOperationalStateAsync();
+
+    let providerResult: RazorpayRefundTransportResponse;
+    if (usingTestTransport && testRefundTransport) {
+      providerResult = await testRefundTransport({
+        paymentId: tx.paymentId,
+        amountPaise,
+        idempotencyKey,
+        notes: { orderId: tx.orderId, reason, requestedBy: admin.id },
+      });
+    } else {
+      const authHeader = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
+      try {
+        const resp = await fetch(
+          `https://api.razorpay.com/v1/payments/${encodeURIComponent(tx.paymentId)}/refund`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${authHeader}`,
+              'Content-Type': 'application/json',
+              'X-Payout-Idempotency': idempotencyKey,
+            },
+            body: JSON.stringify({
+              amount: amountPaise,
+              notes: { orderId: tx.orderId, reason, requestedBy: admin.id },
+              receipt: reqRecord.id,
+            }),
+          }
+        );
+        const body = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!resp.ok) {
+          const errObj = body.error as { description?: string } | undefined;
+          providerResult = {
+            ok: false,
+            status: resp.status,
+            error: errObj?.description || `Razorpay refund request failed (HTTP ${resp.status}).`,
+          };
+        } else {
+          const rawStatus = typeof body.status === 'string' ? body.status.toLowerCase() : 'pending';
+          providerResult = {
+            ok: true,
+            status: resp.status,
+            providerRefundId: typeof body.id === 'string' ? body.id : undefined,
+            providerStatus:
+              rawStatus === 'processed'
+                ? 'processed'
+                : rawStatus === 'failed'
+                  ? 'failed'
+                  : 'pending',
+          };
+        }
+      } catch (err) {
+        providerResult = {
+          ok: false,
+          status: 502,
+          error: err instanceof Error ? err.message : 'Unable to reach Razorpay TEST API.',
+        };
+      }
+    }
+
+    const doneIso = new Date().toISOString();
+    reqRecord.updatedAtIso = doneIso;
+
+    if (!providerResult.ok || providerResult.providerStatus === 'failed') {
+      reqRecord.status = 'failed';
+      reqRecord.providerStatus = 'failed';
+      if (providerResult.providerRefundId) {
+        reqRecord.providerRefundId = providerResult.providerRefundId;
+      }
+      reqRecord.failureReason = (providerResult.error || 'Provider rejected refund.').slice(0, 240);
+      if (tx.refundState !== 'partial_pending_reconciliation') {
+        tx.reconciliationStatus = 'refund_failed';
+      }
+      tx.updatedAtIso = doneIso;
+      markPaymentDirty(tx);
+      logAudit({
+        actorId: admin.id,
+        actorLabel: admin.fullName,
+        actorRole: 'admin',
+        action: 'payment_refund_failed',
+        targetSummary: `${tx.orderId} refund ${reqRecord.id} failed: ${reqRecord.failureReason}`,
+        outcome: 'warning',
+      });
+      await flushOperationalStateAsync();
+      return {
+        ok: false as const,
+        status: providerResult.status >= 400 && providerResult.status < 600 ? providerResult.status : 502,
+        error: reqRecord.failureReason,
+        refundRequest: reqRecord,
+      };
+    }
+
+    if (providerResult.providerRefundId) {
+      reqRecord.providerRefundId = providerResult.providerRefundId;
+    }
+
+    if (providerResult.providerStatus === 'processed' && providerResult.providerRefundId) {
+      reqRecord.status = 'processed';
+      reqRecord.providerStatus = 'processed';
+      const existingEvents = Array.isArray(tx.refundEvents) ? tx.refundEvents : [];
+      if (!existingEvents.some((e) => e.refundId === providerResult.providerRefundId)) {
+        const newTotal = alreadyRefundedPaise + amountPaise;
+        const isNowFull = newTotal >= tx.expectedAmountPaise;
+        tx.refundEvents = [
+          ...existingEvents,
+          {
+            refundId: providerResult.providerRefundId,
+            paymentId: tx.paymentId,
+            amountPaise,
+            currency: SUPPORTED_PAYMENT_CURRENCY,
+            recordedAtIso: doneIso,
+            kind: isNowFull ? 'full' : 'partial',
+          },
+        ];
+        tx.refundId = providerResult.providerRefundId;
+        tx.refundedTotalPaise = newTotal;
+        tx.refundAmountPaise = newTotal;
+        tx.refundState = isNowFull ? 'full_refunded' : 'partial_pending_reconciliation';
+        tx.reconciliationStatus = isNowFull ? 'full_refund_reconciled' : 'partial_refund_pending';
+        if (isNowFull) {
+          tx.status = 'refund_completed';
+        }
+        if (boundApp) {
+          boundApp.updatedAt = displayDate();
+          if (isNowFull) {
+            boundApp.paymentStatus = 'refund_completed';
+            if (boundApp.payoutStatus !== 'settled') boundApp.payoutStatus = 'not_applicable';
+          } else if (boundApp.payoutStatus !== 'settled') {
+            boundApp.payoutStatus = 'on_hold';
+          }
+          boundApp.publicTimeline.push({
+            id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+            authorRole: 'admin',
+            authorLabel: admin.fullName,
+            statusTag: boundApp.status,
+            message: isNowFull
+              ? `Full refund processed (${providerResult.providerRefundId}) for ₹${Math.round(newTotal / 100)}.`
+              : `Partial refund processed (${providerResult.providerRefundId}) for ₹${Math.round(amountPaise / 100)}.`,
+            timestamp: shortTimestamp(),
+          });
+          markApplicationDirty(boundApp);
+        }
+      }
+      logAudit({
+        actorId: admin.id,
+        actorLabel: admin.fullName,
+        actorRole: 'admin',
+        action: tx.refundState === 'full_refunded' ? 'payment_refund_completed' : 'payment_refund_initiated',
+        targetSummary: `${tx.orderId} refund processed (${providerResult.providerRefundId}, ${amountPaise} paise)`,
+        outcome: 'success',
+      });
+    } else {
+      // Provider accepted request as pending/delayed; await refund.processed webhook
+      reqRecord.status = 'pending';
+      reqRecord.providerStatus = 'pending';
+      tx.reconciliationStatus = 'partial_refund_pending';
+      logAudit({
+        actorId: admin.id,
+        actorLabel: admin.fullName,
+        actorRole: 'admin',
+        action: 'payment_refund_initiated',
+        targetSummary: `${tx.orderId} refund pending provider settlement (${reqRecord.providerRefundId || reqRecord.id})`,
+        outcome: 'warning',
+      });
+    }
+
+    tx.updatedAtIso = doneIso;
+    markPaymentDirty(tx);
+    await flushOperationalStateAsync();
+    return {
+      ok: true as const,
+      duplicate: false,
+      refundRequest: reqRecord,
+      transaction: tx,
+    };
+  } finally {
+    refundingOrders.delete(orderId);
+  }
 }

@@ -122,15 +122,41 @@ export function handleAdminListPartners(_req: AuthedRequest, res: Response) {
   return res.json({ partners });
 }
 
+const ALLOWED_PARTNER_DECISIONS = new Set([
+  'approve',
+  'reject',
+  'activate',
+  'suspend',
+  'reactivate',
+]);
+
 export async function handleAdminPartnerDecision(req: AuthedRequest, res: Response) {
-  const rawDecision = req.body?.decision;
-  if (rawDecision !== 'approve' && rawDecision !== 'reject') {
-    return res.status(400).json({ error: 'Decision must be either "approve" or "reject".' });
+  const rawDecision = typeof req.body?.decision === 'string' ? req.body.decision.trim().toLowerCase() : '';
+  if (!ALLOWED_PARTNER_DECISIONS.has(rawDecision)) {
+    return res.status(400).json({
+      error: 'Decision must be one of: "approve", "reject", "activate", "suspend", or "reactivate".',
+    });
   }
-  const result = decidePartnerApplicant(req.user!, String(req.params.userId || ''), rawDecision);
+  const reassignTo =
+    req.body?.reassignTo === 'Unassigned' || req.body?.reassignTo === 'Internal Ops'
+      ? req.body.reassignTo
+      : undefined;
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+  const result = decidePartnerApplicant(
+    req.user!,
+    String(req.params.userId || ''),
+    rawDecision as 'approve' | 'reject' | 'activate' | 'suspend' | 'reactivate',
+    { reason, reassignTo }
+  );
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   await flushOperationalStateAsync();
-  return res.json({ partner: result.partner });
+  return res.json({
+    partner: result.partner,
+    openAssignmentIds: result.openAssignmentIds,
+    reassignedAppIds: result.reassignedAppIds,
+    revokedSessionsCount: result.revokedSessionsCount,
+    ...(result.assignmentPolicy ? { assignmentPolicy: result.assignmentPolicy } : {}),
+  });
 }
 
 export function handleAdminAnalytics(_req: AuthedRequest, res: Response) {
@@ -273,20 +299,47 @@ export async function handleSettlePayout(req: AuthedRequest, res: Response) {
 }
 
 export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
-  const rows = Array.from(applicationsStore.values())
+  const statusFilter =
+    typeof req.query.payoutStatus === 'string' ? req.query.payoutStatus.trim().toLowerCase() : '';
+  const searchTerm =
+    typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+  const allRows = Array.from(applicationsStore.values())
     .filter((a) =>
       req.user!.role === 'admin'
         ? Boolean(a.assignedPartnerUserId)
         : a.assignedPartnerUserId === req.user!.id
     )
-    .map((a) => buildPayoutRow(a, runtimeState.commissionRatePercent));
-  const settledAmount = rows
+    .sort((a, b) => {
+      if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs;
+      return b.id.localeCompare(a.id);
+    })
+    .map((a) => buildPayoutRow(a, runtimeState.commissionRatePercent))
+    .filter((r) => {
+      if (statusFilter && statusFilter !== 'all' && r.payoutStatus.toLowerCase() !== statusFilter) {
+        return false;
+      }
+      if (searchTerm) {
+        const hay = `${r.appId} ${r.serviceTitle} ${r.assignedTo}`.toLowerCase();
+        if (!hay.includes(searchTerm)) return false;
+      }
+      return true;
+    });
+
+  const settledAmount = allRows
     .filter((r) => r.payoutStatus === 'settled')
     .reduce((sum, r) => sum + r.partnerShare, 0);
-  const pendingAmount = rows
+  const pendingAmount = allRows
     .filter((r) => r.payoutStatus === 'pending' || r.payoutStatus === 'on_hold')
     .reduce((sum, r) => sum + r.partnerShare, 0);
   const totalEarned = settledAmount + pendingAmount;
+
+  const rawLimit = Number(req.query.limit ?? 50);
+  const rawOffset = Number(req.query.offset ?? 0);
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+  const page = paginateRecords(allRows, { limit, offset });
+
   return res.json({
     commissionRatePercent: runtimeState.commissionRatePercent,
     totalEarned,
@@ -294,7 +347,17 @@ export function handlePartnerPayouts(req: AuthedRequest, res: Response) {
     pendingAmount,
     settledTotal: settledAmount,
     pendingTotal: pendingAmount,
-    rows,
+    rows: page.items,
+    pagination: {
+      total: page.total,
+      limit,
+      offset,
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+    },
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
   });
 }
 
@@ -461,19 +524,56 @@ export async function handleCreateTicket(req: AuthedRequest, res: Response) {
   return res.status(201).json({ ticket: sanitizeTicketForCustomer(ticket) });
 }
 
-export function handleAdminListTickets(_req: AuthedRequest, res: Response) {
-  const tickets = Array.from(ticketsStore.values()).sort(
-    (a, b) => getRecordTimestampMs(b) - getRecordTimestampMs(a)
-  );
+export function handleAdminListTickets(req: AuthedRequest, res: Response) {
+  const allTickets = Array.from(ticketsStore.values()).sort((a, b) => {
+    const tb = getRecordTimestampMs(b);
+    const ta = getRecordTimestampMs(a);
+    if (tb !== ta) return tb - ta;
+    return b.id.localeCompare(a.id);
+  });
   const counts = {
-    open: tickets.filter((t) => t.status === 'Open').length,
-    inProgress: tickets.filter((t) => t.status === 'In Progress').length,
-    waitingForCustomer: tickets.filter((t) => t.status === 'Waiting for Customer').length,
-    resolved: tickets.filter((t) => t.status === 'Resolved').length,
-    closed: tickets.filter((t) => t.status === 'Closed').length,
-    total: tickets.length,
+    open: allTickets.filter((t) => t.status === 'Open').length,
+    inProgress: allTickets.filter((t) => t.status === 'In Progress').length,
+    waitingForCustomer: allTickets.filter((t) => t.status === 'Waiting for Customer').length,
+    resolved: allTickets.filter((t) => t.status === 'Resolved').length,
+    closed: allTickets.filter((t) => t.status === 'Closed').length,
+    total: allTickets.length,
   };
-  return res.json({ tickets, counts });
+  const statusFilter =
+    typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+  const searchTerm =
+    typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const filtered = allTickets.filter((t) => {
+    if (statusFilter && statusFilter !== 'all' && t.status.toLowerCase() !== statusFilter) {
+      return false;
+    }
+    if (searchTerm) {
+      const hay = `${t.id} ${t.subject} ${t.ownerName} ${t.ownerEmail} ${t.relatedAppId || ''}`.toLowerCase();
+      if (!hay.includes(searchTerm)) return false;
+    }
+    return true;
+  });
+
+  const rawLimit = Number(req.query.limit ?? 50);
+  const rawOffset = Number(req.query.offset ?? 0);
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
+  const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+  const page = paginateRecords(filtered, { limit, offset });
+
+  return res.json({
+    tickets: page.items,
+    counts,
+    pagination: {
+      total: page.total,
+      limit,
+      offset,
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+    },
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  });
 }
 
 export async function handleAdminUpdateTicketStatus(req: AuthedRequest, res: Response) {

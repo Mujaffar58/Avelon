@@ -8,6 +8,7 @@ import {
   canUpdateApplicationStatus,
   isPartnerAssignedToApplication,
 } from '../middleware/authorization.js';
+import { paginateRecords } from '../repositories/persistence.js';
 import {
   applicationsStore,
   flushOperationalStateAsync,
@@ -91,6 +92,15 @@ export async function handleSyncApplications(req: AuthedRequest, res: Response) 
   return res.json({ ok: true, synced: result.synced, syncedCount: result.synced, applications: mine });
 }
 
+function parsePaginationQuery(req: AuthedRequest): { limit: number; offset: number } {
+  const rawLimit = Number(req.query.limit ?? 50);
+  const rawOffset = Number(req.query.offset ?? 0);
+  return {
+    limit: Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50,
+    offset: Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0,
+  };
+}
+
 export async function handleMyApplications(req: AuthedRequest, res: Response) {
   const caller = getActiveCaller(req);
   if (!caller) {
@@ -98,9 +108,26 @@ export async function handleMyApplications(req: AuthedRequest, res: Response) {
   }
   const mine = Array.from(applicationsStore.values())
     .filter((a) => a.ownerId === caller.id)
-    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .sort((a, b) => {
+      if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs;
+      return b.id.localeCompare(a.id);
+    })
     .map(sanitizeForCustomer);
-  return res.json({ applications: mine });
+  const { limit, offset } = parsePaginationQuery(req);
+  const page = paginateRecords(mine, { limit, offset });
+  return res.json({
+    applications: page.items,
+    pagination: {
+      total: page.total,
+      limit,
+      offset,
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+    },
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  });
 }
 
 export async function handleResubmitDocument(req: AuthedRequest, res: Response) {
@@ -198,10 +225,41 @@ export async function handleResubmitDocument(req: AuthedRequest, res: Response) 
   return res.json({ application: sanitizeForCustomer(app) });
 }
 
-export function handleAdminListApplications(_req: AuthedRequest, res: Response) {
+export function handleAdminListApplications(req: AuthedRequest, res: Response) {
+  const statusFilter =
+    typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+  const searchTerm =
+    typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const paymentStatusFilter =
+    typeof req.query.paymentStatus === 'string' ? req.query.paymentStatus.trim().toLowerCase() : '';
+
   const all = Array.from(applicationsStore.values())
-    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .sort((a, b) => {
+      if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs;
+      return b.id.localeCompare(a.id);
+    })
+    .filter((a) => {
+      if (statusFilter && statusFilter !== 'all' && a.status.toLowerCase() !== statusFilter) {
+        return false;
+      }
+      if (
+        paymentStatusFilter &&
+        paymentStatusFilter !== 'all' &&
+        a.paymentStatus.toLowerCase() !== paymentStatusFilter
+      ) {
+        return false;
+      }
+      if (searchTerm) {
+        const hay = `${a.id} ${a.applicantName} ${a.email} ${a.serviceTitle} ${a.assignedTo}`.toLowerCase();
+        if (!hay.includes(searchTerm)) return false;
+      }
+      return true;
+    })
     .map(sanitizeForTeam);
+
+  const { limit, offset } = parsePaginationQuery(req);
+  const page = paginateRecords(all, { limit, offset });
+
   // Only return active, approved partner accounts for operational assignment
   const approvedPartners = Array.from(usersStore.values())
     .filter(
@@ -218,9 +276,19 @@ export function handleAdminListApplications(_req: AuthedRequest, res: Response) 
       city: u.partnerDetails?.city || 'India',
     }));
   return res.json({
-    applications: all,
+    applications: page.items,
     approvedPartners,
     deletedIds: getDeletedApplicationIds(),
+    pagination: {
+      total: page.total,
+      limit,
+      offset,
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+    },
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
   });
 }
 
@@ -368,6 +436,8 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
         error: 'Verified payments cannot be marked failed via manual rejection.',
       });
     }
+    const rejectReason =
+      typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
     app.paymentStatus = 'failed';
     app.updatedAt = displayDate();
     app.publicTimeline.push({
@@ -375,7 +445,9 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
       authorRole: 'admin',
       authorLabel: req.user!.fullName,
       statusTag: app.status,
-      message: 'Payment reference could not be verified. Please contact support.',
+      message: rejectReason
+        ? `Payment reference could not be verified: ${rejectReason}`
+        : 'Payment reference could not be verified. Please contact support.',
       timestamp: shortTimestamp(),
     });
     markApplicationDirty(app);
@@ -384,7 +456,7 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
       actorLabel: req.user!.fullName,
       actorRole: 'admin',
       action: 'payment_failed',
-      targetSummary: `${app.id} manual payment rejected`,
+      targetSummary: `${app.id} manual payment rejected${rejectReason ? ` · ${rejectReason}` : ''}`,
       outcome: 'warning',
     });
     await flushOperationalStateAsync();
@@ -398,14 +470,85 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
       error: 'Razorpay-bound orders cannot be manually verified. Reconcile via Razorpay signature verification or webhook.',
     });
   }
+
+  // Stage 6.3.1 OPS-01: Enforce auditable UTR/reference number + verification reason + duplicate reference prevention
+  const rawRef =
+    typeof req.body?.referenceNumber === 'string'
+      ? req.body.referenceNumber.trim()
+      : typeof req.body?.utrNumber === 'string'
+        ? req.body.utrNumber.trim()
+        : '';
+  const referenceNormalized = rawRef.toUpperCase().replace(/\s+/g, '');
+  if (referenceNormalized.length < 6 || referenceNormalized.length > 64 || !/^[A-Z0-9/_-]+$/.test(referenceNormalized)) {
+    return res.status(400).json({
+      error: 'A valid bank/UPI UTR or payment reference number (6–64 alphanumeric characters) is required for manual verification.',
+    });
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
+  if (reason.length < 4) {
+    return res.status(400).json({
+      error: 'A brief verification reason (at least 4 characters) is required.',
+    });
+  }
+  const evidenceNote =
+    typeof req.body?.evidenceNote === 'string'
+      ? req.body.evidenceNote.trim().slice(0, 400) || undefined
+      : undefined;
+  const evidenceVaultFileId =
+    typeof req.body?.evidenceVaultFileId === 'string'
+      ? req.body.evidenceVaultFileId.trim().slice(0, 80) || undefined
+      : undefined;
+  if (evidenceVaultFileId && !vaultMetaStore.has(evidenceVaultFileId)) {
+    return res.status(404).json({
+      error: 'Referenced evidence vault file was not found.',
+    });
+  }
+
+  // Prevent duplicate reuse of the same normalized UTR/reference across different applications
+  for (const otherApp of applicationsStore.values()) {
+    if (otherApp.id === app.id) continue;
+    const otherRef = otherApp.manualPaymentVerification?.referenceNormalized;
+    if (otherRef && otherRef === referenceNormalized) {
+      logAudit({
+        actorId: req.user!.id,
+        actorLabel: req.user!.fullName,
+        actorRole: 'admin',
+        action: 'manual_payment_duplicate_ref_blocked',
+        targetSummary: `${app.id} blocked duplicate manual ref already used on ${otherApp.id}`,
+        outcome: 'blocked',
+      });
+      await flushOperationalStateAsync();
+      return res.status(409).json({
+        error: `This payment reference (${rawRef}) has already been used to verify application ${otherApp.id}.`,
+      });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
   app.paymentStatus = 'verified';
+  app.paymentVerificationSource = 'manual';
+  app.upiRefMasked =
+    referenceNormalized.length > 4
+      ? `••••${referenceNormalized.slice(-4)}`
+      : referenceNormalized;
+  app.manualPaymentVerification = {
+    method: 'manual',
+    referenceNumber: rawRef.slice(0, 64),
+    referenceNormalized,
+    ...(evidenceNote ? { evidenceNote } : {}),
+    ...(evidenceVaultFileId ? { evidenceVaultFileId } : {}),
+    reason,
+    verifiedById: req.user!.id,
+    verifiedByLabel: req.user!.fullName,
+    verifiedAtIso: nowIso,
+  };
   app.updatedAt = displayDate();
   app.publicTimeline.push({
     id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
     authorRole: 'admin',
     authorLabel: req.user!.fullName,
     statusTag: app.status,
-    message: 'Payment reference manually verified by administrator.',
+    message: `Payment manually verified by administrator (ref ${app.upiRefMasked}).`,
     timestamp: shortTimestamp(),
   });
   markApplicationDirty(app);
@@ -421,7 +564,7 @@ export async function handleAdminVerifyManualPayment(req: AuthedRequest, res: Re
     actorLabel: req.user!.fullName,
     actorRole: 'admin',
     action: 'payment_verified',
-    targetSummary: `${app.id} manually verified`,
+    targetSummary: `${app.id} manually verified (ref ${app.upiRefMasked}) · ${reason}`,
     outcome: 'success',
   });
   await flushOperationalStateAsync();
@@ -610,11 +753,45 @@ export function createInternalNoteHandler(roleScope: 'admin' | 'partner') {
 }
 
 export function handlePartnerListApplications(req: AuthedRequest, res: Response) {
+  const statusFilter =
+    typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+  const searchTerm =
+    typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
   const assigned = Array.from(applicationsStore.values())
     .filter((a) => isPartnerAssignedToApplication(req.user!, a))
-    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .sort((a, b) => {
+      if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs;
+      return b.id.localeCompare(a.id);
+    })
+    .filter((a) => {
+      if (statusFilter && statusFilter !== 'all' && a.status.toLowerCase() !== statusFilter) {
+        return false;
+      }
+      if (searchTerm) {
+        const hay = `${a.id} ${a.applicantName} ${a.serviceTitle}`.toLowerCase();
+        if (!hay.includes(searchTerm)) return false;
+      }
+      return true;
+    })
     .map(sanitizeForTeam);
-  return res.json({ applications: assigned });
+
+  const { limit, offset } = parsePaginationQuery(req);
+  const page = paginateRecords(assigned, { limit, offset });
+
+  return res.json({
+    applications: page.items,
+    pagination: {
+      total: page.total,
+      limit,
+      offset,
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
+    },
+    total: page.total,
+    hasMore: page.hasMore,
+    nextOffset: page.nextOffset,
+  });
 }
 
 export function handleGetMessages(req: AuthedRequest, res: Response) {

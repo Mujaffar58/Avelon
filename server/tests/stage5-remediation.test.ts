@@ -370,7 +370,11 @@ async function run() {
       const ok = await apiFetch(baseUrl, `/api/admin/applications/${appId1}/verify-payment`, {
         method: 'POST',
         token: admin.token,
-        body: { decision: 'verify' },
+        body: {
+          decision: 'verify',
+          referenceNumber: 'UTR5001STAGE501',
+          reason: 'Verified against test bank statement',
+        },
       });
       assert.equal(ok.status, 200, ok.text);
       assert.equal((ok.json.application as { paymentStatus: string }).paymentStatus, 'verified');

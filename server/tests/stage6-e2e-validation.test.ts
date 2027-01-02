@@ -301,9 +301,9 @@ async function run() {
         lastStatus = res.status;
       }
       assert.ok(lastStatus === 423 || lastStatus === 429 || lastStatus === 401, `Unexpected status ${lastStatus}`);
-      // Ensure original session still works via /me
+      // Stage 6.3.1 SEC-01: Locked accounts are blocked consistently (403) across both opaque sessions and Firebase tokens
       const me = await apiFetch(baseUrl, '/api/auth/me', { token: temp.token });
-      assert.equal(me.status, 200);
+      assert.equal(me.status, 403);
     });
 
     await test('AUTH', 'MPIN setup, verify, and wrong MPIN tracking', async () => {
@@ -645,7 +645,15 @@ async function run() {
       const ok = await apiFetch(
         baseUrl,
         `/api/admin/applications/${encodeURIComponent(manualAppId)}/verify-payment`,
-        { method: 'POST', token: admin.token, body: { decision: 'verify' } }
+        {
+          method: 'POST',
+          token: admin.token,
+          body: {
+            decision: 'verify',
+            referenceNumber: 'UTR6001STAGE601',
+            reason: 'Verified against test bank statement',
+          },
+        }
       );
       assert.equal(ok.status, 200);
       assert.equal(ok.json.application.paymentStatus, 'verified');

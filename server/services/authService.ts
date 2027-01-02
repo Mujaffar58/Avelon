@@ -20,6 +20,7 @@ import {
   getUserAuthSecurityVersion,
   isUserDeletionRestricted,
   logAudit,
+  markApplicationDirty,
   markPasswordResetTokenDirty,
   markRuntimeStateDirty,
   markSessionDirty,
@@ -33,6 +34,7 @@ import {
   usersByEmailStore,
   usersStore,
 } from '../repositories/store.js';
+import { TERMINAL_APPLICATION_STATUSES } from '../middleware/authorization.js';
 import {
   runFirestoreTransaction,
   withLocalJournalTransaction,
@@ -58,7 +60,7 @@ import {
   sha256Hex,
   verifySecret,
 } from '../utils/crypto.js';
-import { formatTimeAgo } from '../utils/formatting.js';
+import { displayDate, formatTimeAgo, shortTimestamp } from '../utils/formatting.js';
 import { isValidEmail } from '../validators/index.js';
 
 function flushIfLocalJournal(): void {
@@ -1036,41 +1038,214 @@ export function exportUserPrivacyData(user: ServerUser) {
   };
 }
 
+export type PartnerLifecycleDecision =
+  | 'approve'
+  | 'reject'
+  | 'activate'
+  | 'suspend'
+  | 'reactivate';
+
 export function decidePartnerApplicant(
   admin: ServerUser,
   userId: string,
-  decision: 'approve' | 'reject'
+  decision: PartnerLifecycleDecision,
+  options?: { reason?: string; reassignTo?: 'Unassigned' | 'Internal Ops' }
 ) {
   const target = usersStore.get(userId);
   if (!target || !target.partnerDetails) {
     return { ok: false as const, status: 404, error: 'Partner applicant not found.' };
   }
-  const newRole: AccountRole = decision === 'approve' ? 'partner' : 'customer';
+
+  const prevStatus = target.partnerDetails.status;
+  const reason = typeof options?.reason === 'string' ? options.reason.trim().slice(0, 240) : '';
+  const nowIso = new Date().toISOString();
+
+  // Enforce explicit lifecycle transition rules
+  if (decision === 'suspend' && prevStatus !== 'approved') {
+    return {
+      ok: false as const,
+      status: 409,
+      error: `Only approved active partners can be suspended (current status: ${prevStatus}).`,
+    };
+  }
+  if (decision === 'reactivate' && prevStatus !== 'suspended') {
+    return {
+      ok: false as const,
+      status: 409,
+      error: `Only suspended partners can be reactivated (current status: ${prevStatus}).`,
+    };
+  }
+  if (decision === 'activate' && prevStatus !== 'pending' && prevStatus !== 'suspended') {
+    return {
+      ok: false as const,
+      status: 409,
+      error: `Cannot activate partner from status "${prevStatus}".`,
+    };
+  }
+  if (decision === 'reject' && prevStatus === 'approved') {
+    return {
+      ok: false as const,
+      status: 409,
+      error: 'Approved partners cannot be rejected directly. Suspend the partner instead.',
+    };
+  }
+
+  let nextStatus: 'pending' | 'approved' | 'rejected' | 'suspended' = prevStatus;
+  let newRole: AccountRole = target.role;
+  let revokedSessionsCount = 0;
+  const reassignedAppIds: string[] = [];
+  const openAssignmentIds: string[] = [];
+
+  if (decision === 'approve' || decision === 'activate' || decision === 'reactivate') {
+    newRole = 'partner';
+    nextStatus = 'approved';
+    target.partnerDetails.reviewedAt = nowIso;
+    if (decision === 'reactivate' || prevStatus === 'suspended') {
+      target.partnerDetails.reactivatedAt = nowIso;
+      target.partnerDetails.suspendedReason = undefined;
+    }
+  } else if (decision === 'reject') {
+    newRole = 'customer';
+    nextStatus = 'rejected';
+    target.partnerDetails.reviewedAt = nowIso;
+  } else if (decision === 'suspend') {
+    // Keep role as 'partner' so historical attribution remains intact, while partnerDetails.status='suspended'
+    // blocks ALL operational access via requirePartnerOrAdmin and authorization helpers.
+    newRole = 'partner';
+    nextStatus = 'suspended';
+    target.partnerDetails.suspendedAt = nowIso;
+    target.partnerDetails.suspendedReason = reason || 'Suspended by administrator';
+
+    // Immediately revoke all active sessions for the suspended partner across instances
+    const nextVer = getUserAuthSecurityVersion(target) + 1;
+    target.authSecurityVersion = nextVer;
+    target.authRevokedBeforeMs = Date.now();
+    for (const sess of sessionsStore.values()) {
+      if (sess.userId === target.id && !sess.revoked) {
+        sess.revoked = true;
+        markSessionDirty(sess);
+        revokedSessionsCount += 1;
+      }
+    }
+
+    // Explicit auditable policy for existing open assignments:
+    // - Preserve settled/historical payout attribution on ALL applications.
+    // - Identify open (non-terminal) assignments; if admin passes reassignTo, reassign them audibly.
+    for (const app of applicationsStore.values()) {
+      if (app.assignedPartnerUserId !== target.id) continue;
+      if (TERMINAL_APPLICATION_STATUSES.has(app.status)) continue;
+      openAssignmentIds.push(app.id);
+      if (options?.reassignTo === 'Unassigned' || options?.reassignTo === 'Internal Ops') {
+        const previousAssignedTo = app.assignedTo;
+        app.assignedPartnerUserId = undefined;
+        app.assignedTo = options.reassignTo;
+        app.assignedTeamType = 'Internal Ops';
+        if (app.payoutStatus !== 'settled') {
+          app.payoutStatus = 'not_applicable';
+        }
+        app.updatedAt = displayDate();
+        if (!Array.isArray(app.assignmentHistory)) app.assignmentHistory = [];
+        app.assignmentHistory.push({
+          id: `ASN-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          action: options.reassignTo === 'Unassigned' ? 'unassigned' : 'reassigned',
+          assignedTo: options.reassignTo,
+          assignedTeamType: 'Internal Ops',
+          previousAssignedTo,
+          previousPartnerUserId: target.id,
+          assignedById: admin.id,
+          assignedByLabel: admin.fullName,
+          timestamp: shortTimestamp(),
+          atIso: nowIso,
+        });
+        app.publicTimeline.push({
+          id: `TL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          authorRole: 'admin',
+          authorLabel: admin.fullName,
+          statusTag: app.status,
+          message: `Case moved to ${options.reassignTo} following partner suspension.`,
+          timestamp: shortTimestamp(),
+        });
+        markApplicationDirty(app);
+        reassignedAppIds.push(app.id);
+      }
+    }
+  }
+
   target.role = newRole;
-  target.partnerDetails.status = decision === 'approve' ? 'approved' : 'rejected';
-  target.partnerDetails.reviewedAt = new Date().toISOString();
+  target.partnerDetails.status = nextStatus;
+  if (!Array.isArray(target.partnerDetails.lifecycleHistory)) {
+    target.partnerDetails.lifecycleHistory = [];
+  }
+  target.partnerDetails.lifecycleHistory.push({
+    action: decision,
+    previousStatus: prevStatus,
+    nextStatus,
+    actorId: admin.id,
+    actorLabel: admin.fullName,
+    ...(reason ? { reason } : {}),
+    atIso: nowIso,
+  });
+
   markUserDirty(target);
   flushIfLocalJournal();
+
+  const auditActionMap = {
+    approve: 'partner_approved',
+    reject: 'partner_rejected',
+    activate: 'partner_activated',
+    suspend: 'partner_suspended',
+    reactivate: 'partner_reactivated',
+  } as const;
+
+  const titleMap = {
+    approve: 'Partner account approved',
+    reject: 'Partner application update',
+    activate: 'Partner account activated',
+    suspend: 'Partner account suspended',
+    reactivate: 'Partner account reactivated',
+  };
+
+  const msgMap = {
+    approve: 'Your Partner Desk access is now active.',
+    reject: 'Your partner application was not approved at this time.',
+    activate: 'Your Partner Desk access is now active.',
+    suspend: reason
+      ? `Your Partner Desk access has been suspended: ${reason}`
+      : 'Your Partner Desk access has been suspended by an administrator.',
+    reactivate:
+      'Your Partner Desk access has been reactivated. Only newly assigned active cases will be accessible.',
+  };
 
   pushNotification({
     recipientScope: `user:${target.id}`,
     kind: 'partner',
-    title: decision === 'approve' ? 'Partner account approved' : 'Partner application update',
-    message:
-      decision === 'approve'
-        ? 'Your Partner Desk access is now active.'
-        : 'Your partner application was not approved at this time.',
-    targetScreen: decision === 'approve' ? 'partner' : 'profile',
+    title: titleMap[decision],
+    message: msgMap[decision],
+    targetScreen: decision === 'reject' || decision === 'suspend' ? 'profile' : 'partner',
   });
   logAudit({
     actorId: admin.id,
     actorLabel: admin.fullName,
     actorRole: 'admin',
-    action: decision === 'approve' ? 'partner_approved' : 'partner_rejected',
-    targetSummary: `${target.partnerDetails.businessName} (${decision})`,
-    outcome: 'success',
+    action: auditActionMap[decision],
+    targetSummary: `${target.partnerDetails.businessName} (${prevStatus} -> ${nextStatus})${reason ? ` · ${reason}` : ''}${reassignedAppIds.length ? ` · reassigned=${reassignedAppIds.join(',')}` : ''}`,
+    outcome: decision === 'suspend' ? 'warning' : 'success',
   });
-  return { ok: true as const, partner: serializeUser(target) };
+  return {
+    ok: true as const,
+    partner: serializeUser(target),
+    openAssignmentIds,
+    reassignedAppIds,
+    revokedSessionsCount,
+    assignmentPolicy:
+      decision === 'suspend'
+        ? options?.reassignTo
+          ? `reassigned_to_${options.reassignTo.toLowerCase().replace(/\s+/g, '_')}`
+          : openAssignmentIds.length > 0
+            ? 'admin_reassignment_required'
+            : 'no_open_assignments'
+        : undefined,
+  };
 }
 
 // ---- Stage 6.1.2-B/C: Non-enumerating, persist-before-send, globally atomic password recovery ----
